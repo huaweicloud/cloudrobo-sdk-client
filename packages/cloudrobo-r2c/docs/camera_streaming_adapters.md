@@ -4,7 +4,7 @@
 > 代码基线：`dev1124` @ `9dce624`
 > 分析范围：`packages/cloudrobo-r2c/src/cloudrobo_r2c/robots/` 及相机推流链路
 > 性质：静态代码分析结论。文中行号随代码演进可能漂移，引用前请以当前分支为准。
-> 更新：2026-11-24 `Moz1HardwareAdapter`、`S05HardwareAdapter` 已完成 `ICameraFrameSource` 实现（支持视频流）。
+> 更新：2026-11-24 `Moz1HardwareAdapter`、`S05HardwareAdapter`、`Q25HardwareAdapter`（ROS2 版）已完成 `ICameraFrameSource` 实现（支持视频流）。
 
 ## 1. 结论摘要
 
@@ -12,8 +12,8 @@ R2C SDK 的相机推流依赖硬件适配器实现 `ICameraFrameSource` 协议�
 
 | 状态 | 数量 | 适配器 |
 | --- | --- | --- |
-| 支持视频流 | 9 | `dummy`、`lerobot`、`ros2`、`ur5e_rtde`、`flexiv`、`zenoh_ros1`、`q25`（UDP+RTSP）、`moz1`、`s05` |
-| 部分支持（有相机采集、无共享帧槽，推流不可用） | 3 | `a1z`、`jaka`、`q25_ros2` |
+| 支持视频流 | 10 | `dummy`、`lerobot`、`ros2`、`ur5e_rtde`、`flexiv`、`zenoh_ros1`、`q25`（UDP+RTSP）、`moz1`、`s05`、`q25_ros2` |
+| 部分支持（有相机采集、无共享帧槽，推流不可用） | 2 | `a1z`、`jaka` |
 | 不支持（无实时相机帧源） | 4 | `playback`、`raw_sdk`、`tsd`、`xifeng` |
 
 其中 `q25`（UDP+RTSP）适配器类本身已完整实现协议，但 entry point 工厂函数存在签名覆盖缺陷，标准创建路径会失败，详见第 6 节。
@@ -59,10 +59,10 @@ class ICameraFrameSource(Protocol):
 | `ur5e_rtde` | `UR5eHardwareAdapter` | UR5e（RealSense） | 支持（鸭子类型） | `hardware.config.cameras` → `RealSenseCamera` | `ur5e/ur5e_adapter.py:335-351` |
 | `flexiv` | `FlexivHardwareAdapter` | Flexiv Rizon4 | 支持 | `hardware.config.cameras`（V4L2） | `flexiv_hardware_adapter.py:563-586` |
 | `q25` | `Q25HardwareAdapter`（UDP/RTSP 版） | Q25 Ultra | 支持（类实现完整，工厂入口有缺陷） | RTSP `main_cam/front_cam/back_cam` | `q25/q25_hardware_adapter.py:713-726` |
-| `q25_ros2` | `Q25HardwareAdapter`（ROS2 版） | Q25 Ultra | 部分支持 | ROS2 `/camera/image_raw`，仅 JPEG bytes | `q25_hardware_adapter.py:274-286`、`:484-495` |
 | `zenoh_ros1` | `ZenohRos1HardwareAdapter` | R1（HDAS，ROS1） | 支持 | `zenoh_ros1_config` 中 Image / CompressedImage 订阅 | `zenoh_ros1_adapter.py:429-455` |
 | `moz1` | `Moz1HardwareAdapter` | Moz1 | 支持 | SDK `capture_observation()` 帧槽，按需刷新 | `moz1_hardware_adapter.py:279-340` |
 | `s05` | `S05HardwareAdapter` | 华沿 S05 | 支持 | RealSense pipeline 帧槽，按需刷新 | `s05_hardware_adapter.py:345-389` |
+| `q25_ros2` | `Q25HardwareAdapter`（ROS2 版） | Q25 Ultra | 支持 | ROS2 图像回调写帧槽 | `q25_hardware_adapter.py:563-578` |
 | `a1z` | `A1ZHardwareAdapter` | GALAXEA A1Z | 部分支持 | 内部 `_CameraSlot` + 采集线程，仅进 observation | `a1z_hardware_adapter.py:198-256` |
 | `jaka` | `JakaHardwareAdapter` | JAKA Mini2 | 部分支持 | `OpenCVCamera`，仅进 observation | `jaka/jaka_adapter.py:191-196` |
 | `playback` | `PlaybackRobotAdapter` | 录制回放 | 不支持 | 无实时帧源 | `playback_adapter.py:77-92` |
@@ -74,7 +74,7 @@ class ICameraFrameSource(Protocol):
 
 ### 4.1 部分支持：有相机采集，但未暴露共享帧槽
 
-这 3 个适配器的共性是：相机已由适配器独占打开，图像能随 `get_observation()` 上云，但适配器类未实现协议两个方法，`isinstance(adapter, ICameraFrameSource)` 为 `False`，LiveKit 推流无法启动。
+这 2 个适配器的共性是：相机已由适配器独占打开，图像能随 `get_observation()` 上云，但适配器类未实现协议两个方法，`isinstance(adapter, ICameraFrameSource)` 为 `False`，LiveKit 推流无法启动。
 
 #### A1ZHardwareAdapter（`a1z`）
 
@@ -90,13 +90,6 @@ class ICameraFrameSource(Protocol):
 - **影响**：同上。
 - **改造量**：小。在适配器层做 `camera_id → OpenCVCamera` 映射并转发；注意签名必须是 `(camera_id)`。
 
-#### Q25HardwareAdapter（ROS2 版，`q25_ros2`）
-
-- **现状**：ROS2 节点订阅 `/camera/image_raw`，回调中将图像编码为 JPEG bytes（`q25_hardware_adapter.py:274-286`），`get_observation()` 放入 `images.color.front`（`:484-495`）。
-- **缺口**：没有 BGR 帧槽，也没有协议方法；数据在入口处已被编码。
-- **影响**：图像只走 observation 上行，推流不可用。
-- **改造量**：中等。可复用 `ZenohRos1HardwareAdapter` 的解码思路（`zenoh_ros1_adapter.py:549-569`），在回调中解码并写帧槽；需注意避免重复解码开销。
-
 ### 4.2 不支持：无实时相机帧源
 
 | 适配器 | 说明 |
@@ -110,9 +103,9 @@ class ICameraFrameSource(Protocol):
 
 ## 5. 补齐改造建议
 
-Moz1 与 S05 已完成改造（2026-11-24），均采用“按需拉取”范式：`get_observation()` 旁路写帧槽，`get_latest_frame()` 在帧过期时按 `camera_streaming_fps`（默认 30）节流重新采集，并用 `_capture_lock` 串行化 SDK 调用。Moz1 复用 `capture_observation()`（`moz1_hardware_adapter.py:279-340`）；S05 直接调用 RealSense `pipeline.wait_for_frames(timeout_ms=1000)` 并复用其 BGR 帧源（`s05_hardware_adapter.py:345-389`）。两者的 `camera_streaming` 段分别见 `robot_moz1_config.yaml`、`robot_s05_config.yaml`（默认 `enabled: false`）。
+Moz1、S05 与 q25_ros2 已完成改造（2026-11-24）。Moz1/S05 采用“按需拉取”范式：`get_observation()` 旁路写帧槽，`get_latest_frame()` 在帧过期时按 `camera_streaming_fps`（默认 30）节流重新采集，并用 `_capture_lock` 串行化 SDK 调用。Moz1 复用 `capture_observation()`（`moz1_hardware_adapter.py:279-340`）；S05 直接调用 RealSense `pipeline.wait_for_frames(timeout_ms=1000)` 并复用其 BGR 帧源（`s05_hardware_adapter.py:345-389`）。q25_ros2 采用“订阅回调写帧槽”范式：ROS2 图像回调在 JPEG 编码前把 BGR 帧写入共享帧槽（`q25_hardware_adapter.py:223-266`、`:563-578`），无需额外拉取线程。配置分别见 `robot_moz1_config.yaml`、`robot_s05_config.yaml`、`robot_q25_config.yaml`（默认 `enabled: false`）。
 
-对其余 3 个适配器，统一改造模式：
+对其余 2 个适配器，统一改造模式：
 
 1. 在适配器内维护带锁的帧槽：`Dict[str, np.ndarray]` + `Dict[str, float]`（`time.monotonic()`）。
 2. 采集侧写入时保存 BGR 副本；读取侧用 `get_latest_frame(camera_id)` 返回副本，`get_latest_timestamp(camera_id)` 返回时间戳（无帧返回 `0.0`）。
@@ -127,8 +120,9 @@ Moz1 与 S05 已完成改造（2026-11-24），均采用“按需拉取”范式
 - RealSense 转发封装：`UR5eHardwareAdapter`（`ur5e/ur5e_adapter.py:335-351`）。
 - 按需刷新（无独立相机 API）：`Moz1HardwareAdapter`（`moz1_hardware_adapter.py:279-340`）。
 - RealSense pipeline 按需拉取：`S05HardwareAdapter`（`s05_hardware_adapter.py:345-389`）。
+- ROS2 图像订阅回调写帧槽：`q25_ros2`（`q25_hardware_adapter.py:563-578`）。
 
-优先级建议：`a1z` → `jaka` → `q25_ros2`（按现有帧槽复用程度与改造量排序）。
+优先级建议：`a1z` → `jaka`（按现有帧槽复用程度与改造量排序）。
 
 ## 6. 已知缺陷
 
@@ -147,9 +141,9 @@ TypeError: create_q25_adapter() got an unexpected keyword argument 'config'
 
 **结论**：类实现支持 RTSP 推流，但入口不可用。修复方式二选一：删除第 23 行重复定义，或让第 817 行定义兼容 `config=` 参数。
 
-### 6.2 `q25_ros2` 在无 `rclpy` 环境导入失败
+### 6.2 `q25_ros2` 在无 `rclpy` 环境导入失败（已修复）
 
-`q25_hardware_adapter.py` 顶部以 `try: import rclpy ... except ImportError: rclpy = None; Node = None` 兜底，但随后仍有 `class _Q25RosNode(Node)`。未安装 `rclpy` 时导入模块直接抛 `TypeError: NoneType takes no arguments`。这不改变“不支持推流”的结论，但会使该 entry point 在无 ROS2 环境不可用。
+原实现 `except ImportError: Node = None` 后仍在模块级定义 `class _Q25RosNode(Node)`，未安装 `rclpy` 时导入模块抛 `TypeError: NoneType takes no arguments`。现已改为 fallback `Node` 基类，模块可在无 `rclpy` 环境导入；`connect()` 仍会显式抛出 `ImportError`，不影响“必须安装 ROS2 才能使用”的约束。
 
 ## 7. 测试与验证
 

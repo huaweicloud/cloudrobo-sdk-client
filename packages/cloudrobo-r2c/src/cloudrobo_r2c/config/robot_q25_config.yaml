@@ -71,6 +71,19 @@ device_to_r2c:
         dtype: FLOAT32
         shape: [2]
 
+# ── 相机推流（LiveKit WebRTC，可选能力） ─────────────────────────────────
+# 相机由 ROS2 图像订阅独占接收，回调中同时写入适配器共享帧槽。
+# 帧槽 key 为 front，与 device_to_r2c 的 source_path 一致。
+camera_streaming:
+  enabled: false          # 需要推流时改为 true
+  camera_device_map:
+    front: "front"
+  default_width: 224
+  default_height: 224
+  default_fps: 20
+  max_bitrate: 300000
+  max_framerate: 20
+
 r2c_to_device:
   mappings:
     # 将云端动作映射为 adapter 可识别的命令
