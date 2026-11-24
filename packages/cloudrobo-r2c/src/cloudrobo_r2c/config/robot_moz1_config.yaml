@@ -23,6 +23,8 @@ hardware:
     camera_mode: "on"                 # off / on / visualize  — ON 时三路相机启用
     realsense_serials: "000000000, 000000000, 000000000"
     camera_resolutions: "320*240, 320*240, 320*240"
+    # 推流侧按需拉取相机帧的最大刷新频率（Hz）；0 表示每次取帧都重新采集
+    camera_streaming_fps: 30
     enable_soft_realtime: false
     # bind_cpu_idxs: [5]
     # disabled_cameras: ["cam_high"]
@@ -108,6 +110,28 @@ device_to_r2c:
       default: []
     - target_key: "end_effector_poses.pose"
       default: []
+
+# ── 相机推流（LiveKit WebRTC，可选能力） ─────────────────────────────────
+# 相机设备由 Moz1 SDK 独占持有，推流侧只读适配器共享帧槽。云端下发
+# CAMERA_START 后经 LiveKit 推流；能力信息上报到
+# {project_id}/{device_id}/device/camera_capability。
+# 帧槽 key 固定为 SDK 相机名（cam_high / cam_left_wrist / cam_right_wrist），
+# 云端 camera_id 通过 camera_source_map 映射。
+camera_streaming:
+  enabled: false          # 需要推流时改为 true
+  camera_device_map:
+    front: "cam_high"
+    left_wrist: "cam_left_wrist"
+    right_wrist: "cam_right_wrist"
+  camera_source_map:
+    front: "cam_high"
+    left_wrist: "cam_left_wrist"
+    right_wrist: "cam_right_wrist"
+  default_width: 640
+  default_height: 480
+  default_fps: 20
+  max_bitrate: 300000
+  max_framerate: 20
 
 r2c_to_device:
   mappings:

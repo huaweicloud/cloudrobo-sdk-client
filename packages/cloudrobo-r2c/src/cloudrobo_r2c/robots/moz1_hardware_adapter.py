@@ -9,6 +9,7 @@ Camera keys (3 cameras, RGB uint8 HWC):
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence
@@ -16,7 +17,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 import numpy as np
 
 from cloudrobo_r2c.common.utils import summarize_observation_for_log
-from cloudrobo_r2c.core.interfaces import IRobotHardwareAdapter
+from cloudrobo_r2c.core.interfaces import ICameraFrameSource, IRobotHardwareAdapter
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +48,7 @@ else:
 
 
 @dataclass
-class Moz1HardwareAdapter(IRobotHardwareAdapter):
+class Moz1HardwareAdapter(IRobotHardwareAdapter, ICameraFrameSource):
     """Moz1 机器人硬件适配器（Custom HardwareAdapter 方式）。
 
     YAML 配置示例见 ``config/robot_moz1_config.yaml``。
@@ -77,6 +78,21 @@ class Moz1HardwareAdapter(IRobotHardwareAdapter):
     _connected: bool = field(default=False, init=False, repr=False)
     _last_observation: Dict[str, Any] = field(
         default_factory=dict, init=False, repr=False
+    )
+    _latest_frames: Dict[str, np.ndarray] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _latest_frame_ts: Dict[str, float] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _camera_lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False
+    )
+    _capture_lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False
+    )
+    _frame_refresh_interval_s: float = field(
+        default=1.0 / 30.0, init=False, repr=False
     )
 
     CAMERA_KEYS: List[str] = field(
@@ -111,6 +127,9 @@ class Moz1HardwareAdapter(IRobotHardwareAdapter):
         self._disabled_cameras: Optional[List[str]] = self.config.get(
             "disabled_cameras"
         )
+
+        fps = float(self.config.get("camera_streaming_fps", 30) or 0)
+        self._frame_refresh_interval_s = 1.0 / fps if fps > 0 else 0.0
 
     def _build_sdk_config(self) -> _MOZ1RobotConfig:
         """由 adapter 配置字段构建 MOZ1RobotConfig。"""
@@ -178,6 +197,10 @@ class Moz1HardwareAdapter(IRobotHardwareAdapter):
                 logger.warning("Error during robot disconnect: %s", e)
             self._driver = None
 
+        with self._camera_lock:
+            self._latest_frames.clear()
+            self._latest_frame_ts.clear()
+
         self._connected = False
         logger.info("Moz1 robot disconnected")
 
@@ -197,13 +220,16 @@ class Moz1HardwareAdapter(IRobotHardwareAdapter):
         """
         self._ensure_connected()
 
-        try:
-            obs = self._driver.capture_observation()
-        except Exception as e:
-            logger.warning(
-                "capture_observation failed, returning last observation: %s", e
-            )
-            return dict(self._last_observation)
+        with self._capture_lock:
+            try:
+                obs = self._driver.capture_observation()
+            except Exception as e:
+                logger.warning(
+                    "capture_observation failed, returning last observation: %s", e
+                )
+                return dict(self._last_observation)
+
+        captured_at = time.monotonic()
 
         if obs is None:
             logger.warning(
@@ -221,6 +247,8 @@ class Moz1HardwareAdapter(IRobotHardwareAdapter):
                 if arr.size == 0 or np.all(arr == 0):
                     logger.debug("Camera %s returned blank frame, excluding", cam_key)
                     del obs[cam_key]
+
+        self._update_camera_slots(obs, captured_at)
 
         # --- 预拼接字段供 Translator 映射使用 ---
         # 左右臂 7+7=14 维关节列表
@@ -243,6 +271,76 @@ class Moz1HardwareAdapter(IRobotHardwareAdapter):
 
         self._last_observation = obs
         return obs
+
+    # ------------------------------------------------------------------
+    # ICameraFrameSource（相机推流共享帧槽）
+    # ------------------------------------------------------------------
+
+    def _update_camera_slots(
+        self, obs: Mapping[str, Any], captured_at: float
+    ) -> None:
+        """把观测中的相机帧写入共享帧槽（RGB → BGR，过滤空帧/全黑帧）。"""
+        frames: Dict[str, np.ndarray] = {}
+        for cam_key in self.CAMERA_KEYS:
+            frame = obs.get(cam_key)
+            if frame is None:
+                continue
+            arr = np.asarray(frame)
+            if arr.size == 0 or arr.ndim < 2 or np.all(arr == 0):
+                continue
+            if arr.ndim == 3 and arr.shape[2] == 3:
+                arr = np.ascontiguousarray(arr[..., ::-1])
+            else:
+                arr = np.array(arr, copy=True)
+            frames[cam_key] = arr
+        if not frames:
+            return
+        with self._camera_lock:
+            self._latest_frames.update(frames)
+            for cam_key in frames:
+                self._latest_frame_ts[cam_key] = captured_at
+
+    def _refresh_frames_from_sdk(self) -> None:
+        """在推流侧按需拉取一帧观测并刷新共享帧槽。"""
+        driver = self._driver
+        if not self._connected or driver is None:
+            return
+        with self._capture_lock:
+            try:
+                obs = driver.capture_observation()
+            except Exception:
+                logger.debug(
+                    "capture_observation for camera streaming failed",
+                    exc_info=True,
+                )
+                return
+        captured_at = time.monotonic()
+        if isinstance(obs, Mapping):
+            self._update_camera_slots(obs, captured_at)
+
+    def _maybe_refresh_frames(self, camera_id: str) -> None:
+        """帧槽中的帧超过刷新间隔时，按需从 SDK 拉取新帧。"""
+        if self._camera_mode == "off":
+            return
+        interval = self._frame_refresh_interval_s
+        if interval > 0:
+            with self._camera_lock:
+                last_ts = self._latest_frame_ts.get(camera_id, 0.0)
+            if last_ts and (time.monotonic() - last_ts) < interval:
+                return
+        self._refresh_frames_from_sdk()
+
+    def get_latest_frame(self, camera_id: str) -> Optional[np.ndarray]:
+        """返回指定相机的最近一帧 BGR 图像，无帧返回 None。"""
+        self._maybe_refresh_frames(camera_id)
+        with self._camera_lock:
+            frame = self._latest_frames.get(camera_id)
+            return None if frame is None else frame.copy()
+
+    def get_latest_timestamp(self, camera_id: str) -> float:
+        """返回最近一帧的采集时间戳（time.monotonic()），无帧返回 0.0。"""
+        with self._camera_lock:
+            return float(self._latest_frame_ts.get(camera_id, 0.0))
 
     def send_action(self, command: Mapping[str, Any]) -> None:
         """发送动作指令给 Moz1 机器人。
