@@ -11,9 +11,9 @@ logger = logging.getLogger(__name__)
 _TRAIN_TASK_DTO_FIELDS = {
     "name", "run_user", "algorithm", "parameters", "env", "datasets",
     "worker_num", "spec", "description", "train_mode", "train_method",
-    "output_models", "input_models", "inputs", "outputs", "cluster_id",
+    "output_models", "input_models", "inputs", "cluster_id",
     "workspace_id", "log_path", "checkpoint_max_keep", "output_retention_days",
-    "enable_jupyter",
+    "enable_jupyter", "skills", "output_local_dir", "model_type", "strict",
 }
 
 _SIM_RL_TASK_DTO_FIELDS = {
@@ -52,6 +52,16 @@ def _validate_required_fields(config: Dict, required_fields: set, task_type: str
 def _set_train_task_defaults(config: Dict) -> None:
     for field, value in _TRAIN_TASK_DEFAULTS.items():
         config.setdefault(field, value)
+
+
+def _validate_output_register(req: Dict) -> None:
+    """校验训练产物注册请求的必填字段。
+
+    字段留空时服务端会复用任务创建时填写的输出资产信息；仅 NEW_MODEL 必须显式提供
+    model_name。
+    """
+    if req.get("save_mode") == "NEW_MODEL" and not req.get("model_name"):
+        raise ValueError("save_mode 为 NEW_MODEL 时，model_name 为必填字段")
 
 
 def _extract_dto(task_detail: Dict, dto_fields: set) -> Dict:
@@ -267,6 +277,16 @@ class TrainClient(BaseClient):
             raise ValueError("save_mode 为 NEW_MODEL 时，model_name 为必填字段")
         return _unwrap_payload(self._client.post(self._url(f"{self._TASKS}/{task_id}/checkpoints/register"), json=req))
 
+    def register_train_output(self, task_id: str, req: Dict) -> Dict:
+        """注册训练任务产物为模型资产版本。
+
+        异步语义：建版本成功即同步返回 asset_id/version_id/version_url，产物拷贝与
+        版本转 DRAFT 在后台异步执行。可通过任务详情 output_models[0].output_register_status
+        轮询进度（PROCESSING/SUCCESS/FAILED）。
+        """
+        _validate_output_register(req)
+        return _unwrap_payload(self._client.post(self._url(f"{self._TASKS}/{task_id}/output/register"), json=req))
+
     def count_sim_rl_tasks_by_status(self, workspace_id: Optional[str] = None, user_id: Optional[str] = None) -> Dict:
         ws_id = self._resolve_workspace_id(workspace_id)
         params = {"workspace_id": ws_id}
@@ -348,3 +368,12 @@ class TrainClient(BaseClient):
         params = {"file_source": file_source, "file_name": file_name, **params}
         return _unwrap_payload(
             self._client.get(self._url(f"{self._SIM}/{task_id}/observability/signed-url"), params=params))
+
+    def register_sim_rl_train_output(self, task_id: str, req: Dict) -> Dict:
+        """注册仿真强化学习任务产物为模型资产版本。
+
+        异步语义与 register_train_output 一致：建版本同步返回，产物拷贝与版本转 DRAFT
+        在后台异步执行，通过 output_models[0].output_register_status 轮询进度。
+        """
+        _validate_output_register(req)
+        return _unwrap_payload(self._client.post(self._url(f"{self._SIM}/{task_id}/output/register"), json=req))

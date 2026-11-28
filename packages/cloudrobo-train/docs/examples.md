@@ -143,6 +143,23 @@ cloudrobo train get-events --task-id b8c9d0e1-f2a3-4567-bcde-678901234567 \
   --start-time 1716000000000 --end-time 1716003600000 --level Error
 ```
 
+### 注册训练产物
+
+训练完成后可将产物注册为模型资产版本（异步执行，通过任务详情 `output_models[0].output_register_status` 轮询进度）：
+
+```bash
+# 为已有模型新增版本（留空 model-asset-id 时复用任务创建时的输出资产信息）
+cloudrobo train register-output --task-id b8c9d0e1-f2a3-4567-bcde-678901234567 \
+  --save-mode NEW_VERSION --model-asset-id ma-1234 --version-name 0.0.2
+
+# 新建模型
+cloudrobo train register-output --task-id b8c9d0e1-f2a3-4567-bcde-678901234567 \
+  --save-mode NEW_MODEL --model-name my-output --version-name 0.0.1
+
+# 仿真强化学习任务产物注册
+cloudrobo train register-output --task-id b8c9d0e1-f2a3-4567-bcde-678901234567 --sim-rl
+```
+
 ## SDK 示例
 
 ### 基本训练流程
@@ -228,6 +245,23 @@ signed = client.get_log_signed_url(
 
 ```python
 client.update_train_task("b8c9d0e1-f2a3-4567-bcde-678901234567", {"description": "updated"})
+```
+
+### 注册训练产物
+
+```python
+# 普通训练任务产物注册（异步，轮询 output_models[0].output_register_status）
+result = client.register_train_output(
+    "b8c9d0e1-f2a3-4567-bcde-678901234567",
+    {"save_mode": "NEW_VERSION", "model_asset_id": "ma-1234", "version_name": "0.0.2"},
+)
+print(result)  # {"asset_id": "...", "version_id": "...", "version_url": "obs://..."}
+
+# 仿真强化学习任务产物注册
+client.register_sim_rl_train_output(
+    "b8c9d0e1-f2a3-4567-bcde-678901234567",
+    {"save_mode": "NEW_MODEL", "model_name": "sim-out", "version_name": "0.0.1"},
+)
 ```
 
 ### 仿真强化学习任务
