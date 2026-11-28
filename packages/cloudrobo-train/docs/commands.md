@@ -12,9 +12,9 @@ cloudrobo train [OPTIONS] COMMAND [ARGS]...
 
 以下命令支持 `--sim-rl` 开关，在普通训练任务与仿真强化学习任务之间切换：
 
-`list-tasks`、`show-task`、`update-task`、`delete-tasks`、`stop-task`、`restart-task`、`save-draft`、`create-task`、`get-stages`、`get-resource-usage`、`get-logs`、`get-signed-url`、`get-events`、`stats`。
+`list-tasks`、`show-task`、`update-task`、`delete-tasks`、`stop-task`、`restart-task`、`save-draft`、`create-task`、`get-stages`、`get-resource-usage`、`get-logs`、`get-signed-url`、`get-events`、`stats`、`register-output`。
 
-> 注：`resume-task` 仅适用于普通训练任务（仿真强化学习无对应端点）。
+> 注：`resume-task`、`list-checkpoints`、`register-checkpoint` 仅适用于普通训练任务（仿真强化学习无对应端点）。
 
 ---
 
@@ -49,7 +49,7 @@ cloudrobo train list-tasks [options] [--sim-rl] [--json]
 |------|------|------|
 | `--name` | 否 | 按任务名称模糊查询 |
 | `--status` | 否 | 按状态过滤（可多次指定） |
-| `--train-mode` | 否 | 按训练模式过滤（可多次指定，仅普通训练） |
+| `--train-mode` | 否 | 按训练模式过滤（可多次指定，仅普通训练）：`MODEL_TUNING`/`CUSTOM_TRAINING`（`TRAIN_FROM_SCRATCH` 为历史值，仅用于查询历史任务） |
 | `--offset` | 否 | 偏移量 |
 | `--limit` | 否 | 每页数目 |
 | `--order` | 否 | 排序方式（DESC/ASC） |
@@ -405,4 +405,38 @@ cloudrobo train register-checkpoint --task-id <id> --checkpoint-name <name> [--s
 **示例**:
 ```bash
 cloudrobo train register-checkpoint --task-id b8c9d0e1-f2a3-4567-bcde-678901234567 --checkpoint-name checkpoint_1000 --save-mode NEW_VERSION --version-name 0.0.2
+```
+
+---
+
+## register-output
+
+将训练任务最终产物注册为模型资产版本（普通训练与仿真强化学习均支持，通过 `--sim-rl` 切换）。支持自动注册失败后重试、创建时未填输出资产信息后手动注册、任务未成功完成但想保存已产出产物三种场景。
+
+**异步语义**：建版本成功即同步返回资产/版本信息；产物拷贝与版本转 `DRAFT` 在后台异步执行（分钟级）。通过 `show-task` 查看 `output_models[0].output_register_status`（`PROCESSING`/`SUCCESS`/`FAILED`）轮询进度；`FAILED` 时可修改信息重试。已成功注册的任务拒绝重复注册。
+
+```bash
+cloudrobo train register-output --task-id <id> [--save-mode NEW_VERSION|NEW_MODEL] [--model-asset-id <id>] [--model-name <name>] [--version-name <ver>] [--sim-rl]
+```
+
+| 选项 | 必填 | 说明 |
+|------|------|------|
+| `--task-id` | 是 | 任务 ID |
+| `--save-mode` | 否 | 保存方式：`NEW_VERSION`（默认）/`NEW_MODEL` |
+| `--model-asset-id` | 否 | 模型资产 ID（`NEW_VERSION` 模式；留空则复用任务创建时的输出资产信息） |
+| `--model-name` | 否 | 模型名称（`NEW_MODEL` 模式必填） |
+| `--version-name` | 否 | 版本标签（不传由资产中心自动分配） |
+| `--sim-rl` | 否 | 注册仿真强化学习任务产物 |
+| `--verbose` | 否 | 展示提交内容详情 |
+
+**示例**:
+```bash
+# 普通训练产物：为已有模型新增版本
+cloudrobo train register-output --task-id b8c9d0e1-f2a3-4567-bcde-678901234567 --save-mode NEW_VERSION --model-asset-id ma-1234 --version-name 0.0.2
+
+# 普通训练产物：新建模型
+cloudrobo train register-output --task-id b8c9d0e1-f2a3-4567-bcde-678901234567 --save-mode NEW_MODEL --model-name my-output --version-name 0.0.1
+
+# 仿真强化学习任务产物
+cloudrobo train register-output --task-id b8c9d0e1-f2a3-4567-bcde-678901234567 --sim-rl
 ```

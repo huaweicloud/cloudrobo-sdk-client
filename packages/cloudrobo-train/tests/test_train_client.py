@@ -242,6 +242,24 @@ class TestTrainClient:
             json={"save_mode": "NEW_VERSION", "checkpoint_name": "ckpt_1000"},
         )
 
+    def test_register_train_output(self):
+        self.mock_http.post.return_value = {"payload": {
+            "asset_id": "ma1", "version_id": "v2", "version_url": "obs://bucket/model/"
+        }}
+        result = self.client.register_train_output(
+            "t1", {"save_mode": "NEW_VERSION", "model_asset_id": "ma1", "version_name": "0.0.2"}
+        )
+        assert result == {"asset_id": "ma1", "version_id": "v2", "version_url": "obs://bucket/model/"}
+        self.mock_http.post.assert_called_with(
+            f"{BASE}/v1/training/train-tasks/t1/output/register",
+            json={"save_mode": "NEW_VERSION", "model_asset_id": "ma1", "version_name": "0.0.2"},
+        )
+
+    def test_register_train_output_new_model_without_name(self):
+        with pytest.raises(ValueError, match="NEW_MODEL"):
+            self.client.register_train_output("t1", {"save_mode": "NEW_MODEL"})
+        self.mock_http.post.assert_not_called()
+
     def test_create_train_task_missing_required(self):
         with pytest.raises(ValueError, match="训练任务"):
             self.client.create_train_task({"name": "incomplete"})
@@ -557,6 +575,24 @@ class TestSimRLClient:
             f"{BASE}/v1/training/rl-tasks/simulation/s1/observability/signed-url",
             params={"file_source": "TRAIN", "file_name": "worker0.log"},
         )
+
+    def test_register_sim_rl_train_output(self):
+        self.mock_http.post.return_value = {"payload": {
+            "asset_id": "ma1", "version_id": "v2", "version_url": "obs://bucket/model/"
+        }}
+        result = self.client.register_sim_rl_train_output(
+            "s1", {"save_mode": "NEW_MODEL", "model_name": "out2", "version_name": "0.0.1"}
+        )
+        assert result == {"asset_id": "ma1", "version_id": "v2", "version_url": "obs://bucket/model/"}
+        self.mock_http.post.assert_called_with(
+            f"{BASE}/v1/training/rl-tasks/simulation/s1/output/register",
+            json={"save_mode": "NEW_MODEL", "model_name": "out2", "version_name": "0.0.1"},
+        )
+
+    def test_register_sim_rl_train_output_new_model_without_name(self):
+        with pytest.raises(ValueError, match="NEW_MODEL"):
+            self.client.register_sim_rl_train_output("s1", {"save_mode": "NEW_MODEL"})
+        self.mock_http.post.assert_not_called()
 
     def test_create_sim_rl_task_missing_required(self):
         with pytest.raises(ValueError, match="仿真强化学习任务"):

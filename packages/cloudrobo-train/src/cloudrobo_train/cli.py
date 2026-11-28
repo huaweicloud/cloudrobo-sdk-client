@@ -212,12 +212,11 @@ def _render_task_table(payload, sim_rl=False):
             table.add_row(name_id, status, source_model, spec, user, ctime)
         else:
             mode = t.get("train_mode")
-            if mode == "TRAIN_FROM_SCRATCH":
-                mode_zh = "无基模型训练"
-            elif mode == "MODEL_TUNING":
-                mode_zh = "模型调优"
-            else:
-                mode_zh = mode or "-"
+            mode_zh = {
+                "MODEL_TUNING": "模型调优",
+                "CUSTOM_TRAINING": "自定义训练",
+                "TRAIN_FROM_SCRATCH": "无基模型训练(历史)",
+            }.get(mode, mode or "-")
             rec = t.get("record_num")
             rec_str = str(rec) if rec is not None else "0"
             table.add_row(name_id, status, mode_zh, spec, rec_str, user, ctime)
@@ -230,7 +229,8 @@ def _render_task_table(payload, sim_rl=False):
 
 @train.command("list-tasks")
 @click.option("--workspace-id", default=None, help="工作空间ID")
-@click.option("--train-mode", "train_mode", multiple=True, help="训练模式（可重复）：TRAIN_FROM_SCRATCH/MODEL_TUNING")
+@click.option("--train-mode", "train_mode", multiple=True,
+              help="训练模式（可重复）：MODEL_TUNING/CUSTOM_TRAINING（TRAIN_FROM_SCRATCH 为历史值，仅用于查询历史任务）")
 @click.option("--status", multiple=True, help="任务状态过滤（可重复）")
 @click.option("--offset", type=int, default=None, help="分页偏移量")
 @click.option("--limit", type=int, default=None, help="每页数量")
@@ -690,4 +690,37 @@ def register_checkpoint(ctx, task_id, checkpoint_name, save_mode, version_name, 
     if verbose:
         _show_submit_details(req, "checkpoint 注册")
     result = client.register_train_checkpoint(task_id, req)
+    out(result)
+
+
+@train.command("register-output")
+@click.option("--task-id", required=True, help="任务ID")
+@click.option("--save-mode", default="NEW_VERSION", help="保存方式：NEW_VERSION（默认）/NEW_MODEL")
+@click.option("--model-asset-id", default=None, help="模型资产ID（NEW_VERSION 模式；留空则复用任务创建时的输出资产信息）")
+@click.option("--model-name", default=None, help="模型名称（NEW_MODEL 模式必填）")
+@click.option("--version-name", default=None, help="版本标签（不传由资产中心自动分配）")
+@_SIMRL_FLAG
+@_VERBOSE_FLAG
+@_catch_sdk_errors
+@click.pass_context
+def register_output(ctx, task_id, save_mode, model_asset_id, model_name, version_name, sim_rl, verbose):
+    """注册训练产物为模型资产版本（支持 --sim-rl 切换仿真强化学习任务）
+
+    异步语义：建版本成功即同步返回资产/版本信息，产物拷贝与版本转 DRAFT 在后台异步执行；
+    通过 show-task 查看 output_models[0].output_register_status 轮询进度。
+    """
+    client = get_client(ctx, TrainClient)
+    req = {"save_mode": save_mode}
+    if model_asset_id:
+        req["model_asset_id"] = model_asset_id
+    if model_name:
+        req["model_name"] = model_name
+    if version_name:
+        req["version_name"] = version_name
+    if verbose:
+        _show_submit_details(req, "训练产物注册")
+    if sim_rl:
+        result = client.register_sim_rl_train_output(task_id, req)
+    else:
+        result = client.register_train_output(task_id, req)
     out(result)
