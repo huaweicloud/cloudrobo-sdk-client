@@ -138,7 +138,7 @@ def create_task(ctx, name, algo_type, task_config, workspace_id, wait_for_result
 
 
 @proc_group.command("list-tasks")
-@click.option("--status", default=None, help="状态过滤(RUNNING/SUCCEEDED/FAILED/PENDING)")
+@click.option("--status", default=None, help="状态过滤(RUNNING/SUCCEEDED/FAILED/PENDING/POD_PENDING)")
 @click.option("--name", default=None, help="按名称模糊查询")
 @click.option("--order-by", default=None, type=click.Choice(["start_at", "update_at", "finish_at", "create_at"]), help="排序指标")
 @click.option("--order", default=None, type=click.Choice(["DESC", "ASC"]), help="排序方式")
