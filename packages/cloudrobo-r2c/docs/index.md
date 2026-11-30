@@ -90,3 +90,4 @@ cloudrobo r2c client --bundle config/<cert-config.zip> \
 |------|------|
 | [命令参考](commands.md) | CLI 命令详情 |
 | [使用示例](examples.md) | SDK/CLI 使用示例 |
+| [相机推流适配器支持矩阵](camera_streaming_adapters.md) | 各硬件适配器视频流能力、缺口与补齐建议 |

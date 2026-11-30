@@ -259,3 +259,13 @@ camera_streaming:
   dynacast: true
   jwt_renewal_min_window: 60
   auto_stop_on_no_viewer: true
+  # ── 断连自愈（wss 永久断连后自动重建连接）────────────────────────────
+  # 服务端可能在 CAMERA_START / RTC_TOKEN_RENEW 中轮换接入 url；SDK 缓存
+  # 最新 url/token，永久断连后按以下策略重连（短时断连先由 LiveKit 内建
+  # 重连处理，失败后才进入本流程）。
+  reconnect_enabled: true
+  reconnect_grace_s: 1.0              # 等待内建重连收尾的宽限期
+  reconnect_initial_backoff_s: 1.0    # 首次重试退避
+  reconnect_max_backoff_s: 30.0       # 退避上限
+  reconnect_credential_timeout_s: 5.0 # 等待 RTC_TOKEN_RENEW 新凭据的超时
+  reconnect_max_duration_s: 0         # 0 = 持续重试直到成功 / STOP / 清理

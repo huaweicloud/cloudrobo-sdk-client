@@ -35,6 +35,8 @@ hardware:
       width: 640
       height: 480
       fps: 30
+    # 推流侧按需拉取相机帧的最大刷新频率（Hz）；0 表示每次取帧都重新采集
+    camera_streaming_fps: 30
 
 translator:
   type: "configurable"
@@ -67,6 +69,23 @@ device_to_r2c:
       source_path: "camera_image"
       transforms:
         - ndarray_to_jpeg
+
+# =============================================================================
+# 相机推流（LiveKit WebRTC，可选能力）
+# =============================================================================
+# 相机设备由 S05 适配器独占持有（RealSense pipeline），推流侧只读共享帧槽。
+# 帧槽 key 为 camera_image；云端 camera_id 通过 camera_source_map 映射。
+camera_streaming:
+  enabled: false          # 需要推流时改为 true
+  camera_device_map:
+    wrist: "camera_image"
+  camera_source_map:
+    wrist: "camera_image"
+  default_width: 640
+  default_height: 480
+  default_fps: 20
+  max_bitrate: 300000
+  max_framerate: 20
 
 # =============================================================================
 # 下行映射: R2C Actions → 设备指令

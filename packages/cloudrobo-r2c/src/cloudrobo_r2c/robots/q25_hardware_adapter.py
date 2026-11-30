@@ -49,14 +49,16 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Dict, Mapping, Optional
 
 import numpy as np
 
 from cloudrobo_r2c.common.utils import summarize_observation_for_log
-from cloudrobo_r2c.core.interfaces import IRobotHardwareAdapter
+from cloudrobo_r2c.core.interfaces import ICameraFrameSource, IRobotHardwareAdapter
 
 logger = logging.getLogger(__name__)
+
+_CAMERA_SLOT_KEY = "front"
 
 
 def create_q25_ros2_adapter(
@@ -76,7 +78,12 @@ try:
     from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 except ImportError:
     rclpy = None  # type: ignore[assignment]
-    Node = None  # type: ignore[assignment,misc]
+
+    class Node:  # type: ignore[no-redef]
+        """Fallback base class when rclpy is unavailable."""
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
 
 try:
     from sensor_msgs.msg import Image as RosImage
@@ -117,10 +124,16 @@ TRAJECTORY_DIMS = 4  # x, y, sin_yaw, cos_yaw
 class _Q25RosNode(Node):
     """Minimal ROS2 node: subscribes to camera, publishes trajectory string."""
 
-    def __init__(self, cfg: Mapping[str, Any]) -> None:
+    def __init__(
+        self,
+        cfg: Mapping[str, Any],
+        frame_sink: Optional[Callable[[np.ndarray, float], None]] = None,
+    ) -> None:
         super().__init__("q25_hardware_adapter")
 
         self._lock = threading.Lock()
+        self._frame_sink = frame_sink
+        self._mock_frame: Optional[np.ndarray] = None
 
         # Latest image data (thread-safe)
         self.latest_jpeg_bytes: Optional[bytes] = None
@@ -196,12 +209,25 @@ class _Q25RosNode(Node):
         with self._lock:
             self.latest_jpeg_bytes = jpeg_bytes
             self.latest_image_timestamp_ms = now_ms
+        self._mock_frame = np.ascontiguousarray(arr[..., ::-1])
+        self._emit_frame(self._mock_frame)
 
     def _mock_image_timer_callback(self) -> None:
         """Timer callback to periodically update the mock image timestamp."""
         now_ms = int(time.time() * 1000)
         with self._lock:
             self.latest_image_timestamp_ms = now_ms
+        if self._mock_frame is not None:
+            self._emit_frame(self._mock_frame)
+
+    def _emit_frame(self, frame: np.ndarray) -> None:
+        """将最新 BGR 帧交给适配器共享帧槽（用于视频流）。"""
+        if self._frame_sink is None:
+            return
+        try:
+            self._frame_sink(np.array(frame, copy=True), time.monotonic())
+        except Exception:
+            logger.debug("Q25 frame sink failed", exc_info=True)
 
     # ------------------------------------------------------------------
     # Callbacks
@@ -248,6 +274,8 @@ class _Q25RosNode(Node):
         with self._lock:
             self.latest_jpeg_bytes = jpeg_buf.tobytes()
             self.latest_image_timestamp_ms = timestamp_ms
+
+        self._emit_frame(processed)
 
     # ------------------------------------------------------------------
     # Image preprocessing
@@ -351,7 +379,7 @@ class _Q25RosNode(Node):
 
 
 @dataclass
-class Q25HardwareAdapter(IRobotHardwareAdapter):
+class Q25HardwareAdapter(IRobotHardwareAdapter, ICameraFrameSource):
     """Q25 Ultra mobile robot hardware adapter.
 
     Does **not** directly control the robot. Exchanges data between the
@@ -374,6 +402,15 @@ class Q25HardwareAdapter(IRobotHardwareAdapter):
         default=None, init=False, repr=False
     )
     _connected: bool = field(default=False, init=False, repr=False)
+    _latest_frames: Dict[str, np.ndarray] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _latest_frame_ts: Dict[str, float] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _camera_lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False
+    )
 
     # Protocol state
     _call_id: str = field(default="", init=False, repr=False)
@@ -408,7 +445,9 @@ class Q25HardwareAdapter(IRobotHardwareAdapter):
         if not rclpy.ok():
             rclpy.init()
 
-        self._ros_node = _Q25RosNode(self.config)
+        self._ros_node = _Q25RosNode(
+            self.config, frame_sink=self._on_camera_frame
+        )
 
         from rclpy.executors import SingleThreadedExecutor
 
@@ -470,6 +509,10 @@ class Q25HardwareAdapter(IRobotHardwareAdapter):
                 logger.debug("Failed to destroy ROS node: %s", exc)
             self._ros_node = None
 
+        with self._camera_lock:
+            self._latest_frames.clear()
+            self._latest_frame_ts.clear()
+
         self._executor = None
         self._connected = False
         logger.info("Q25 adapter disconnected")
@@ -512,6 +555,30 @@ class Q25HardwareAdapter(IRobotHardwareAdapter):
         )
 
         return obs
+
+    # ------------------------------------------------------------------
+    # ICameraFrameSource（相机推流共享帧槽）
+    # ------------------------------------------------------------------
+
+    def _on_camera_frame(self, frame: np.ndarray, captured_at: float) -> None:
+        """把 ROS2 相机回调产生的 BGR 帧写入共享帧槽。"""
+        arr = np.asarray(frame)
+        if arr.size == 0 or arr.ndim < 2 or np.all(arr == 0):
+            return
+        with self._camera_lock:
+            self._latest_frames[_CAMERA_SLOT_KEY] = np.array(arr, copy=True)
+            self._latest_frame_ts[_CAMERA_SLOT_KEY] = captured_at
+
+    def get_latest_frame(self, camera_id: str) -> Optional[np.ndarray]:
+        """返回指定相机的最近一帧 BGR 图像，无帧返回 None。"""
+        with self._camera_lock:
+            frame = self._latest_frames.get(camera_id)
+            return None if frame is None else frame.copy()
+
+    def get_latest_timestamp(self, camera_id: str) -> float:
+        """返回最近一帧的采集时间戳（time.monotonic()），无帧返回 0.0。"""
+        with self._camera_lock:
+            return float(self._latest_frame_ts.get(camera_id, 0.0))
 
     def send_action(self, command: Mapping[str, Any]) -> None:
         """Process an action from the CloudAdapter.

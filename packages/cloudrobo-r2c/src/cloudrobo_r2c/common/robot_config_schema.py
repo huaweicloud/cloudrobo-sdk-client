@@ -218,6 +218,41 @@ class CameraStreamingConfig(_PermissiveModel):
         default=True,
         description="Stop streaming when cloud notifies no-viewer timeout",
     )
+    reconnect_enabled: bool = Field(
+        default=True,
+        description=(
+            "Rebuild the LiveKit connection after the built-in reconnect "
+            "gives up (uses latest url/token, renewing when needed)"
+        ),
+    )
+    reconnect_grace_s: float = Field(
+        default=1.0,
+        ge=0.0,
+        description="Grace period after final disconnect before recovery",
+    )
+    reconnect_initial_backoff_s: float = Field(
+        default=1.0,
+        ge=0.0,
+        description="Initial recovery retry backoff in seconds",
+    )
+    reconnect_max_backoff_s: float = Field(
+        default=30.0,
+        ge=0.0,
+        description="Maximum recovery retry backoff in seconds",
+    )
+    reconnect_credential_timeout_s: float = Field(
+        default=5.0,
+        ge=0.0,
+        description="Max wait for RTC_TOKEN_RENEW to provide fresh url/token",
+    )
+    reconnect_max_duration_s: float = Field(
+        default=0.0,
+        ge=0.0,
+        description=(
+            "Recovery attempt window in seconds; 0 means retry until "
+            "success, CAMERA_STOP, CAMERA_START or cleanup"
+        ),
+    )
 
 
 class DeviceToR2CConfig(_PermissiveModel):

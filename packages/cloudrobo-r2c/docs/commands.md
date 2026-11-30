@@ -107,9 +107,24 @@ camera_streaming:
   dynacast: true
   jwt_renewal_min_window: 60
   auto_stop_on_no_viewer: true
+  # 断连自愈（wss 永久断连后自动用最新 url/token 重建连接）
+  reconnect_enabled: true
+  reconnect_grace_s: 1.0              # 等待 LiveKit 内建重连收尾的宽限期
+  reconnect_initial_backoff_s: 1.0
+  reconnect_max_backoff_s: 30.0
+  reconnect_credential_timeout_s: 5.0 # 等待 RTC_TOKEN_RENEW 返回新 url/token
+  reconnect_max_duration_s: 0         # 0 = 持续重试直到成功 / STOP / 清理
 ```
 
 帧源支持 `realsense` / `source`（V4L2）/ `video` / `file` / `h`+`w`+`c`（随机图）。云端下发 `CAMERA_START` 后开始推流，能力信息上报到 `device/camera_capability`。
+
+**断连与 URL 轮换处理：**
+
+- 服务端可能在每次 `CAMERA_START` 或 `RTC_TOKEN_RENEW` 中下发不同的接入 `url`（LiveKit 节点轮换）；SDK 始终把最新 `url`/`token`/`room` 缓存为后续连接凭据。
+- **短时断连**：先由 LiveKit 内建重连处理（复用建连时的 URL）；成功则自动重发布 Track 并清除告警。
+- **永久断连**（内建重连最终失败）：宽限期后进入应用层自愈——先用缓存中的最新凭据重连；失败则通过 `device/token_renew_request` 请求续签，等待 `RTC_TOKEN_RENEW` 返回轮换后的 `url`+`token` 并立即重试；按指数退避持续尝试，直至成功 / `CAMERA_STOP` / 新的 `CAMERA_START` / 清理。
+- 推流健康期间收到的新 URL 只更新缓存，不中断当前连接；下次重连时使用最新 URL。
+- 被服务端踢除（`PARTICIPANT_REMOVED`，如码率超限）**不会**自动重连，等待服务端重新下发 `CAMERA_START`。
 
 ### 数据面转发（`--forwarder-config`）
 

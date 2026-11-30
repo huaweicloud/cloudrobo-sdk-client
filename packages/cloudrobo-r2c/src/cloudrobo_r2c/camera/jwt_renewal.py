@@ -23,6 +23,52 @@ from cloudrobo_r2c.common.models import TokenRenewRequest
 logger = logging.getLogger(__name__)
 
 
+def extract_jti(jwt: str) -> Optional[str]:
+    """从 JWT payload 中提取 jti（不验签，仅解析）。"""
+    try:
+        parts = jwt.split(".")
+        if len(parts) < 2:
+            return None
+        payload_b64 = parts[1]
+        # 补齐 base64 padding
+        payload_b64 += "=" * (4 - len(payload_b64) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(payload_b64))
+        return payload.get("jti")
+    except Exception:
+        return None
+
+
+def publish_token_renew_request(session, old_jti: str, camera_id: str) -> bool:
+    """向 ``device/token_renew_request`` 发布续签请求。
+
+    Returns:
+        True 表示发布成功；False 表示 jti 缺失或发布失败（调用方决定重试）。
+    """
+    if not old_jti:
+        logger.error("Cannot renew JWT: jti not available")
+        return False
+
+    topic = (
+        f"{session.project_id}/{session.device_id}/device/token_renew_request"
+    )
+    request = TokenRenewRequest(old_jti=old_jti, camera_id=camera_id)
+    request.source = f"{session.project_id}/{session.device_id}"
+    try:
+        session.transport.publish(topic, request.serialize())
+        logger.info("JWT renew request sent: old_jti=%s", old_jti)
+        logger.debug(
+            "token_renew_request TX: topic=%s payload=%s",
+            topic,
+            request.to_dict(),
+        )
+        return True
+    except Exception:
+        logger.error(
+            "Failed to send JWT renew request: old_jti=%s", old_jti, exc_info=True
+        )
+        return False
+
+
 class JwtRenewalManager:
     """JWT 定时续签管理器。
 
@@ -113,36 +159,19 @@ class JwtRenewalManager:
             logger.error("Cannot renew JWT: jti not available")
             return
 
-        # Zenoh publish 续签请求（protobuf 序列化；source 由上层填充）
-        topic = (
-            f"{self._session.project_id}/{self._session.device_id}/"
-            f"device/token_renew_request"
+        sent = publish_token_renew_request(
+            self._session, old_jti, camera_id
         )
-        request = TokenRenewRequest(old_jti=old_jti, camera_id=camera_id)
-        request.source = f"{self._session.project_id}/{self._session.device_id}"
+        if sent:
+            return
 
-        try:
-            self._session.transport.publish(topic, request.serialize())
-            logger.info("JWT renew request sent: old_jti=%s", old_jti)
-            logger.debug(
-                "token_renew_request TX: topic=%s payload=%s",
-                topic,
-                request.to_dict(),
-            )
-        except Exception:
-            logger.error(
-                "Failed to send JWT renew request: old_jti=%s; "
-                "retrying in 60s",
-                old_jti,
-                exc_info=True,
-            )
-            # 续签失败 → 通知上层激活 JWT 续签告警（去抖：连续失败才报）
-            if self._on_renew_failed is not None:
-                self._on_renew_failed()
-            # 重试：60s 后重试
-            with self._lock:
-                if self._running:
-                    self._schedule_timer(60)
+        # 续签失败 → 通知上层激活 JWT 续签告警（去抖：连续失败才报）
+        if self._on_renew_failed is not None:
+            self._on_renew_failed()
+        # 重试：60s 后重试
+        with self._lock:
+            if self._running:
+                self._schedule_timer(60)
 
     def on_token_renewed(
         self,
@@ -159,7 +188,7 @@ class JwtRenewalManager:
             self._renewal_before = (
                 int(renewal_before) if renewal_before else 600
             )
-            self._jti = self._extract_jti(new_jwt)
+            self._jti = extract_jti(new_jwt)
 
         # 回调通知上层更新 JWT 缓存（新 JWT 预加载，不重连）
         if self._on_token_renewed is not None:
@@ -203,15 +232,5 @@ class JwtRenewalManager:
 
     @staticmethod
     def _extract_jti(jwt: str) -> Optional[str]:
-        """从 JWT payload 中提取 jti（不验签，仅解析）。"""
-        try:
-            parts = jwt.split(".")
-            if len(parts) < 2:
-                return None
-            payload_b64 = parts[1]
-            # 补齐 base64 padding
-            payload_b64 += "=" * (4 - len(payload_b64) % 4)
-            payload = json.loads(base64.urlsafe_b64decode(payload_b64))
-            return payload.get("jti")
-        except Exception:
-            return None
+        """从 JWT payload 中提取 jti（保留旧入口，委托模块级函数）。"""
+        return extract_jti(jwt)

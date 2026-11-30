@@ -14,16 +14,19 @@ import importlib.util
 import logging
 import math
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, List, Mapping
+from typing import Any, Dict, List, Mapping, Optional
 
 import numpy as np
 
-from cloudrobo_r2c.core.interfaces import IRobotHardwareAdapter
+from cloudrobo_r2c.core.interfaces import ICameraFrameSource, IRobotHardwareAdapter
 
 logger = logging.getLogger(__name__)
+
+_CAMERA_SLOT_KEY = "camera_image"
 
 
 def _import_from_file(module_name: str, file_path: str) -> Any:
@@ -57,7 +60,7 @@ def create_s05_adapter(
 
 
 @dataclass
-class S05HardwareAdapter(IRobotHardwareAdapter):
+class S05HardwareAdapter(IRobotHardwareAdapter, ICameraFrameSource):
     """华沿 S05 机器人硬件适配器。
 
     通过 CPS SDK 控制机械臂，RealSense 相机采集图像，Modbus 夹爪控制。
@@ -93,6 +96,21 @@ class S05HardwareAdapter(IRobotHardwareAdapter):
     _connected: bool = field(default=False, init=False, repr=False)
     _cmd_id: int = field(default=1, init=False, repr=False)
     _gripper_closed: bool = field(default=False, init=False, repr=False)
+    _latest_frames: Dict[str, np.ndarray] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _latest_frame_ts: Dict[str, float] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _camera_lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False
+    )
+    _capture_lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False
+    )
+    _frame_refresh_interval_s: float = field(
+        default=1.0 / 30.0, init=False, repr=False
+    )
 
     _robot_ip: str = field(default="192.168.0.10", init=False, repr=False)
     _robot_port: int = field(default=10003, init=False, repr=False)
@@ -133,6 +151,9 @@ class S05HardwareAdapter(IRobotHardwareAdapter):
 
         if self._dry_run:
             logger.info("[S05] DRY_RUN mode enabled, no physical hardware operations.")
+
+        fps = float(self.config.get("camera_streaming_fps", 30) or 0)
+        self._frame_refresh_interval_s = 1.0 / fps if fps > 0 else 0.0
 
     def connect(self) -> None:
         """连接机械臂、拉起相机流、初始化夹爪。"""
@@ -213,6 +234,10 @@ class S05HardwareAdapter(IRobotHardwareAdapter):
             logger.debug("[S05] Already disconnected, skipping disconnect().")
             return
 
+        with self._camera_lock:
+            self._latest_frames.clear()
+            self._latest_frame_ts.clear()
+
         if self._dry_run:
             self._connected = False
             return
@@ -274,20 +299,23 @@ class S05HardwareAdapter(IRobotHardwareAdapter):
             gripper_state = [1.0 if self._gripper_closed else 0.0]
 
             # 物理捕获图像
-            try:
-                frames = self._pipeline.wait_for_frames()
-                color_frame = frames.get_color_frame()
-                if color_frame is not None:
-                    frame_bgr = np.asanyarray(color_frame.get_data())
-                else:
+            with self._capture_lock:
+                try:
+                    frames = self._pipeline.wait_for_frames()
+                    color_frame = frames.get_color_frame()
+                    if color_frame is not None:
+                        frame_bgr = np.asanyarray(color_frame.get_data())
+                    else:
+                        frame_bgr = np.zeros(
+                            (self._camera_height, self._camera_width, 3), dtype=np.uint8
+                        )
+                except Exception:
+                    logger.warning("[S05] Failed to capture camera frame, using dummy.")
                     frame_bgr = np.zeros(
                         (self._camera_height, self._camera_width, 3), dtype=np.uint8
                     )
-            except Exception:
-                logger.warning("[S05] Failed to capture camera frame, using dummy.")
-                frame_bgr = np.zeros(
-                    (self._camera_height, self._camera_width, 3), dtype=np.uint8
-                )
+
+            self._update_camera_slot(frame_bgr, time.monotonic())
 
         # 估算 JPEG 编码后大小（用于日志）
         try:
@@ -309,6 +337,57 @@ class S05HardwareAdapter(IRobotHardwareAdapter):
             image_bytes,
         )
         return obs
+
+    # ------------------------------------------------------------------
+    # ICameraFrameSource（相机推流共享帧槽）
+    # ------------------------------------------------------------------
+
+    def _update_camera_slot(self, frame: Any, captured_at: float) -> None:
+        """把 BGR 帧写入共享帧槽（过滤空帧/全黑帧）。"""
+        arr = np.asarray(frame)
+        if arr.size == 0 or arr.ndim < 2 or np.all(arr == 0):
+            return
+        with self._camera_lock:
+            self._latest_frames[_CAMERA_SLOT_KEY] = np.array(arr, copy=True)
+            self._latest_frame_ts[_CAMERA_SLOT_KEY] = captured_at
+
+    def _refresh_frame_from_pipeline(self) -> None:
+        """在推流侧按需从 RealSense pipeline 拉取一帧并刷新帧槽。"""
+        pipeline = self._pipeline
+        if not self._connected or pipeline is None:
+            return
+        with self._capture_lock:
+            try:
+                frames = pipeline.wait_for_frames(1000)
+                color_frame = frames.get_color_frame()
+            except Exception:
+                logger.debug("[S05] Camera frame capture failed.", exc_info=True)
+                return
+        if color_frame is None:
+            return
+        self._update_camera_slot(color_frame.get_data(), time.monotonic())
+
+    def _maybe_refresh_frame(self, camera_id: str) -> None:
+        """帧槽中的帧超过刷新间隔时，按需从 pipeline 拉取新帧。"""
+        interval = self._frame_refresh_interval_s
+        if interval > 0:
+            with self._camera_lock:
+                last_ts = self._latest_frame_ts.get(camera_id, 0.0)
+            if last_ts and (time.monotonic() - last_ts) < interval:
+                return
+        self._refresh_frame_from_pipeline()
+
+    def get_latest_frame(self, camera_id: str) -> Optional[np.ndarray]:
+        """返回指定相机的最近一帧 BGR 图像，无帧返回 None。"""
+        self._maybe_refresh_frame(camera_id)
+        with self._camera_lock:
+            frame = self._latest_frames.get(camera_id)
+            return None if frame is None else frame.copy()
+
+    def get_latest_timestamp(self, camera_id: str) -> float:
+        """返回最近一帧的采集时间戳（time.monotonic()），无帧返回 0.0。"""
+        with self._camera_lock:
+            return float(self._latest_frame_ts.get(camera_id, 0.0))
 
     def send_action(self, command: Mapping[str, Any]) -> None:
         """执行动作命令。
