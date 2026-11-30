@@ -291,26 +291,46 @@ class CameraManager:
           直接返回 ALREADY_ACTIVE，不重复创建 publisher/track；
         - ``all`` 语义：仅当没有任何相机激活/启动中时整组启动；否则视为
           幂等命中（避免重复建立第二个 Room 连接）。
+
+        断连自愈：wss 永久断连后 LiveKit 不会自动恢复，但 _active_cameras
+        仍保留（_on_wss_disconnected 仅上报告警）。此时若继续按幂等命中
+        返回 ALREADY_ACTIVE，服务端重发 CAMERA_START 将永远无法重建推流。
+        因此幂等判定必须校验 publisher 的真实连接状态：publisher 已断开时
+        清除残留 active 标记并继续走启动流程，由 _do_start_streaming 重建
+        publisher 与 track。
         """
         with self._lock:
+            # publisher 真实存活才算“已在推流”；断连后 _active_cameras
+            # 只是残留记录，不能据此短路 CAMERA_START。
+            stream_live = (
+                self._publisher is not None and self._publisher.connected
+            )
             if payload.camera_id == "all":
-                if self._active_cameras or self._pending_cameras:
-                    # 已有相机在推流/启动中 → 幂等返回 ALREADY_ACTIVE
+                if self._pending_cameras:
+                    # 启动作业进行中 → 幂等返回 ALREADY_ACTIVE
                     self._report_event(
                         "CAMERA_START", "all", "success",
                         error_code=ErrorCode.ALREADY_ACTIVE,
                     )
                     return
+                if self._active_cameras:
+                    if stream_live:
+                        # 已有相机在推流 → 幂等返回 ALREADY_ACTIVE
+                        self._report_event(
+                            "CAMERA_START", "all", "success",
+                            error_code=ErrorCode.ALREADY_ACTIVE,
+                        )
+                        return
+                    logger.warning(
+                        "CAMERA_START(all): publisher disconnected; clearing "
+                        "stale active cameras %s and rebuilding stream",
+                        sorted(self._active_cameras),
+                    )
+                    self._active_cameras.clear()
                 target_cameras = self._enumerate_available_cameras()
                 # 标记启动中（异步实际执行；STOP 竞态防护）
                 self._pending_cameras.update(target_cameras)
             else:
-                if payload.camera_id in self._active_cameras:
-                    self._report_event(
-                        "CAMERA_START", payload.camera_id, "success",
-                        error_code=ErrorCode.ALREADY_ACTIVE,
-                    )
-                    return
                 if payload.camera_id in self._pending_cameras:
                     # 启动中 → 幂等命中（异步启动尚未完成）
                     self._report_event(
@@ -318,6 +338,21 @@ class CameraManager:
                         error_code=ErrorCode.ALREADY_ACTIVE,
                     )
                     return
+                if payload.camera_id in self._active_cameras:
+                    if stream_live:
+                        self._report_event(
+                            "CAMERA_START", payload.camera_id, "success",
+                            error_code=ErrorCode.ALREADY_ACTIVE,
+                        )
+                        return
+                    logger.warning(
+                        "CAMERA_START(%s): publisher disconnected; clearing "
+                        "stale active cameras %s and rebuilding stream",
+                        payload.camera_id,
+                        sorted(self._active_cameras),
+                    )
+                    # publisher 已失效 → 所有 active 记录都不再对应有效 track
+                    self._active_cameras.clear()
                 if payload.camera_id not in set(self._enumerate_available_cameras()):
                     self._report_event(
                         "CAMERA_START", payload.camera_id, "failed",
@@ -333,11 +368,27 @@ class CameraManager:
             self._current_url = payload.url
             self._current_room = payload.room
 
-        self._ensure_loop()
-        asyncio.run_coroutine_threadsafe(
-            self._do_start_streaming(payload, target_cameras),
-            self._loop,
-        )
+        try:
+            self._ensure_loop()
+            asyncio.run_coroutine_threadsafe(
+                self._do_start_streaming(payload, target_cameras),
+                self._loop,
+            )
+        except Exception as e:
+            # 调度失败（事件循环不可用等）→ 必须清除 pending 标记，否则
+            # 后续 CAMERA_START 会永久命中“启动中”幂等分支返回
+            # ALREADY_ACTIVE，推流再也无法启动。
+            logger.error(
+                "CAMERA_START scheduling failed: %s", e, exc_info=True
+            )
+            with self._lock:
+                self._pending_cameras.difference_update(target_cameras)
+                self._stop_requested.difference_update(target_cameras)
+            self._report_event(
+                "CAMERA_START", payload.camera_id, "failed",
+                error_code=ErrorCode.CAMERA_START_FAILED,
+                error_msg=f"failed to schedule start: {e}",
+            )
 
     async def _do_start_streaming(
         self,
@@ -349,7 +400,29 @@ class CameraManager:
             try:
                 # 1. 连接 LiveKit Room（1 个 wss 连接，N 个 Track）
                 if not self._publisher or not self._publisher.connected:
-                    # 旧的 publisher 若已失效（被踢除/断连），先释放残留资源
+                    # 旧 publisher 已失效（wss 永久断连/被踢除残留）→ 释放
+                    # 残留资源并重建。旧 publisher 的 VideoSource 会随
+                    # disconnect() 关闭，绑定其上的取帧器必须一并停止；否则
+                    # 重建后 _start_camera_capture() 命中旧 capture 直接返回，
+                    # 新 VideoSource 永远收不到帧（黑屏/无帧）。
+                    for cid, capture in list(self._captures.items()):
+                        try:
+                            capture.stop()
+                        except Exception:
+                            logger.debug(
+                                "capture stop failed for %s during publisher "
+                                "rebuild", cid, exc_info=True,
+                            )
+                    self._captures.clear()
+                    with self._lock:
+                        if self._active_cameras:
+                            logger.warning(
+                                "Discarding stale active cameras %s while "
+                                "rebuilding disconnected publisher",
+                                sorted(self._active_cameras),
+                            )
+                            # 旧 Room 上不存在有效 track → 残留 active 均失效
+                            self._active_cameras.clear()
                     if self._publisher is not None:
                         try:
                             await self._publisher.disconnect()
@@ -358,6 +431,11 @@ class CameraManager:
                                 "stale publisher disconnect failed", exc_info=True
                             )
                         self._publisher = None
+                    # 旧 JWT 续签定时器绑定的是旧 Room 的 token；重建后按本次
+                    # CAMERA_START 携带的新 token 重新启动（步骤 3 会创建）。
+                    if self._jwt_renewal is not None:
+                        self._jwt_renewal.stop()
+                        self._jwt_renewal = None
                     self._publisher = StreamPublisher(
                         max_framerate=self.max_framerate,
                         max_bitrate=self.max_bitrate,
