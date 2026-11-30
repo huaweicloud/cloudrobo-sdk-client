@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from typing import Dict, List, Optional
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from cloudrobo_r2c.camera.enums import ErrorCode
 
@@ -54,6 +55,37 @@ _CAND_TYPE_NAMES = {
 _ICE_POLL_INTERVAL_S = 2.0
 _ICE_POLL_MAX_ATTEMPTS = 8
 
+# URL 查询参数中的凭据字段：日志中必须脱敏（wss URL 常带 access_token）。
+_SENSITIVE_QUERY_KEYS = frozenset({"access_token", "token", "jwt"})
+
+
+def redact_url(url: str) -> str:
+    """脱敏 URL 查询参数中的 token，供日志输出使用。"""
+    if not url:
+        return url
+    try:
+        parts = urlsplit(url)
+        if not parts.query:
+            return url
+        query = [
+            (k, "REDACTED" if k.lower() in _SENSITIVE_QUERY_KEYS else v)
+            for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        ]
+        return urlunsplit(
+            (parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment)
+        )
+    except Exception:
+        return "<unparsable-url>"
+
+
+def endpoint_key(url: str) -> str:
+    """返回忽略 query 的接入端点（用于判断服务端是否轮换了 LiveKit 节点）。"""
+    try:
+        parts = urlsplit(url)
+        return f"{parts.scheme}://{parts.netloc}{parts.path}"
+    except Exception:
+        return url
+
 
 class StreamPublisher:
     """LiveKit WebRTC 推流管理器。
@@ -77,6 +109,8 @@ class StreamPublisher:
                 "livekit-rtc is not installed; camera streaming unavailable"
             )
         self._room: Optional[rtc.Room] = None
+        # 当前连接使用的 wss URL（不含 query 的端点在 endpoint_key 中比较）
+        self._url: str = ""
         self._sources: Dict[str, rtc.VideoSource] = {}
         self._tracks: Dict[str, rtc.LocalVideoTrack] = {}
         self._publications: Dict[str, rtc.LocalTrackPublication] = {}
@@ -89,6 +123,10 @@ class StreamPublisher:
         # 本地主动断开标记：disconnect() 时置位，抑制 SDK 同步触发的
         # "disconnected" 回调上报（避免 CAMERA_STOP 误报 wss 断连告警）
         self._local_disconnect = False
+        # 该 publisher 已被上层丢弃（disconnect 后不再复用）：此后忽略
+        # 旧 Room 可能延迟投递的 reconnected/disconnected 事件，避免旧
+        # 连接回调干扰新建的重连/推流流程。
+        self._closed = False
         # ICE 诊断状态
         self._conn_state: Optional[int] = None
         self._ice_poll_task: Optional[asyncio.Task] = None
@@ -96,6 +134,11 @@ class StreamPublisher:
     @property
     def connected(self) -> bool:
         return self._connected
+
+    @property
+    def current_url(self) -> str:
+        """当前连接使用的 wss URL（未连接时为上一次连接值）。"""
+        return self._url
 
     async def connect(self, url: str, token: str, room: str) -> None:
         """连接 LiveKit Room 并注册事件回调。"""
@@ -105,7 +148,7 @@ class StreamPublisher:
 
         # ICE 诊断：连接前记录目标地址，供后续候选比对
         logger.info(
-            "LiveKit connect begin: url=%s room=%s", url, room,
+            "LiveKit connect begin: url=%s room=%s", redact_url(url), room,
         )
         # 在媒体建立窗口内启动周期 ICE 诊断轮询（连接成功后自动 dump 并停止）
         self._start_ice_poll()
@@ -125,6 +168,7 @@ class StreamPublisher:
             self._cancel_ice_poll()
             raise
         self._connected = True
+        self._url = url
         logger.info("LiveKit Room connected: room=%s", room)
         # 连接成功 → 立即 dump 一次 ICE 候选对（含本地/远端地址）
         await self._dump_ice_diagnostics("connected")
@@ -245,6 +289,7 @@ class StreamPublisher:
         """
         self._cancel_ice_poll()
         self._local_disconnect = True
+        self._closed = True
         if self._room is not None:
             try:
                 await self._room.disconnect()
@@ -272,9 +317,9 @@ class StreamPublisher:
         此时 ``_local_disconnect`` 为 True，直接返回不上报——停止推流不是
         断连故障。
         """
-        if self._local_disconnect:
+        if self._local_disconnect or self._closed:
             logger.debug(
-                "LiveKit Room disconnected (local, reason=%s)", reason,
+                "LiveKit Room disconnected (local/closed, reason=%s)", reason,
             )
             self._connected = False
             self._cancel_ice_poll()
@@ -308,6 +353,10 @@ class StreamPublisher:
 
     def _on_reconnected(self) -> None:
         """Room 重连成功，SDK 自动重新 publish Track。"""
+        if self._local_disconnect or self._closed:
+            # 旧 Room 的延迟事件：上层已丢弃该 publisher，忽略
+            logger.debug("LiveKit Room reconnected after local close; ignored")
+            return
         self._connected = True
         logger.info("LiveKit Room reconnected, tracks auto-republished")
         if self._on_reconnected_cb is not None:

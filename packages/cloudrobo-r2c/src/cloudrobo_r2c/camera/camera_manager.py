@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+import time
 from typing import Any, Dict, List, Optional
 
 from cloudrobo_r2c.camera.camera_capture import CameraCapture
@@ -21,13 +22,21 @@ from cloudrobo_r2c.camera.enums import (
     ErrorCode,
     EventSeverity,
 )
-from cloudrobo_r2c.camera.jwt_renewal import JwtRenewalManager
+from cloudrobo_r2c.camera.jwt_renewal import (
+    JwtRenewalManager,
+    extract_jti,
+    publish_token_renew_request,
+)
 from cloudrobo_r2c.camera.models import (
     build_alarm_clear_event,
     build_alarm_event,
     build_command_result_event,
 )
-from cloudrobo_r2c.camera.stream_publisher import StreamPublisher
+from cloudrobo_r2c.camera.stream_publisher import (
+    StreamPublisher,
+    endpoint_key,
+    redact_url,
+)
 from cloudrobo_r2c.core.interfaces import ICameraFrameSource
 from cloudrobo_r2c.common.models import CameraCommand, CameraCapability
 
@@ -65,6 +74,18 @@ class CameraManager:
         self._current_jwt: Optional[str] = None
         self._current_url: Optional[str] = None
         self._current_room: Optional[str] = None
+        # 本次推流会话的 camera_id（CAMERA_START 原值，用于续签/恢复请求）
+        self._current_camera_id: str = "all"
+        # 最新凭据的 JWT 有效期 / 续签窗口（RTC_TOKEN_RENEW 会刷新）
+        self._current_expires_in: int = 0
+        self._current_renewal_before: int = 0
+        # 凭据版本号：RTC_TOKEN_RENEW 更新 url/token 时递增。断连自愈
+        # 协程据此判断是否已收到服务端轮换后的新接入信息。
+        self._credential_seq: int = 0
+        # 断连自愈（wss 永久断连后由 CameraManager 主动重建连接）
+        self._recovering: bool = False
+        self._recovery_generation: int = 0
+        self._recovery_cancel = threading.Event()
         self._active_cameras: set = set()
         # 启动/停止进行中的相机（TOCTOU 竞态防护：STOP 到达时相机可能
         # 尚未进入 _active_cameras 但已在启动中，不能直接判定 NOT_ACTIVE）
@@ -169,6 +190,57 @@ class CameraManager:
     @property
     def max_framerate(self) -> int:
         return int(self._cfg_get("max_framerate", 20))
+
+    # ── 断连自愈配置 ────────────────────────────────────────────────────────
+
+    @property
+    def reconnect_enabled(self) -> bool:
+        return bool(self._cfg_get("reconnect_enabled", True))
+
+    @property
+    def reconnect_grace_s(self) -> float:
+        """wss 最终断连后的宽限期：等待 LiveKit 内建重连收尾。"""
+        try:
+            return max(float(self._cfg_get("reconnect_grace_s", 1.0)), 0.0)
+        except (TypeError, ValueError):
+            return 1.0
+
+    @property
+    def reconnect_initial_backoff_s(self) -> float:
+        try:
+            return max(
+                float(self._cfg_get("reconnect_initial_backoff_s", 1.0)), 0.05
+            )
+        except (TypeError, ValueError):
+            return 1.0
+
+    @property
+    def reconnect_max_backoff_s(self) -> float:
+        try:
+            return max(
+                float(self._cfg_get("reconnect_max_backoff_s", 30.0)),
+                self.reconnect_initial_backoff_s,
+            )
+        except (TypeError, ValueError):
+            return 30.0
+
+    @property
+    def reconnect_credential_timeout_s(self) -> float:
+        """等待 RTC_TOKEN_RENEW 返回新 url/token 的超时。"""
+        try:
+            return max(
+                float(self._cfg_get("reconnect_credential_timeout_s", 5.0)), 0.0
+            )
+        except (TypeError, ValueError):
+            return 5.0
+
+    @property
+    def reconnect_max_duration_s(self) -> float:
+        """自愈总时长上限；0 表示持续重试直到成功/STOP/清理。"""
+        try:
+            return max(float(self._cfg_get("reconnect_max_duration_s", 0.0)), 0.0)
+        except (TypeError, ValueError):
+            return 0.0
 
     @property
     def camera_overrides(self) -> Dict[str, Dict[str, int]]:
@@ -281,6 +353,35 @@ class CameraManager:
                 exc_info=True,
             )
 
+    # ── 断连自愈（取消信号） ────────────────────────────────────────────────
+
+    def _cancel_recovery_locked(self) -> None:
+        """取消进行中的断连自愈（调用方需持有 ``_lock``）。
+
+        通过递增 generation + 置位取消事件让自愈协程在每个等待点退出；
+        协程自身的 ``finally`` 会将 ``_recovering`` 复位。
+        """
+        self._recovery_generation += 1
+        self._recovery_cancel.set()
+
+    def _cache_credentials_locked(self, payload: CameraCommand) -> None:
+        """缓存 CAMERA_START 携带的最新接入凭据（调用方需持有 ``_lock``）。
+
+        服务端可能在任意 CAMERA_START 中轮换 wss URL/token，因此即使本次
+        指令最终按幂等返回 ALREADY_ACTIVE，也必须更新缓存，保证后续断连
+        自愈使用最新 URL。
+        """
+        if payload.token:
+            self._current_jwt = payload.token
+        if payload.url:
+            self._current_url = payload.url
+        if payload.room:
+            self._current_room = payload.room
+        if payload.expires_in:
+            self._current_expires_in = int(payload.expires_in)
+        if payload.renewal_before:
+            self._current_renewal_before = int(payload.renewal_before)
+
     # ── CAMERA_START ────────────────────────────────────────────────────────
 
     def start_streaming(self, payload: CameraCommand) -> None:
@@ -300,13 +401,27 @@ class CameraManager:
         publisher 与 track。
         """
         with self._lock:
+            # 每次 CAMERA_START 都可能携带轮换后的 url/token：先更新缓存，
+            # 即使本次按幂等返回 ALREADY_ACTIVE，后续断连自愈也能用最新凭据。
+            self._cache_credentials_locked(payload)
             # publisher 真实存活才算“已在推流”；断连后 _active_cameras
             # 只是残留记录，不能据此短路 CAMERA_START。
             stream_live = (
                 self._publisher is not None and self._publisher.connected
             )
+            if stream_live and payload.url and self._publisher is not None:
+                live_url = getattr(self._publisher, "current_url", "")
+                if live_url and endpoint_key(live_url) != endpoint_key(payload.url):
+                    logger.warning(
+                        "CAMERA_START carries a rotated wss endpoint while "
+                        "streaming; keeping the current connection and caching "
+                        "the new endpoint for the next reconnect "
+                        "(live=%s new=%s)",
+                        redact_url(live_url),
+                        redact_url(payload.url),
+                    )
             if payload.camera_id == "all":
-                if self._pending_cameras:
+                if self._pending_cameras and not self._recovering:
                     # 启动作业进行中 → 幂等返回 ALREADY_ACTIVE
                     self._report_event(
                         "CAMERA_START", "all", "success",
@@ -315,23 +430,29 @@ class CameraManager:
                     return
                 if self._active_cameras:
                     if stream_live:
-                        # 已有相机在推流 → 幂等返回 ALREADY_ACTIVE
-                        self._report_event(
-                            "CAMERA_START", "all", "success",
-                            error_code=ErrorCode.ALREADY_ACTIVE,
+                        if not self._recovering:
+                            # 已有相机在推流 → 幂等返回 ALREADY_ACTIVE
+                            self._report_event(
+                                "CAMERA_START", "all", "success",
+                                error_code=ErrorCode.ALREADY_ACTIVE,
+                            )
+                            return
+                        # 自愈进行中但连接已恢复：不短路，继续按新凭据启动
+                    else:
+                        logger.warning(
+                            "CAMERA_START(all): publisher disconnected; clearing "
+                            "stale active cameras %s and rebuilding stream",
+                            sorted(self._active_cameras),
                         )
-                        return
-                    logger.warning(
-                        "CAMERA_START(all): publisher disconnected; clearing "
-                        "stale active cameras %s and rebuilding stream",
-                        sorted(self._active_cameras),
-                    )
-                    self._active_cameras.clear()
+                        self._active_cameras.clear()
                 target_cameras = self._enumerate_available_cameras()
                 # 标记启动中（异步实际执行；STOP 竞态防护）
                 self._pending_cameras.update(target_cameras)
             else:
-                if payload.camera_id in self._pending_cameras:
+                if (
+                    payload.camera_id in self._pending_cameras
+                    and not self._recovering
+                ):
                     # 启动中 → 幂等命中（异步启动尚未完成）
                     self._report_event(
                         "CAMERA_START", payload.camera_id, "success",
@@ -340,19 +461,22 @@ class CameraManager:
                     return
                 if payload.camera_id in self._active_cameras:
                     if stream_live:
-                        self._report_event(
-                            "CAMERA_START", payload.camera_id, "success",
-                            error_code=ErrorCode.ALREADY_ACTIVE,
+                        if not self._recovering:
+                            self._report_event(
+                                "CAMERA_START", payload.camera_id, "success",
+                                error_code=ErrorCode.ALREADY_ACTIVE,
+                            )
+                            return
+                        # 自愈进行中但连接已恢复：继续按新凭据启动
+                    else:
+                        logger.warning(
+                            "CAMERA_START(%s): publisher disconnected; clearing "
+                            "stale active cameras %s and rebuilding stream",
+                            payload.camera_id,
+                            sorted(self._active_cameras),
                         )
-                        return
-                    logger.warning(
-                        "CAMERA_START(%s): publisher disconnected; clearing "
-                        "stale active cameras %s and rebuilding stream",
-                        payload.camera_id,
-                        sorted(self._active_cameras),
-                    )
-                    # publisher 已失效 → 所有 active 记录都不再对应有效 track
-                    self._active_cameras.clear()
+                        # publisher 已失效 → 所有 active 记录都不再对应有效 track
+                        self._active_cameras.clear()
                 if payload.camera_id not in set(self._enumerate_available_cameras()):
                     self._report_event(
                         "CAMERA_START", payload.camera_id, "failed",
@@ -363,10 +487,10 @@ class CameraManager:
                 target_cameras = [payload.camera_id]
                 self._pending_cameras.add(payload.camera_id)
 
-            # 保存 JWT 信息
-            self._current_jwt = payload.token
-            self._current_url = payload.url
-            self._current_room = payload.room
+            # 新推流会话：记录会话 camera_id（用于续签/自愈请求），并取消
+            # 正在进行的断连自愈（新 CAMERA_START 凭据优先）
+            self._current_camera_id = payload.camera_id
+            self._cancel_recovery_locked()
 
         try:
             self._ensure_loop()
@@ -390,6 +514,87 @@ class CameraManager:
                 error_msg=f"failed to schedule start: {e}",
             )
 
+    async def _teardown_publisher(self, *, clear_active: bool) -> None:
+        """停止取帧器并断开当前 publisher（调用方需持有 ``_async_lock``）。
+
+        旧 publisher 的 VideoSource 会随 disconnect() 关闭，绑定其上的
+        取帧器必须一并停止；否则重建后 ``_start_camera_capture()`` 命中
+        旧 capture 直接返回，新 VideoSource 永远收不到帧（黑屏/无帧）。
+
+        Args:
+            clear_active: True 时清除 ``_active_cameras``（新 CAMERA_START
+                会重新枚举目标相机）；断连自愈传 False，保留期望恢复集合，
+                使 CAMERA_STOP 在恢复期间仍能拿到目标。
+        """
+        for cid, capture in list(self._captures.items()):
+            try:
+                capture.stop()
+            except Exception:
+                logger.debug(
+                    "capture stop failed for %s during publisher teardown",
+                    cid,
+                    exc_info=True,
+                )
+        self._captures.clear()
+        if clear_active:
+            with self._lock:
+                if self._active_cameras:
+                    logger.warning(
+                        "Discarding stale active cameras %s while rebuilding "
+                        "disconnected publisher",
+                        sorted(self._active_cameras),
+                    )
+                    self._active_cameras.clear()
+        if self._publisher is not None:
+            try:
+                await self._publisher.disconnect()
+            except Exception:
+                logger.debug("stale publisher disconnect failed", exc_info=True)
+            self._publisher = None
+
+    async def _create_publisher(self, url: str, token: str, room: str) -> None:
+        """创建并连接新的 StreamPublisher（调用方需持有 ``_async_lock``）。"""
+        self._publisher = StreamPublisher(
+            max_framerate=self.max_framerate,
+            max_bitrate=self.max_bitrate,
+            on_kicked=self._on_kicked,
+            on_disconnected=self._on_wss_disconnected,
+            on_reconnected=self._on_wss_reconnected,
+        )
+        await self._publisher.connect(url=url, token=token, room=room)
+
+    def _stop_jwt_renewal(self) -> None:
+        """停止当前 JWT 续签定时器（重连/停流时旧 token 已失效）。"""
+        if self._jwt_renewal is not None:
+            try:
+                self._jwt_renewal.stop()
+            except Exception:
+                logger.debug("jwt renewal stop failed", exc_info=True)
+            self._jwt_renewal = None
+
+    def _start_jwt_renewal(
+        self,
+        token: str,
+        expires_in: int,
+        renewal_before: int,
+        camera_id: str,
+    ) -> None:
+        """按给定 token 启动 JWT 续签定时器（已存在则跳过）。"""
+        if self._jwt_renewal is not None or not token:
+            return
+        self._jwt_renewal = JwtRenewalManager(
+            session=self._session,
+            on_token_renewed=self._on_token_renewed,
+            on_renew_failed=self._on_renew_failed,
+            on_renew_succeeded=self._on_renew_succeeded,
+        )
+        self._jwt_renewal.start(
+            jwt=token,
+            expires_in=expires_in,
+            renewal_before=renewal_before,
+            camera_id=camera_id,
+        )
+
     async def _do_start_streaming(
         self,
         payload: CameraCommand,
@@ -397,56 +602,21 @@ class CameraManager:
     ) -> None:
         """异步执行推流启动（经 _async_lock 序列化，不可重入交错）。"""
         async with self._get_async_lock():
+            rebuilt = False
+            started_any = False
             try:
                 # 1. 连接 LiveKit Room（1 个 wss 连接，N 个 Track）
                 if not self._publisher or not self._publisher.connected:
+                    rebuilt = True
                     # 旧 publisher 已失效（wss 永久断连/被踢除残留）→ 释放
-                    # 残留资源并重建。旧 publisher 的 VideoSource 会随
-                    # disconnect() 关闭，绑定其上的取帧器必须一并停止；否则
-                    # 重建后 _start_camera_capture() 命中旧 capture 直接返回，
-                    # 新 VideoSource 永远收不到帧（黑屏/无帧）。
-                    for cid, capture in list(self._captures.items()):
-                        try:
-                            capture.stop()
-                        except Exception:
-                            logger.debug(
-                                "capture stop failed for %s during publisher "
-                                "rebuild", cid, exc_info=True,
-                            )
-                    self._captures.clear()
-                    with self._lock:
-                        if self._active_cameras:
-                            logger.warning(
-                                "Discarding stale active cameras %s while "
-                                "rebuilding disconnected publisher",
-                                sorted(self._active_cameras),
-                            )
-                            # 旧 Room 上不存在有效 track → 残留 active 均失效
-                            self._active_cameras.clear()
-                    if self._publisher is not None:
-                        try:
-                            await self._publisher.disconnect()
-                        except Exception:
-                            logger.debug(
-                                "stale publisher disconnect failed", exc_info=True
-                            )
-                        self._publisher = None
+                    # 残留资源并重建。CAMERA_START 会重新枚举目标相机，
+                    # 因此清除残留 active 标记。
+                    await self._teardown_publisher(clear_active=True)
                     # 旧 JWT 续签定时器绑定的是旧 Room 的 token；重建后按本次
                     # CAMERA_START 携带的新 token 重新启动（步骤 3 会创建）。
-                    if self._jwt_renewal is not None:
-                        self._jwt_renewal.stop()
-                        self._jwt_renewal = None
-                    self._publisher = StreamPublisher(
-                        max_framerate=self.max_framerate,
-                        max_bitrate=self.max_bitrate,
-                        on_kicked=self._on_kicked,
-                        on_disconnected=self._on_wss_disconnected,
-                        on_reconnected=self._on_wss_reconnected,
-                    )
-                    await self._publisher.connect(
-                        url=payload.url,
-                        token=payload.token,
-                        room=payload.room,
+                    self._stop_jwt_renewal()
+                    await self._create_publisher(
+                        payload.url, payload.token, payload.room
                     )
 
                 # 2. 逐路启动相机采集 + publish Track
@@ -474,6 +644,7 @@ class CameraManager:
                         with self._lock:
                             self._active_cameras.add(camera_id)
                             self._pending_cameras.discard(camera_id)
+                        started_any = True
 
                         self._report_event("CAMERA_START", camera_id, "success")
                         # 重新推流成功 → 消除此前被服务端踢除（BITRATE_EXCEEDED）告警
@@ -489,23 +660,44 @@ class CameraManager:
                             error_msg=str(e),
                         )
 
-                # 3. 启动 JWT 续签定时器
-                if self._jwt_renewal is None and self._active_cameras:
-                    self._jwt_renewal = JwtRenewalManager(
-                        session=self._session,
-                        on_token_renewed=self._on_token_renewed,
-                        on_renew_failed=self._on_renew_failed,
-                        on_renew_succeeded=self._on_renew_succeeded,
+                # 断连后通过 CAMERA_START 成功重建连接 → 消除 wss 断连告警
+                if rebuilt and started_any:
+                    with self._lock:
+                        recovered_ids = ",".join(sorted(self._active_cameras))
+                    self._clear_alarm(
+                        ErrorCode.WSS_CONNECT_FAILED,
+                        camera_id=recovered_ids,
                     )
-                    self._jwt_renewal.start(
-                        jwt=payload.token,
-                        expires_in=payload.expires_in,
-                        renewal_before=payload.renewal_before,
-                        camera_id=payload.camera_id,
+
+                # 3. 启动 JWT 续签定时器（使用凭据缓存中的最新 token：可能
+                # 已被并发到达的 RTC_TOKEN_RENEW 刷新）
+                if self._active_cameras:
+                    (
+                        _,
+                        latest_token,
+                        _,
+                        latest_expires,
+                        latest_renewal,
+                        _,
+                    ) = self._snapshot_credentials()
+                    if (
+                        self._jwt_renewal is not None
+                        and latest_token
+                        and self._jwt_renewal.current_jwt != latest_token
+                    ):
+                        self._stop_jwt_renewal()
+                    self._start_jwt_renewal(
+                        latest_token or payload.token,
+                        latest_expires or payload.expires_in,
+                        latest_renewal or payload.renewal_before,
+                        payload.camera_id,
                     )
 
             except Exception as e:
-                logger.error("CAMERA_START failed: %s", e)
+                logger.error(
+                    "CAMERA_START failed: %s",
+                    str(e).replace(payload.url, redact_url(payload.url)),
+                )
                 # 连接级失败（Room connect 失败等）→ 全部目标相机回滚 + 清 pending
                 for cid in target_cameras:
                     try:
@@ -595,6 +787,8 @@ class CameraManager:
         ``_do_stop_streaming`` 停止——避免 CAMERA_STOP 被 START 竞态遗漏。
         """
         with self._lock:
+            # STOP 优先级高于断连自愈：取消进行中的重连
+            self._cancel_recovery_locked()
             if payload.camera_id == "all":
                 if not self._active_cameras and not self._pending_cameras:
                     self._report_event(
@@ -681,11 +875,335 @@ class CameraManager:
                 self._current_jwt = None
                 self._current_url = None
                 self._current_room = None
+                self._current_camera_id = "all"
+                self._current_expires_in = 0
+                self._current_renewal_before = 0
                 # 推流结束 → 清除全部激活告警（wss 断连/帧源/续签/被踢除）
                 self._clear_alarm(ErrorCode.WSS_CONNECT_FAILED)
                 self._clear_alarm("FRAME_SOURCE_STALL")
                 self._clear_alarm("JWT_RENEW_FAILED")
                 self._clear_alarm(ErrorCode.BITRATE_EXCEEDED)
+
+    # ── 断连自愈（wss 永久断连 / 接入 URL 轮换） ────────────────────────────
+
+    def _schedule_recovery(self, reason: str) -> None:
+        """wss 最终断连后调度应用层自愈（LiveKit 内建重连已放弃）。
+
+        仅在有相机处于推流状态时调度；被服务端踢除（PARTICIPANT_REMOVED）
+        不走本路径（等待服务端重新下发 CAMERA_START）。
+        """
+        if not self.reconnect_enabled:
+            logger.info(
+                "camera reconnect disabled; waiting for CAMERA_START (reason=%s)",
+                reason,
+            )
+            return
+        with self._lock:
+            if not self._active_cameras:
+                return
+            if self._publisher is not None and self._publisher.connected:
+                return
+            if self._recovering:
+                logger.debug(
+                    "camera recovery already running; ignore reason=%s", reason
+                )
+                return
+            self._recovering = True
+            self._recovery_generation += 1
+            generation = self._recovery_generation
+            self._recovery_cancel.clear()
+        try:
+            self._ensure_loop()
+            asyncio.run_coroutine_threadsafe(
+                self._do_recover_streaming(generation),
+                self._loop,
+            )
+            logger.warning(
+                "Scheduled camera stream recovery (generation=%d, reason=%s)",
+                generation,
+                reason,
+            )
+        except Exception:
+            with self._lock:
+                self._recovering = False
+            logger.error("Failed to schedule camera stream recovery", exc_info=True)
+
+    def _is_recovery_cancelled(self, generation: int) -> bool:
+        with self._lock:
+            return (
+                generation != self._recovery_generation
+                or self._recovery_cancel.is_set()
+            )
+
+    async def _sleep_cancellable(self, delay: float, generation: int) -> bool:
+        """可被 STOP/CAMERA_START 打断的 sleep（0.2s 粒度检查取消信号）。"""
+        deadline = time.monotonic() + max(delay, 0.0)
+        while True:
+            if self._is_recovery_cancelled(generation):
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return True
+            await asyncio.sleep(min(0.2, remaining))
+
+    def _snapshot_credentials(self):
+        """返回 (url, token, room, expires_in, renewal_before, credential_seq)。"""
+        with self._lock:
+            return (
+                self._current_url,
+                self._current_jwt,
+                self._current_room,
+                int(self._current_expires_in),
+                int(self._current_renewal_before),
+                self._credential_seq,
+            )
+
+    def _request_latest_credentials(self, camera_id: str) -> bool:
+        """主动请求续签，获取服务端最新的 url/token。
+
+        续签响应由 ``on_token_renewed`` 更新凭据并递增 ``_credential_seq``；
+        调用方通过 ``_wait_for_credential_update`` 等待。
+        """
+        with self._lock:
+            jwt = self._current_jwt
+        jti = extract_jti(jwt) if jwt else None
+        if not jti or self._session is None:
+            logger.warning(
+                "Cannot request fresh camera credentials "
+                "(jti=%s, session=%s)",
+                bool(jti),
+                self._session is not None,
+            )
+            return False
+        return publish_token_renew_request(self._session, jti, camera_id)
+
+    async def _wait_for_credential_update(
+        self,
+        prev_seq: int,
+        generation: int,
+        timeout_s: float,
+    ) -> bool:
+        """等待 RTC_TOKEN_RENEW 带来新的 url/token（含 URL 轮换）。"""
+        deadline = time.monotonic() + max(timeout_s, 0.0)
+        while True:
+            if self._is_recovery_cancelled(generation):
+                return False
+            with self._lock:
+                if self._credential_seq != prev_seq:
+                    return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            await asyncio.sleep(min(0.2, remaining))
+
+    async def _publish_recovered_tracks(
+        self,
+        targets: List[str],
+        generation: int,
+    ) -> List[str]:
+        """在新 publisher 上恢复 target 相机的 Track 与取帧器。"""
+        started: List[str] = []
+        for camera_id in targets:
+            if self._is_recovery_cancelled(generation):
+                break
+            try:
+                await self._publisher.create_and_publish_track(
+                    camera_id,
+                    width=self._camera_width(camera_id),
+                    height=self._camera_height(camera_id),
+                )
+                self._start_camera_capture(camera_id)
+                with self._lock:
+                    self._active_cameras.add(camera_id)
+                    self._pending_cameras.discard(camera_id)
+                    self._stop_requested.discard(camera_id)
+                started.append(camera_id)
+                # 重新推流成功 → 消除此前被服务端踢除的告警
+                self._clear_alarm(
+                    ErrorCode.BITRATE_EXCEEDED, camera_id=camera_id
+                )
+                logger.info("Recovered camera track: camera=%s", camera_id)
+            except Exception:
+                logger.warning(
+                    "Failed to recover camera track: camera=%s",
+                    camera_id,
+                    exc_info=True,
+                )
+                await self._rollback_start(camera_id)
+                with self._lock:
+                    self._active_cameras.discard(camera_id)
+                    self._pending_cameras.discard(camera_id)
+        return started
+
+    async def _do_recover_streaming(self, generation: int) -> None:
+        """断连自愈：用最新 URL/Token 重建 Room 并恢复全部相机 Track。
+
+        流程：
+        1. 宽限期等待 LiveKit 内建重连收尾（避免与 reconnected 竞态）；
+        2. 先用缓存的最新凭据尝试（短时断连 / URL 未轮换可直接恢复）；
+        3. 失败后主动发 token_renew_request，等待 RTC_TOKEN_RENEW 返回
+           服务端轮换后的 url+token，收到后立即用新凭据重试；
+        4. 指数退避重试，直到成功 / CAMERA_STOP / CAMERA_START / 清理。
+
+        说明：LiveKit 内建重连始终复用 ``Room.connect`` 时的旧 URL，无法
+        感知服务端轮换；因此永久断连后必须由本流程显式使用最新 URL 重建。
+        """
+        try:
+            if not await self._sleep_cancellable(
+                self.reconnect_grace_s, generation
+            ):
+                return
+            async with self._get_async_lock():
+                with self._lock:
+                    targets = sorted(self._active_cameras)
+                    camera_id = self._current_camera_id or "all"
+                if not targets:
+                    return
+                if self._publisher is not None and self._publisher.connected:
+                    return
+                if self._is_recovery_cancelled(generation):
+                    return
+                # 旧 publisher 不可用：停掉旧 capture（绑定旧 VideoSource），
+                # 断开旧 Room；保留 _active_cameras 作为“期望恢复集合”。
+                await self._teardown_publisher(clear_active=False)
+                self._stop_jwt_renewal()
+
+                attempt = 0
+                backoff = self.reconnect_initial_backoff_s
+                started_at = time.monotonic()
+                recovered = False
+                while not self._is_recovery_cancelled(generation):
+                    max_duration = self.reconnect_max_duration_s
+                    if (
+                        max_duration > 0
+                        and time.monotonic() - started_at >= max_duration
+                    ):
+                        logger.error(
+                            "Camera stream recovery timed out after %.0fs",
+                            max_duration,
+                        )
+                        break
+                    (
+                        url,
+                        token,
+                        room,
+                        expires_in,
+                        renewal_before,
+                        seq,
+                    ) = self._snapshot_credentials()
+                    if not url or not token:
+                        logger.warning(
+                            "No cached camera credentials; requesting renewal"
+                        )
+                        self._request_latest_credentials(camera_id)
+                        if not await self._wait_for_credential_update(
+                            seq,
+                            generation,
+                            self.reconnect_credential_timeout_s,
+                        ):
+                            if not await self._sleep_cancellable(
+                                backoff, generation
+                            ):
+                                break
+                            backoff = min(
+                                backoff * 2, self.reconnect_max_backoff_s
+                            )
+                        continue
+                    attempt += 1
+                    try:
+                        logger.info(
+                            "Camera recovery attempt %d: url=%s room=%s",
+                            attempt,
+                            redact_url(url),
+                            room,
+                        )
+                        await self._create_publisher(url, token, room)
+                        started = await self._publish_recovered_tracks(
+                            targets, generation
+                        )
+                        if not started:
+                            raise RuntimeError(
+                                "no camera tracks could be published"
+                            )
+                        # 连接期间可能又收到 RTC_TOKEN_RENEW（URL/token 轮换）
+                        # → 续签定时器使用最新 token，避免用已黑名单的旧 jti。
+                        (
+                            _,
+                            latest_token,
+                            _,
+                            latest_expires,
+                            latest_renewal,
+                            _,
+                        ) = self._snapshot_credentials()
+                        self._start_jwt_renewal(
+                            latest_token or token,
+                            latest_expires or expires_in,
+                            latest_renewal or renewal_before,
+                            camera_id,
+                        )
+                        with self._lock:
+                            recovered_ids = ",".join(
+                                sorted(self._active_cameras)
+                            )
+                        self._clear_alarm(
+                            ErrorCode.WSS_CONNECT_FAILED,
+                            camera_id=recovered_ids,
+                        )
+                        logger.info(
+                            "Camera stream recovered: %d/%d tracks "
+                            "(attempt=%d, url=%s)",
+                            len(started),
+                            len(targets),
+                            attempt,
+                            redact_url(url),
+                        )
+                        recovered = True
+                        return
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            "Camera recovery attempt %d failed: %s",
+                            attempt,
+                            str(exc).replace(url, redact_url(url)),
+                        )
+                        try:
+                            await self._teardown_publisher(clear_active=False)
+                        except Exception:
+                            logger.debug(
+                                "recovery cleanup failed", exc_info=True
+                            )
+                    # 旧 URL/Token 可能已失效（服务端轮换）→ 请求最新凭据
+                    self._request_latest_credentials(camera_id)
+                    got_new_credentials = await self._wait_for_credential_update(
+                        seq,
+                        generation,
+                        self.reconnect_credential_timeout_s,
+                    )
+                    if got_new_credentials:
+                        backoff = self.reconnect_initial_backoff_s
+                        continue
+                    if not await self._sleep_cancellable(
+                        backoff, generation
+                    ):
+                        break
+                    backoff = min(
+                        backoff * 2, self.reconnect_max_backoff_s
+                    )
+
+                if not recovered and not self._is_recovery_cancelled(generation):
+                    # 不可恢复：清空期望状态，等待服务端重新下发 CAMERA_START
+                    with self._lock:
+                        self._active_cameras.clear()
+                        self._pending_cameras.clear()
+                        self._stop_requested.clear()
+                    logger.error(
+                        "Camera stream recovery gave up; "
+                        "waiting for CAMERA_START"
+                    )
+        finally:
+            with self._lock:
+                self._recovering = False
 
     # ── 自动关流 ────────────────────────────────────────────────────────────
 
@@ -695,6 +1213,8 @@ class CameraManager:
             "Received auto-stop notification from cloud (no viewer timeout)"
         )
         with self._lock:
+            # 取消进行中的断连自愈
+            self._cancel_recovery_locked()
             targets = list(self._active_cameras | self._pending_cameras)
             # 启动中的相机标记停止意图（START 协程启动前会检查并放弃）
             self._stop_requested.update(self._pending_cameras)
@@ -707,18 +1227,40 @@ class CameraManager:
     # ── JWT 续签 ────────────────────────────────────────────────────────────
 
     def on_token_renewed(self, cmd: CameraCommand) -> None:
-        """接收 RTC_TOKEN_RENEW 命令，更新 JWT 缓存（预加载不重连）。"""
-        if self._jwt_renewal is not None:
+        """接收 RTC_TOKEN_RENEW 命令，更新最新 token/url 缓存（预加载不重连）。
+
+        服务端可能同时轮换接入 URL：``cmd.url`` 非空时更新 ``_current_url``，
+        后续断连自愈会使用这里保存的最新 URL 重建 LiveKit 连接。凭据版本号
+        ``_credential_seq`` 递增，用于唤醒正在等待新凭据的自愈协程。
+        """
+        changed = bool(cmd.token or cmd.url)
+        with self._lock:
+            if cmd.token:
+                self._current_jwt = cmd.token
+            if cmd.url:
+                self._current_url = cmd.url
+            if cmd.room:
+                self._current_room = cmd.room
+            if cmd.expires_in:
+                self._current_expires_in = int(cmd.expires_in)
+            if cmd.renewal_before:
+                self._current_renewal_before = int(cmd.renewal_before)
+            if changed:
+                self._credential_seq += 1
+
+        if cmd.token and self._jwt_renewal is not None:
             self._jwt_renewal.on_token_renewed(
                 cmd.token, cmd.expires_in, cmd.renewal_before
             )
-        else:
-            # 兜底：直接更新缓存
-            with self._lock:
-                self._current_jwt = cmd.token
+        elif cmd.token:
             logger.info(
                 "RTC_TOKEN_RENEW received (no renewal manager active); "
                 "JWT preloaded"
+            )
+        if cmd.url:
+            logger.info(
+                "RTC_TOKEN_RENEW preloaded rotated wss url: %s",
+                redact_url(cmd.url),
             )
 
     def _on_token_renewed(self, new_jwt: str, expires_in: int, renewal_before: int) -> None:
@@ -781,6 +1323,8 @@ class CameraManager:
 
         # 同步清除 active/pending 标记（受 _lock 保护，可安全在任意线程执行）
         with self._lock:
+            # 被服务端踢除不应触发自愈（等待服务端重新下发 CAMERA_START）
+            self._cancel_recovery_locked()
             for cid in camera_ids:
                 self._active_cameras.discard(cid)
                 self._pending_cameras.discard(cid)
@@ -836,17 +1380,22 @@ class CameraManager:
         logger.warning("wss disconnected, raising alarm: cameras=%s", camera_ids)
         self._report_alarm(
             ErrorCode.WSS_CONNECT_FAILED,
-            camera_id=",".join(camera_ids),
+            camera_id=",".join(sorted(camera_ids)),
             message="LiveKit wss connection lost, attempting auto-reconnect",
             severity=EventSeverity.MAJOR,
         )
+        # LiveKit 内建重连已放弃：启动应用层自愈（使用最新 URL/Token）
+        self._schedule_recovery("wss-disconnected")
 
     def _on_wss_reconnected(self, camera_ids: List[str]) -> None:
-        """wss 重连成功 → 消除断连告警。"""
+        """wss 重连成功 → 消除断连告警，并取消可能并发启动的自愈。"""
         logger.info("wss reconnected, clearing alarm: cameras=%s", camera_ids)
+        with self._lock:
+            # 内建重连已成功，避免应用层自愈随后拆掉健康连接
+            self._cancel_recovery_locked()
         self._clear_alarm(
             ErrorCode.WSS_CONNECT_FAILED,
-            camera_id=",".join(camera_ids),
+            camera_id=",".join(sorted(camera_ids)),
         )
 
     # -- 帧源 stall / 恢复 --
@@ -1030,6 +1579,9 @@ class CameraManager:
         """停机清理：停止推流、停止续签、释放异步循环。"""
         logger.info("CameraManager cleanup started")
         with self._lock:
+            # 停机：取消断连自愈，避免与停止流程并发重建连接
+            self._cancel_recovery_locked()
+            self._recovering = False
             targets = list(self._active_cameras | self._pending_cameras)
 
         if targets:
@@ -1061,6 +1613,7 @@ class CameraManager:
         # 兜底清空全部状态标记（异步循环分支也可能残留 _stop_requested）
         with self._lock:
             self._stop_requested.clear()
+            self._recovering = False
 
         if self._jwt_renewal is not None:
             try:
