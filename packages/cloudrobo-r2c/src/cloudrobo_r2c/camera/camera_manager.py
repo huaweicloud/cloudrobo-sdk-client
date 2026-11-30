@@ -1159,8 +1159,10 @@ class CameraManager:
                         )
                         recovered = True
                         return
-                    except asyncio.CancelledError:
-                        raise
+                    # asyncio.CancelledError 继承 BaseException，不会被
+                    # except Exception 捕获；任务取消会原样向上传播，不在此
+                    # 当作可重试的恢复失败处理，因此无需单独的 CancelledError
+                    # 分支。
                     except Exception as exc:
                         logger.warning(
                             "Camera recovery attempt %d failed: %s",
@@ -1569,8 +1571,6 @@ class CameraManager:
 
     @staticmethod
     def _now_ms() -> int:
-        import time
-
         return int(time.time() * 1000)
 
     # ── 清理 ────────────────────────────────────────────────────────────────

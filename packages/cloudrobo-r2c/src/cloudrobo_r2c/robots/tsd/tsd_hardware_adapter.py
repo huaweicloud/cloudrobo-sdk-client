@@ -405,9 +405,11 @@ class TSDHardwareAdapter(IRobotHardwareAdapter):
                     observation["do"] = [int(state.do_list[index]) for index in range(32)]
                 except (ValueError, IndexError) as exc:
                     logger.debug("[TSD] Failed to read do list: %s", exc)
-        except ConnectionError:
-            raise
         except Exception as exc:
+            # ConnectionError 必须向上抛出（由 @_with_reconnect 触发重连），
+            # 不能被通用异常分支的告警日志吞掉。
+            if isinstance(exc, ConnectionError):
+                raise
             logger.warning("[TSD] get_all_system_state failed: %s", exc)
 
         # 只有存在报警时才额外拉详细报警信息，避免每个周期都增加一次额外调用。
