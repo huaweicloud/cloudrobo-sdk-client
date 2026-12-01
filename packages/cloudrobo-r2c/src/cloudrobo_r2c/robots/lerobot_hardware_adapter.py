@@ -77,6 +77,8 @@ class LeRobotHardwareAdapter(IRobotHardwareAdapter, ICameraFrameSource):
         default_factory=dict, init=False, repr=False
     )
 
+    _bus_lock: Any = field(default_factory=threading.Lock, init=False, repr=False)
+
     @classmethod
     def from_config_file(
         cls,
@@ -167,7 +169,8 @@ class LeRobotHardwareAdapter(IRobotHardwareAdapter, ICameraFrameSource):
         if not callable(get_observation):
             raise TypeError("LeRobot robot instance must expose get_observation()")
 
-        observation = get_observation()
+        with self._bus_lock:
+            observation = get_observation()
         if not isinstance(observation, Mapping):
             raise TypeError(
                 f"robot.get_observation() must return a mapping, got {type(observation)!r}"
@@ -186,7 +189,8 @@ class LeRobotHardwareAdapter(IRobotHardwareAdapter, ICameraFrameSource):
         logger.debug(
             "Sending action to robot with command keys: %s", list(command.keys())
         )
-        send_action(command)
+        with self._bus_lock:
+            send_action(command)
 
     def get_runtime(self, tick: int = 0) -> Mapping[str, Any]:
         """Collector for the state/current publish topic (CurrentState frame).
