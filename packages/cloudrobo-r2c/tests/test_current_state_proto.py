@@ -1,8 +1,10 @@
 """Field-number tests for current_state.proto.
 
-按 2026-11-17 决策：`orientation` 以字段插入方式占 3（排在 location 之前），
-`location`/`joint_states`/`end_effector_states`/`end_effector_poses` 顺移为
-4/5/6/7。两端（发布与解析）须使用同一份 proto；本测试锁定该编号约定。
+current_states 采用合并格式：`location`（field 3）承载
+"当前朝向;当前地理位置"（如 "270;上海世博展览馆"，中间用分号隔开），
+无独立 orientation 字段；`joint_states`/`end_effector_states`/
+`end_effector_poses` 沿用 4/5/6。两端（发布与解析）须使用同一份 proto；
+本测试锁定该编号约定。
 """
 
 from __future__ import annotations
@@ -23,23 +25,23 @@ LEFT_POSE = [0.42, 0.33, 1.07, 0.24, 0.75, -0.57, 0.24]
 RIGHT_POSE = [0.44, -0.33, 1.02, -0.61, -0.19, -0.46, 0.62]
 
 
-def test_current_state_field_numbers_orientation_first():
+def test_current_state_field_numbers_location_combined():
     numbers = {f.name: f.number for f in current_state_pb2.CurrentState.DESCRIPTOR.fields}
     assert numbers["source"] == 1
     assert numbers["timestamp"] == 2
-    # orientation 插在 location 之前（field 3），其余字段顺移
-    assert numbers["orientation"] == 3
-    assert numbers["location"] == 4
-    assert numbers["joint_states"] == 5
-    assert numbers["end_effector_states"] == 6
-    assert numbers["end_effector_poses"] == 7
+    # location（"朝向;位置" 合并格式）恢复 field 3，其余字段不重排
+    assert numbers["location"] == 3
+    assert numbers["joint_states"] == 4
+    assert numbers["end_effector_states"] == 5
+    assert numbers["end_effector_poses"] == 6
+    # 合并格式下无独立 orientation 字段
+    assert "orientation" not in numbers
 
 
 def test_runtime_message_roundtrip_keeps_end_effector_poses():
     message = RunTimeMessage(
         timestamp=1,
-        location="lab",
-        orientation=90.0,
+        location="270;上海世博展览馆",
         end_effector_poses={
             "names": ["left", "right"],
             "pose": [LEFT_POSE, RIGHT_POSE],
@@ -47,8 +49,7 @@ def test_runtime_message_roundtrip_keeps_end_effector_poses():
     )
     payload = message.to_protobuf().SerializeToString()
     back = RunTimeMessage.from_protobuf(payload)
-    assert back.orientation == pytest.approx(90.0)
-    assert back.location == "lab"
+    assert back.location == "270;上海世博展览馆"
     assert list(back.end_effector_poses.names) == ["left", "right"]
     assert list(back.end_effector_poses.pose[0]) == pytest.approx(LEFT_POSE)
     assert list(back.end_effector_poses.pose[1]) == pytest.approx(RIGHT_POSE)
