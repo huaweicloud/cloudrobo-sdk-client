@@ -267,9 +267,14 @@ class CameraManager:
         return int(ov.get("height", self.default_height))
 
     def _camera_fps(self, camera_id: str) -> int:
-        """返回指定相机的推流帧率（camera_overrides → default_fps）。"""
+        """返回指定相机的推流帧率（camera_overrides → default_fps）。
+
+        ``max_framerate`` 是全局帧率上限：单路覆盖值只能低于它，
+        避免采集端持续产出超过编码上限的无效帧。
+        """
         ov = self.camera_overrides.get(camera_id, {})
-        return int(ov.get("fps", self.default_fps))
+        fps = int(ov.get("fps", self.default_fps))
+        return max(1, min(fps, self.max_framerate))
 
     # ── 初始化 ──────────────────────────────────────────────────────────────
 
@@ -766,6 +771,7 @@ class CameraManager:
             default_width=self.default_width,
             default_height=self.default_height,
             default_fps=self.default_fps,
+            max_framerate=self.max_framerate,
             camera_overrides=self.camera_overrides,
             camera_source_map=self.camera_source_map,
         )

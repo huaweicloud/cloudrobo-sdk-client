@@ -691,6 +691,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         level=log_level,
         format=log_format,
         handlers=handlers,
+        force=True,
     )
 
     try:
