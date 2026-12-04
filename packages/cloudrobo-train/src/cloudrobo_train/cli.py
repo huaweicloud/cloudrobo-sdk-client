@@ -213,7 +213,7 @@ def _render_task_table(payload, sim_rl=False):
         else:
             mode = t.get("train_mode")
             mode_zh = {
-                "MODEL_TUNING": "模型调优",
+                "MODEL_TUNING": "快速训练",
                 "CUSTOM_TRAINING": "自定义训练",
                 "TRAIN_FROM_SCRATCH": "无基模型训练(历史)",
             }.get(mode, mode or "-")
