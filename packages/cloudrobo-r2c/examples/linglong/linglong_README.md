@@ -1,0 +1,129 @@
+# 灵龙-H（LingLong-H）R2C 接入启动指南
+
+灵龙-H 全身（双臂 7+7 / 腰 4 / 头 2 / 双夹爪 / 末端位姿 / 底盘）经官方
+`linglong_h_sdk`（UDP：控制 3336、状态 3333、模式 4141、底盘 TCP
+19205/19204）接入 cloudrobo-r2c。适配器以**三方 out-of-tree 包**经
+entry-points 注册（与 `examples/songyi/robot` 同模式）：
+
+| entry point | 说明 |
+|---|---|
+| `linglong` | 真机（`hardware.type: "linglong"`） |
+| `linglong_mock` | 软件仿真，无 SDK/无 socket（`hardware.type: "linglong_mock"`） |
+
+## 0. 前置准备
+
+```bash
+# 1. 激活环境（已 editable 安装 hw-cloudrobo-r2c）
+cd <repo>/packages/cloudrobo-r2c
+
+# 2. 安装本适配器包（注册 entry points）
+uv pip install -e examples/linglong/robot    # 或 pip install -e ...
+
+# 3. 灵龙 SDK 交付目录（纯 Python 模块，需 numpy/PyYAML）
+#    robot_config.yaml 的 config.sdk_root 指向其根目录
+#    （linglong_h_sdk/ 的上一级），例如：
+#    D:/CloudRobo/cloudrobo-sdk-client/linglong_h_python_sdk_20261130
+
+# 4. 确认本体网络可达（默认 192.168.1.28；底盘 192.168.1.204）
+ping 192.168.1.28
+```
+
+⚠️ **安全提醒**：双层 dry_run，真机执行前两层都必须为 `false`：
+- `runtime.dry_run`（sync_client 层）：action 不下发到硬件适配器
+- `hardware.config.dry_run`（硬件层）：`send_action` 只打印不执行
+
+`mode_manager.enable_on_connect: true` 会在连接时执行上使能时序（阻塞数
+秒）；首次联调建议置 `false`，确认现场控制权后再开。测试人员远离工作
+空间，急停可随时拍下。底盘动作前确认四周无障碍。
+
+## 1. 启动机器人主程序（cloudroboclient 统一入口）
+
+**方式 A：云端证书 bundle（正式接入 Cloudrobo 平台）**
+
+```bash
+python -m cloudrobo_r2c.cloudroboclient \
+    --robot-config examples/linglong/config/robot_config.yaml \
+    --bundle       config/cert_xxx.zip
+```
+
+**方式 B：本地 YAML（无 bundle，局域网联调）**
+
+```bash
+python -m cloudrobo_r2c.cloudroboclient \
+    --robot-config examples/linglong/config/robot_config.yaml
+```
+
+**Mock 仿真（无硬件）**：把 `--robot-config` 换成
+`examples/linglong/config/robot_mock_config.yaml`（entry point
+`linglong_mock`；观测/动作进程内闭环，关节/末端按限速平滑逼近）。
+
+| 参数 | 说明 |
+|---|---|
+| `--robot-config` | 机器人配置（runtime + hardware + 映射） |
+| `--bundle` | 主 session 云端证书；缺省回退 `--client-config` |
+| `--client-config` | 无 bundle 时的 YAML（project_id/device_id/endpoints/mode） |
+| `--duration` | 可选，N 秒后自动退出（0 = 一直运行） |
+| `--record` | 可选，录制 observation（.pkl） |
+
+## 2. 键盘命令（keyboard_control.keymap，真机配置）
+
+| 键 | 命令 | 说明 |
+|---|---|---|
+| `h` | `go_home` | 20 关节回 home_pose + 底盘停车（阻塞 ~2s） |
+| `b` | `chassis_stop` | 底盘停车（base_vel 目标清零） |
+| `u` / `j` | `robot_enable_up` / `robot_enable_down` | 上/下使能（UDP 4141，阻塞数秒） |
+| `n` / `t` | `robot_normal_mode` / `robot_retract_mode` | 普通 / 收拢模式 |
+| 空格 / `q` | 内置 | 暂停恢复 / 优雅退出 |
+
+## 3. 联调验证
+
+```bash
+# 终端 2：订阅观测，确认状态上行（20 关节名 + 末端位姿 + 夹爪 + extensions.chassis）
+python examples/observation_subscriber.py
+
+# 终端 3：云适配器（订阅观测 → round-robin 回发 ≥3 个安全动作）
+python examples/linglong/cloud_adapter.py --control-mode joint      # 关节+夹爪（默认）
+python examples/linglong/cloud_adapter.py --control-mode cartesian  # 末端位姿（观测基准 ±2cm 微动）
+python examples/linglong/cloud_adapter.py --control-mode chassis    # 底盘扩展通道（默认只发停车帧）
+python examples/linglong/cloud_adapter.py --control-mode chassis --chassis-vx 0.1  # 现场确认后匀速
+```
+
+推荐顺序：
+
+1. 先跑 mock 配置 + 观测订阅 → 确认上行字段/关节名对齐
+2. 加跑云适配器 joint 模式（mock 下动作推进仿真状态，可观测闭环）
+3. 真机：`dry_run` 双层 `true` 跑通链路 → 日志比对观测与动作
+4. 确认无误后双层 `dry_run: false`，**急停值守**下小步骤验证真机动作
+
+## 4. 能力与通道速查
+
+| 能力 | 上行（观测） | 下行（动作键） |
+|---|---|---|
+| 关节（20） | `joint_states.position/velocity/torque`（q/dq/tau；腰/头速度力矩 SDK 不提供，填 0） | `left_joints`/`right_joints`(7)、`waist_joints`(4)、`head_joints`(2)（mode=0） |
+| 末端位姿 | `end_effector_poses`（left_ee/right_ee/waist_ee，xyzrpy 6 维原样） | `left_eef`/`right_eef`/`waist_eef`（6 维 xyzrpy，mode=1） |
+| 夹爪 | `end_effector_states.position`（0~1，0 闭 1 开） | `left_gripper`/`right_gripper`（0~1） |
+| 底盘速度 | `extensions.chassis`（FLOAT32×3：vx、w、battery 0~1） | `extensions.chassis_vel`（FLOAT32×2：vx、w；未携带时速度目标保持） |
+| 模式/使能 | — | 键盘/命令：`go_home`、`chassis_stop`、`robot_enable_up` 等 |
+
+注意：
+
+- 关节组与末端组**互斥**（灵龙控制帧 mode=0/1 单选），混发会被拒绝。
+- 关节组按 `joint_states.names` 匹配（`source_name_ref`），单臂动作只覆盖对应组，
+  其余组保持上帧目标（灵龙控制帧全量下发，未写组沿用 SDK `ctrl` 当前值）。
+- `config.relative: true` 时动作组按叠加（增量）解析，默认全量覆盖。
+- 底盘速度目标在适配器内部**保持**；停车用 `chassis_stop` / `go_home` /
+  显式 `chassis_vel=[0,0]`。固定底盘场景设 `chassis.enabled: false`（速度
+  恒置零且不连底盘 TCP，等价于灵龙 README 的 `chassis_tcp_on_send=False`）。
+- SDK 发送端按 URDF 限位（各收紧 5°）自动钳制关节/夹爪目标；`home_pose`
+  与预制位姿已取限位内安全值，现场标定后替换。
+
+## 5. 常见问题
+
+| 现象 | 排查 |
+|---|---|
+| `cannot import linglong_h_sdk` | 核对 `config.sdk_root` 指向交付根目录（其下有 `linglong_h_sdk/`），并安装其依赖 numpy/PyYAML |
+| 观测全 0 / state UDP 超时告警 | 核对本体 IP 与状态口 3333 回包（灵龙 README 的 `read_state.py` 可单验） |
+| 电量为 NaN | 底盘 19204 状态链路异常；不影响其余观测 |
+| 上使能卡住数秒 | `RobotModeManager` 时序即如此（4s@50Hz + 1s）；避免在动作进行中触发 |
+| 底盘不动但机械臂在动 | `chassis.tcp_on_send` 或底盘 TCP 19205 链路；`chassis.enabled=false` 时速度恒零 |
+| mock 下动作不生效 | 确认 `runtime.dry_run: false`（mock 需动作推进仿真状态） |
