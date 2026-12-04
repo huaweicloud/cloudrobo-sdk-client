@@ -71,7 +71,8 @@ cloudrobo dataset eval create-task --name <name> --task-config <json> [--workspa
 | `dataset_name` | string | 是 | 数据集名称 |
 | `dataset_path` | string | 是 | 数据集OBS路径，如 `obs://bucket/path/` |
 | `image` | string | 是 | 容器镜像地址 |
-| `inputs` | string | 否 | 配置文件挂载，JSON 数组字符串。元素取自算子 `ext_metadata.inputs`，仅将 `url_path` 设为 OBS 目录（如机器人描述 `ROBOT_CONFIG_PATH`）；不需要自定义配置时省略 |
+| `inputs` | string | 否 | 配置文件挂载，JSON 数组字符串。元素取自算子 `ext_metadata.inputs`，仅将 `url_path` 设为 OBS 目录（如机器人描述 `ROBOT_CONFIG_PATH`），必须为 `obs://` 绝对路径且位于工作空间默认 OBS 路径下；`local_path`（容器本地路径）/`method_type`（获取方式）/`path_type`（路径类型）仅 proc 任务支持，eval 任务省略。不需要自定义配置时省略 |
+| `backflow` | string | 否 | 是否为数据回流调用（运行大屏内部使用的标识），取值 `"true"` / `"false"`，正则 `^(true\|false)$` 校验，缺省按 `"false"` 处理。使用 SDK 时无需设置 |
 | `worker_spec` | object | 是 | worker规格，如 `{"cpu":2,"memory":4}` |
 | `resource_pool_type` | string | 是 | 资源池类型（PUBLIC_POOL / DEDICATED_POOL） |
 | `description` | string | 否 | 任务描述 |
@@ -105,7 +106,7 @@ cloudrobo dataset eval list-tasks [--status <status>] [--name <name>] [--order-b
 
 | 选项 | 必填 | 说明 |
 |------|------|------|
-| `--status` | 否 | 状态过滤（逗号分隔，如 RUNNING,SUCCEEDED,FAILED） |
+| `--status` | 否 | 状态过滤（逗号分隔，如 RUNNING,SUCCEEDED,FAILED,POD_PENDING） |
 | `--name` | 否 | 按名称模糊查询 |
 | `--order-by` | 否 | 排序指标（start_at/update_at/finish_at/create_at） |
 | `--order` | 否 | 排序方式（DESC/ASC） |
@@ -257,7 +258,7 @@ cloudrobo dataset eval get-events --task-id <id> --job-name <job-name>
 | `--task-id` | 是 | 任务ID      |
 | `--job-name` | 是 | 事件所属job名称 |
 
-返回评测任务运行过程中的事件列表，包含事件类型（NORMAL/WARNING）、首次/最后发生时间（Unix 时间戳）、事件描述（message/cn_reason）及发生次数。
+返回评测任务运行过程中的事件列表，包含事件类型（NORMAL/WARNING）、首次/最后发生时间（ISO-8601 字符串，如 2026-11-25T11:21:33+08:00）、事件描述（message/cn_reason）及发生次数。
 
 ## 命令详情
 
@@ -276,6 +277,15 @@ cloudrobo dataset proc create-task --name <name> --algo-type <type> --task-confi
 | `--wait` | 否 | 创建后等待任务完成 |
 | `--timeout` | 否 | 等待超时秒数，默认1800（配合 `--wait` 使用） |
 | `--dry-run` | 否 | 仅预览 |
+
+**inputs 字段（可选）**：配置文件挂载，JSON 数组字符串。每个元素取自算子 `ext_metadata.inputs` 中的对应输入项，除下列字段外保持算子声明的原样：
+
+- `url_path`：设置为 OBS 目录，`obs://` 绝对路径或工作空间内相对路径（相对路径自动补全 `obs://<工作空间桶>/` 前缀）
+- `local_path`（可选）：容器本地路径，优先于默认挂载路径；同一任务内不允许重复
+- `method_type`（可选）：获取方式，`env`（默认，以环境变量注入容器）/ `param`（超参，以 `--<name> <local_path>` 追加到任务入口命令，不注入环境变量）
+- `path_type`（可选）：路径类型，`BUILD_IN_ASSET`（空间资产）/ `UDF_OBS_ASSET`（OBS）
+
+不需要自定义配置时省略 inputs 字段。
 
 **示例**:
 ```bash
@@ -312,7 +322,7 @@ cloudrobo dataset proc list-tasks [--status <status>] [--name <name>] [--order-b
 
 | 选项 | 必填 | 说明 |
 |------|------|------|
-| `--status` | 否 | 状态过滤（RUNNING/SUCCEEDED/FAILED 等） |
+| `--status` | 否 | 状态过滤（RUNNING/SUCCEEDED/FAILED/POD_PENDING 等） |
 | `--name` | 否 | 按名称模糊查询 |
 | `--order-by` | 否 | 排序指标（start_at/update_at/finish_at/create_at） |
 | `--order` | 否 | 排序方式（DESC/ASC） |
@@ -501,4 +511,4 @@ cloudrobo dataset proc get-events --task-id <id> --job-name <job-name>
 | `--task-id`  | 是 | 任务ID      |
 | `--job-name` | 是 | 事件所属job名称 |
 
-返回任务运行过程中的事件列表，包含事件类型（NORMAL/WARNING）、首次/最后发生时间（Unix 时间戳）、事件描述（message/cn_reason）及发生次数。
+返回任务运行过程中的事件列表，包含事件类型（NORMAL/WARNING）、首次/最后发生时间（ISO-8601 字符串，如 2026-11-25T11:21:33+08:00）、事件描述（message/cn_reason）及发生次数。
