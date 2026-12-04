@@ -1,0 +1,172 @@
+# 灵龙-H（LingLong-H）真机 R2C 配置（cloudroboclient 统一入口）
+#
+# 接入范围（linglong_h_sdk，UDP 协议）：
+# - 关节：左臂 7 + 右臂 7 + 腰 4 + 头 2 = 20 关节（观测 q/dq/tau；动作为关节目标）
+# - 末端位姿：左/右臂 + 腰（观测 epos xyzrpy；动作为 6 维 xyzrpy 期望）
+# - 夹爪：左右归一化开度 0~1（0 闭合、1 张开，SDK 发送前按 URDF 限位钳制）
+# - 底盘：期望线速度 vx + 角速度 w（UDP 控制帧字段；TCP 19205 联动下发；
+#   实际速度/电量经底盘 TCP 19204 查询，观测 extensions.chassis 上行）
+# - 模式：UDP 4141 上使能/下使能/普通/收拢（keyboard/云端 command）
+#
+# 安全提示（双层 dry_run，真机执行前两层都必须为 false）：
+# - runtime.dry_run（sync_client 层）：action 不下发到硬件适配器
+# - hardware.config.dry_run（硬件层）：send_action 只打印不执行
+# - mode_manager.enable_on_connect=true 会在连接时阻塞数秒执行上使能时序；
+#   首次联调建议 false，人工确认现场控制权后再开启
+# 真机测试必须有人值守急停；底盘动作前确认机器人四周无障碍。
+
+schema_version: "v2.1"
+
+runtime:
+  publish_hz: 30.0
+  max_duration_s: 0.0
+  dry_run: true                     # 首次联调保持 true，验证后再改 false
+  # 心跳自动发布（主 session {pid}/{did}/state/heartbeats）
+  heartbeat: { enabled: true, interval_ms: 600, jitter_ms: 50,
+               status: ONLINE, mode: AUTO }
+  action_response_timeout_s: 3.0
+  action_response_timeout_initial_s: 3.0
+  action_response_timeout_backoff: 3.0
+  max_enqueue_actions_per_chunk: 30
+  enable_action_chunk_alignment: false
+  skip_initial_observations: 1
+
+  keyboard_control:
+    # 空格 → 暂停/恢复；q → 优雅退出（内置）
+    enabled: true
+    keymap:
+      h: "go_home"          # 全关节回 home_pose + 底盘停车（阻塞 ~2s）
+      b: "chassis_stop"     # 底盘停车（base_vel 目标清零）
+      u: "robot_enable_up"      # 上使能（阻塞数秒，模式包 UDP 4141）
+      j: "robot_enable_down"    # 下使能
+      n: "robot_normal_mode"    # 普通模式
+      t: "robot_retract_mode"   # 收拢模式
+
+hardware:
+  type: "linglong"                  # entry point（r2c_sdk.adapters）
+  config:
+    # ── 灵龙 SDK 交付根目录（其下有 linglong_h_sdk/；懒加载）──────────
+    # 示例：D:/CloudRobo/cloudrobo-sdk-client/linglong_h_python_sdk_20261130
+    # 现场按实际解压路径填写；SDK 依赖 numpy/PyYAML（纯 Python 模块交付）
+    sdk_root: "D:/CloudRobo/cloudrobo-sdk-client/linglong_h_python_sdk_20261130"
+
+    # ── 本体 UDP（控制 3336 / 状态 3333）────────────────────────────
+    ip: "192.168.1.28"
+    cmd_port: 3336
+    state_port: 3333
+    auto_state_thread: true         # SDK 后台状态线程（LinglongHSdkClass）
+    state_timeout_s: 2.0            # 首帧状态 UDP 等待；超时仅告警不失败
+
+    # ── 底盘（TCP 速度命令 19205 / 状态查询 19204）─────────────────
+    # enabled=false：固定底盘场景——速度目标恒置零且不连接底盘 TCP
+    # （与灵龙 README 的 chassis_tcp_on_send=False + 底盘速度置零等价）
+    chassis:
+      enabled: true
+      ip: "192.168.1.204"
+      cmd_port: 19205
+      state_port: 19204
+      tcp_on_send: true             # SDK send() 联动底盘 TCP 速度命令
+      timeout_s: 0.2
+
+    # ── 模式管理（UDP 4141 上使能/模式包）──────────────────────────
+    mode_manager:
+      enabled: true
+      port: 4141
+      enable_on_connect: true       # connect 时自动上使能 + 摇操模式（阻塞数秒）
+
+    # ── 动作解析 ───────────────────────────────────────────────────
+    relative: false                 # true：动作组按叠加（增量）解析
+    dry_run: true                   # 硬件层 dry_run：首次联调保持 true
+
+    # ── go_home 复位 ───────────────────────────────────────────────
+    home_send_s: 2.0                # 复位保持帧时长（秒）
+    # 20 关节复位位（弧度）：取灵龙 SDK 控制帧默认安全位（腰部全零会撞
+    # URDF 限位）；SDK 发送前仍会按 joint_limits.py 钳制。现场标定后替换。
+    home_pose: [0.0, 0.35, 0.0, 0.0, 0.0, 0.0, 0.0,      # left arm
+                0.0, -0.35, 0.0, 0.0, 0.0, 0.0, 0.0,     # right arm
+                -0.2, 0.4, -0.2, 0.0,                    # waist
+                0.0, 0.1745]                             # head
+
+translator:
+  type: "configurable"
+
+# ── 上行：adapter.get_observation() → R2C Observations ────────────────
+device_to_r2c:
+  task: "linglong task"
+  mappings:
+    - target_key: "joint_states.names"
+      source_path: "joint_states.names"
+    - target_key: "joint_states.position"
+      source_path: "joint_states.position"
+    - target_key: "joint_states.velocity"
+      source_path: "joint_states.velocity"
+      required: false
+    - target_key: "joint_states.torque"
+      source_path: "joint_states.torque"
+      required: false
+    # 末端位姿：6 维 xyzrpy 原样直发（合规：pose 允许 6 或 7 元素）
+    - target_key: "end_effector_poses.names"
+      source_path: "end_effector_poses.names"
+    - target_key: "end_effector_poses.pose"
+      source_path: "end_effector_poses.pose"
+    - target_key: "end_effector_states.names"
+      source_path: "end_effector_states.names"
+    - target_key: "end_effector_states.position"
+      source_path: "end_effector_states.position"
+    # 底盘实际 [vx, w] + 电量(0~1)：自描述扩展字段 FLOAT32 × 3
+    - target_key: "extensions.chassis"
+      source_path: "extensions.chassis"
+      extension: { dtype: FLOAT32, shape: [3] }
+
+# ── 下行： R2C action step → adapter.send_action() 入参 ────────────────
+# 关节组按 joint_states.names 匹配（source_name_ref），单臂动作只覆盖对应组，
+# 其余组保持上帧目标；关节组与末端组混发会被适配器拒绝（mode=0/1 互斥）。
+r2c_to_device:
+  mappings:
+    - target: "left_joints"
+      source: "joint_states.position"
+      source_name_ref: ["left_arm_j1", "left_arm_j2", "left_arm_j3", "left_arm_j4",
+                        "left_arm_j5", "left_arm_j6", "left_arm_j7"]
+      required: false
+    - target: "right_joints"
+      source: "joint_states.position"
+      source_name_ref: ["right_arm_j1", "right_arm_j2", "right_arm_j3", "right_arm_j4",
+                        "right_arm_j5", "right_arm_j6", "right_arm_j7"]
+      required: false
+    - target: "waist_joints"
+      source: "joint_states.position"
+      source_name_ref: ["waist_j1", "waist_j2", "waist_j3", "waist_j4"]
+      required: false
+    - target: "head_joints"
+      source: "joint_states.position"
+      source_name_ref: ["head_j1", "head_j2"]
+      required: false
+    # 末端位姿（6 维 xyzrpy，与观测 epos 同帧同源；无四元数转换）
+    - target: "left_eef"
+      source: "end_effector_poses.left_ee.pose"
+      required: false
+    - target: "right_eef"
+      source: "end_effector_poses.right_ee.pose"
+      required: false
+    - target: "waist_eef"
+      source: "end_effector_poses.waist_ee.pose"
+      required: false
+    # 夹爪 0~1（0 闭合、1 张开）
+    - target: "left_gripper"
+      source: "end_effector_states.position"
+      source_name_ref: "left_gripper"
+      required: false
+    - target: "right_gripper"
+      source: "end_effector_states.position"
+      source_name_ref: "right_gripper"
+      required: false
+    # 底盘期望速度 [vx(m/s), w(rad/s)]：R2C 标准动作无底盘字段，走
+    # extensions 通道——云端 payload 携带
+    #   extensions.chassis_vel = {dtype: FLOAT32, shape: [2], data: <2f 小端>}
+    # translator 对 extension 先 ext_decode（→ ndarray float32[2]）再映射；
+    # 动作未携带该扩展时 base_vel 目标由适配器内部保持（连续动作段匀速行驶）。
+    # 停车：动作带 chassis_vel=[0,0]、keyboard 'b'（chassis_stop）或 go_home。
+    # 固定底盘场景（config.chassis.enabled=false）速度目标恒置零。
+    - target: "base_vel"
+      source: "extensions.chassis_vel"
+      required: false
