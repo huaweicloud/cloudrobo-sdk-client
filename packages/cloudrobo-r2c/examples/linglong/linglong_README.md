@@ -111,7 +111,7 @@ python examples/linglong/cloud_adapter.py --control-mode chassis --chassis-vx 0.
 | 夹爪 | `end_effector_states.position`（0~1，0 闭 1 开） | `left_gripper`/`right_gripper`（0~1） |
 | 底盘速度 | `extensions.chassis`（FLOAT32×3：vx、w、battery 0~1） | `extensions.chassis_vel`（FLOAT32×2：vx、w；未携带时速度目标保持） |
 | 模式/使能 | — | 键盘/命令：`go_home`、`chassis_stop`、`robot_enable_up` 等 |
-| `state/current` | `get_runtime` 组帧（关节/末端位姿/夹爪），**本地 30Hz**；上云由 forwarder 的 `sample_min_interval_s`（0.2s → 5Hz）降频 | — |
+| `state/current` | `get_runtime` 组帧（关节/末端位姿/夹爪），**本地 30Hz**；上云由 forwarder 的 `sample_min_interval_s`（0.2s → 5Hz）降频。关节角/角速度单位为**度**（deg、deg/s；观测仍按 SDK 原生弧度） | — |
 
 ### state/current 发布与相机推流
 
@@ -132,6 +132,10 @@ python examples/linglong/cloud_adapter.py --control-mode chassis --chassis-vx 0.
   `lcam-bridge` 常驻；适配器 venv 无需安装 rclpy。`camera_streaming` 段的
   `camera_device_map` / `camera_source_map` 用 head/left/right，
   `camera_overrides` 按 head 960x720、left/right 960x540 配置。
+- **能力周期重发**：`camera_streaming.capability_republish_interval_s`（默认 30s）
+  让 `device/camera_capability` 定期重发——转发链路没有 retained 语义，云端订阅
+  若晚于首次上报建立，只能靠后续重发拿到相机列表（云端 cameras 为空时优先
+  检查该值是否 >0 以及 forwarder 的 camera_capability 统计是否递增）。
 
 注意：
 

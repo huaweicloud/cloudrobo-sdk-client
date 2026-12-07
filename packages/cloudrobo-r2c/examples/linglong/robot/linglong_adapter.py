@@ -44,6 +44,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import threading
 import time
@@ -507,8 +508,14 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
             "joint_states": {
                 "type": [f"J{i + 1}" for i in range(len(joint_names))],
                 "names": joint_names,
-                "position": [float(v) for v in (joint.get("position") or [])],
-                "velocity": [float(v) for v in (joint.get("velocity") or [])],
+                # current_state 云端约定关节角/角速度为「度」（deg、deg/s）；
+                # 观测（observation）仍按 SDK 原生弧度上报，两者不混用
+                "position": [
+                    math.degrees(float(v)) for v in (joint.get("position") or [])
+                ],
+                "velocity": [
+                    math.degrees(float(v)) for v in (joint.get("velocity") or [])
+                ],
                 "torque": [float(v) for v in (joint.get("torque") or [])],
             },
             "end_effector_poses": {
