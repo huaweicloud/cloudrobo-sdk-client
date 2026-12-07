@@ -732,7 +732,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         level=log_level,
         format=log_format,
         handlers=handlers,
-        force=True,
+        force=True,  # CLI 入口可能已装 root handler；显式 handlers 必须生效
     )
 
     try:
