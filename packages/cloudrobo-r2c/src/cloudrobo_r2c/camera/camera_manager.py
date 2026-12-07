@@ -186,6 +186,11 @@ class CameraManager:
         return int(self._cfg_get("max_framerate", 20))
 
     @property
+    def camera_codec(self) -> str:
+        """能力上报的视频编码（须与 LiveKit 实际推流编码一致，默认 vp8）。"""
+        return str(self._cfg_get("codec", "vp8") or "vp8")
+
+    @property
     def camera_overrides(self) -> Dict[str, Dict[str, int]]:
         """每路相机独立推流配置：{camera_id: {width, height, fps}}。"""
         raw = self._cfg_get("camera_overrides", {}) or {}
@@ -245,6 +250,7 @@ class CameraManager:
             default_fps=self.default_fps,
             camera_overrides=self.camera_overrides,
             camera_source_map=self.camera_source_map,
+            codec=self.camera_codec,
         )
         logger.info(
             "Enumerated %d cameras: %s",
@@ -283,6 +289,7 @@ class CameraManager:
                         default_fps=self.default_fps,
                         camera_overrides=self.camera_overrides,
                         camera_source_map=self.camera_source_map,
+                        codec=self.camera_codec,
                     )
                     if caps:
                         self.publish_camera_capabilities(caps)
@@ -548,6 +555,7 @@ class CameraManager:
             default_fps=self.default_fps,
             camera_overrides=self.camera_overrides,
             camera_source_map=self.camera_source_map,
+            codec=self.camera_codec,
         )
         return [c.camera_id for c in caps]
 
