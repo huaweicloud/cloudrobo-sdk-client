@@ -81,10 +81,19 @@ dev = [
     "mypy",
 ]
 
+[project.scripts]
+genisom-l1 = "cloudrobo_r2c.robots.genisom.l1.cli:main"
+genisom-l1-keyboard = "cloudrobo_r2c.robots.genisom.l1.keyboard_r2c:main"
+genisom-l1-vln = "cloudrobo_r2c.robots.genisom.l1.vln:main"
+
 [project.entry-points."cloudrobo.groups"]
 r2c = "cloudrobo_r2c.cli:r2c"
 
 [project.entry-points."r2c_sdk.adapters"]
+genisom_l1 = "cloudrobo_r2c.robots.genisom.l1.adapter:create_adapter"
+genisom_l1_vln = "cloudrobo_r2c.robots.genisom.l1.vln_adapter:create_adapter"
+genisom_l1_safety = "cloudrobo_r2c.robots.genisom.l1.safety_adapter:create_adapter"
+genisom_l1_stand = "cloudrobo_r2c.robots.genisom.l1.stand_adapter:create_adapter"
 dummy = "cloudrobo_r2c.robots.dummy_robot:create_dummy_adapter"
 lerobot = "cloudrobo_r2c.robots.lerobot_hardware_adapter:create_lerobot_adapter"
 ros2 = "cloudrobo_r2c.robots.ros2_hardware_adapter:create_ros2_adapter"

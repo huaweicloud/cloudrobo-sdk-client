@@ -1,0 +1,83 @@
+# L1 device-side visual navigation. Only complete image/pose observations are published.
+schema_version: "v2.1"
+runtime:
+  publish_hz: 10
+  max_duration_s: 0.0
+  dry_run: true
+  action_response_timeout_s: 3.0
+  action_response_timeout_initial_s: 1.0
+  max_enqueue_actions_per_chunk: 1
+  skip_initial_observations: 0
+  keyboard_control:
+    enabled: false
+hardware:
+  type: genisom_l1_vln
+  config:
+    backend: native
+    host: ""  # Set the device host or export GENISOM_L1_HOST.
+    send_port: 8081
+    recv_port: 8080
+    allow_motion: false
+    allow_special: false
+    allow_full_input: false
+    navigation_sensors:
+      rtsp_url: ""  # Set the camera URL or export GENISOM_L1_RTSP_URL.
+      image_width: 640
+      camera_hz: 10
+      task_id: 10
+      # Upper bounds on the Ubuntu receive times of a decoded image, odom and IMU.
+      max_age_s: 0.5
+      max_skew_s: 0.15
+camera_streaming:
+  enabled: true
+  camera_device_map: {front: front}
+  default_width: 640
+  default_height: 360
+  default_fps: 10
+translator:
+  type: configurable
+device_to_r2c:
+  mappings:
+    - {target: id, source: vln_observation_id}
+    - {target: images.color.front, source: front_jpeg, transforms: jpeg_passthrough}
+    # Track-Flash binds its observation.image input to this camera key.
+    - {target: images.color.image, source: front_jpeg, transforms: jpeg_passthrough}
+    - {target: localization.odom_pose, source: odom_pose}
+    # The deployed Track-Flash signature looks up these three FLOAT32 inputs by name.
+    - {target: end_effector_states.names, default: [call_method, id, task_id]}
+    - {target: end_effector_states.position, source: flash_call_position}
+    - target: extensions.env_id
+      source: env_id
+      extension: {dtype: STRING, shape: []}
+    - target: extensions.task_id
+      source: task_id
+      extension: {dtype: INT32, shape: []}
+    - target: extensions.robot_pos_world
+      source: robot_pos_world
+      extension: {dtype: FLOAT32, shape: [2]}
+    - {target: joint_states.names, source: joint_names}
+    - {target: joint_states.position, source: joint_position}
+    - {target: joint_states.velocity, source: joint_velocity}
+    - {target: joint_states.torque, source: joint_torque}
+    - target: extensions.genisom_l1_status
+      source: status_json
+      extension: {dtype: STRING, shape: []}
+    - target: extensions.front_rx_ms
+      source: front_rx_ms
+      extension: {dtype: INT64, shape: []}
+    - target: extensions.odom_rx_ms
+      source: odom_rx_ms
+      extension: {dtype: INT64, shape: []}
+    - target: extensions.imu_rx_ms
+      source: imu_rx_ms
+      extension: {dtype: INT64, shape: []}
+r2c_to_device:
+  mappings:
+    - {target: vln_action, source: extensions.vln_action, required: false}
+    - {target: flash_joint_names, source: joint_states.names, required: false}
+    - {target: flash_joint_positions, source: joint_states.position, required: false}
+    - {target: flash_reply_names, source: end_effector_states.names, required: false}
+    - {target: flash_reply_positions, source: end_effector_states.position, required: false}
+    - {target: primitive, source: extensions.genisom_l1_primitive, required: false}
+    - {target: id, source: id}
+    - {target: timestamp, source: timestamp}
