@@ -87,6 +87,18 @@ hardware:
                 -0.2, 0.4, -0.2, 0.0,                    # waist
                 0.0, 0.1745]                             # head
 
+  # ── state/current 本地高频发布（30Hz），上云由 forwarder 降频 ─────────
+  # 本地：本绑定把 adapter.get_runtime() 组帧后以 rate_hz 发布到主 session；
+  # 上云：forwarder_config.yaml 的 state/current 路由按 sample_min_interval_s
+  # （0.2s → 5Hz）降采样转发（与既有链路一致，云端频率不变）。
+  topics:
+    "{project_id}/{device_id}/state/current":
+      proto: "cloudrobo_r2c.common.models:RunTimeMessage"
+      direction: "publish"
+      rate_hz: 30                    # 本地发布频率（Hz）
+      collector: "get_runtime"       # adapter.get_runtime → 观测同源组帧
+    # 说明：runtime.current_state（会话级周期上报）已废止，状态统一走本绑定。
+
 translator:
   type: "configurable"
 

@@ -463,6 +463,55 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
         self._last_observation = obs
         return obs
 
+    def get_runtime(self, tick: int = 0) -> Optional[Mapping[str, Any]]:
+        """Collector for ``{project_id}/{device_id}/state/current``。
+
+        本地发布频率由绑定 ``rate_hz`` 决定（示例配置 30Hz）；上云频率由
+        forwarder 的 ``state/current`` 路由 ``sample_min_interval_s`` 降频
+        （0.2 → 5Hz），本地高频 / 云端低频各取其值。
+
+        数据源与观测同源：最近一次 ``get_observation`` 的 joint_states /
+        end_effector_poses / end_effector_states 直取，避免状态发布线程与
+        推理循环各自重复读 SDK 状态帧；首个观测到来前返回 None（该帧跳过）。
+        """
+        if self.mock_enabled and not self._last_observation:
+            self._mock_step()
+        obs = self._last_observation
+        if not obs and self._robot is not None:
+            sens = self._robot.sens
+            obs = self._build_observation(sens)
+        if not obs:
+            return None
+        joint = obs.get("joint_states") or {}
+        ee_poses = obs.get("end_effector_poses") or {}
+        ee_states = obs.get("end_effector_states") or {}
+        joint_names = list(joint.get("names") or LINGLONG_JOINT_NAMES)
+        pose_names = list(ee_poses.get("names") or [])
+        state_names = list(ee_states.get("names") or [])
+        return {
+            "timestamp": int(time.time() * 1000),
+            # 静态地理位置（hardware.config.location，缺省空串）；
+            # 无朝向推算（灵龙无腰部旋转语义），第一段恒 0
+            "location": str(self._cfg.get("location", "")),
+            "joint_states": {
+                "type": [f"J{i + 1}" for i in range(len(joint_names))],
+                "names": joint_names,
+                "position": [float(v) for v in (joint.get("position") or [])],
+                "velocity": [float(v) for v in (joint.get("velocity") or [])],
+                "torque": [float(v) for v in (joint.get("torque") or [])],
+            },
+            "end_effector_poses": {
+                "type": [f"EE{i + 1}" for i in range(len(pose_names))],
+                "names": pose_names,
+                "pose": [[float(v) for v in p] for p in (ee_poses.get("pose") or [])],
+            },
+            "end_effector_states": {
+                "type": [f"EE{i + 1}" for i in range(len(state_names))],
+                "names": state_names,
+                "position": [float(v) for v in (ee_states.get("position") or [])],
+            },
+        }
+
     # ── 动作（真机：写入 SDK 控制帧后 send）─────────────────────────
 
     def _apply_joint_action(self, key: str, values: Any) -> None:

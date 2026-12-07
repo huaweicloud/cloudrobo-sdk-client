@@ -104,6 +104,19 @@ python examples/linglong/cloud_adapter.py --control-mode chassis --chassis-vx 0.
 | 夹爪 | `end_effector_states.position`（0~1，0 闭 1 开） | `left_gripper`/`right_gripper`（0~1） |
 | 底盘速度 | `extensions.chassis`（FLOAT32×3：vx、w、battery 0~1） | `extensions.chassis_vel`（FLOAT32×2：vx、w；未携带时速度目标保持） |
 | 模式/使能 | — | 键盘/命令：`go_home`、`chassis_stop`、`robot_enable_up` 等 |
+| `state/current` | `get_runtime` 组帧（关节/末端位姿/夹爪），**本地 30Hz**；上云由 forwarder 的 `sample_min_interval_s`（0.2s → 5Hz）降频 | — |
+
+### state/current 发布与相机推流
+
+- **状态高频本地、低频上云**：`hardware.topics."{pid}/{did}/state/current"` 绑定
+  `rate_hz: 30`（本地主 session 30Hz），`forwarder_config.yaml` 的
+  `state/current` 路由 `sample_min_interval_s: 0.2` 把上云频率降到 ~5Hz；
+  云端看到的频率与既有链路一致。
+- **相机推流方向**：`device/camera_capability`（相机能力上报）与
+  `device/token_renew_request`（JWT 续签请求）均为**设备→云上行**，forwarder
+  路由必须是 `main → forwarder_session`。若写反（`forwarder_session → main`），
+  日志会出现 `no frames received on .../device/camera_capability`，云端收不到
+  能力、不下发 `CAMERA_START`，推流无法启动。
 
 注意：
 
