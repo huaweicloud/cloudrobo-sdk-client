@@ -219,6 +219,9 @@ camera_streaming:
     right: {width: 960, height: 540, fps: 20}
   max_bitrate: 500000
   max_framerate: 20
+  # 能力上报的视频编码：必须与 LiveKit 实际推流编码一致（Python LiveKit SDK
+  # 默认 VP8）。云端按该值选择订阅编码，报 h264 会导致订阅不到视频层（无画面）。
+  codec: "vp8"
   connect_timeout: 5.0
   dynacast: true
   auto_stop_on_no_viewer: true
