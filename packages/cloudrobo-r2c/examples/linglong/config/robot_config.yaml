@@ -222,3 +222,6 @@ camera_streaming:
   connect_timeout: 5.0
   dynacast: true
   auto_stop_on_no_viewer: true
+  # 相机能力周期重发（秒）：云端订阅者晚于首次上报建立订阅时仍能拿到
+  # cameras 列表（转发链路无 retained 语义）；<=0 关闭。
+  capability_republish_interval_s: 30
