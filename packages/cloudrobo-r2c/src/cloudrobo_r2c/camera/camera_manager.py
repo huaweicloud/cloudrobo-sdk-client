@@ -102,6 +102,14 @@ class CameraManager:
         self._loop_thread: Optional[threading.Thread] = None
         self._loop_ready: Optional[threading.Event] = None
         self._initialized = False
+        # 能力周期重发：云端订阅者可能晚于首次上报建立订阅（转发链路
+        # 不带 retained 语义），周期重发保证云端最终能拿到相机列表。
+        # 配置 camera_streaming.capability_republish_interval_s（秒，<=0 关闭）。
+        self._cap_republish_interval_s = float(
+            self._cfg_get("capability_republish_interval_s", 30) or 0
+        )
+        self._cap_stop = threading.Event()
+        self._cap_thread: Optional[threading.Thread] = None
 
     # ── 配置 ────────────────────────────────────────────────────────────────
 
@@ -325,6 +333,41 @@ class CameraManager:
 
         self._initialized = True
         logger.info("Camera streaming service initialized")
+        self._start_capability_republish(capabilities)
+
+    def _start_capability_republish(self, capabilities: List[Any]) -> None:
+        """周期重发相机能力（云端晚订阅时仍能收到；<=0 秒关闭）。"""
+        interval = self._cap_republish_interval_s
+        if interval <= 0 or not capabilities:
+            return
+        self._cap_stop.clear()
+
+        def _loop() -> None:
+            while not self._cap_stop.wait(interval):
+                try:
+                    caps = CameraCapture.enumerate_cameras(
+                        camera_device_map=self.camera_device_map,
+                        frame_source=self._frame_source,
+                        default_width=self.default_width,
+                        default_height=self.default_height,
+                        default_fps=self.default_fps,
+                        camera_overrides=self.camera_overrides,
+                        camera_source_map=self.camera_source_map,
+                    )
+                    if caps:
+                        self.publish_camera_capabilities(caps)
+                except Exception:
+                    logger.warning(
+                        "camera capability re-publish failed", exc_info=True
+                    )
+
+        self._cap_thread = threading.Thread(
+            target=_loop, name="camera-capability-republish", daemon=True
+        )
+        self._cap_thread.start()
+        logger.info(
+            "camera capability re-publish started (interval=%.0fs)", interval
+        )
 
     def publish_camera_capabilities(
         self, cameras: List[CameraCapability]
@@ -1584,6 +1627,7 @@ class CameraManager:
     def cleanup(self) -> None:
         """停机清理：停止推流、停止续签、释放异步循环。"""
         logger.info("CameraManager cleanup started")
+        self._cap_stop.set()
         with self._lock:
             # 停机：取消断连自愈，避免与停止流程并发重建连接
             self._cancel_recovery_locked()
