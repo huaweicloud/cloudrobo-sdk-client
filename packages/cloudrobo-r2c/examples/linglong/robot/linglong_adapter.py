@@ -89,9 +89,12 @@ ACTION_EEF_KEYS = ("left_eef", "right_eef", "waist_eef")   # 6 维 xyzrpy
 ACTION_GRIPPER_KEYS = ("left_gripper", "right_gripper")    # 0~1 归一化开度
 ACTION_BASE_VEL_KEY = "base_vel"                            # [vx, w]
 ACTION_CHASSIS_STOP_KEY = "chassis_stop"                    # true → 底盘停车
+# 遥操会话命令字段（teleop_to_device 映射的 command）：只用于会话门控，
+# 不驱动硬件；send_action 会剥离后再下发。
+ACTION_TELEOP_COMMAND_KEY = "teleop_command"
 ACTION_KNOWN_KEYS = (
     set(ACTION_JOINT_KEYS) | set(ACTION_EEF_KEYS) | set(ACTION_GRIPPER_KEYS)
-    | {ACTION_BASE_VEL_KEY, ACTION_CHASSIS_STOP_KEY}
+    | {ACTION_BASE_VEL_KEY, ACTION_CHASSIS_STOP_KEY, ACTION_TELEOP_COMMAND_KEY}
 )
 
 # mode：0=关节模式，1=末端模式（maniSdkCtrlDataClass.mode）
@@ -112,6 +115,42 @@ def _as_float_list(value: Any, name: str, expect: Optional[int] = None) -> List[
     if expect is not None and len(out) != expect:
         raise ValueError(f"action field {name!r} needs {expect} values, got {len(out)}")
     return out
+
+
+def _pose7_to_xyzrpy(pose: Sequence[float]) -> List[float]:
+    """[x,y,z,qx,qy,qz,qw] → [x,y,z,roll,pitch,yaw]（ZYX 内旋欧拉角，弧度）。
+
+    VR 遥操（teleop.proto）位姿为四元数 7 维；灵龙控制帧要求 xyzrpy 6 维。
+    四元数按 (x,y,z,w) 顺序读取并归一化后转欧拉角。
+    """
+    x, y, z, qx, qy, qz, qw = (float(v) for v in pose[:7])
+    norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw) or 1.0
+    qx, qy, qz, qw = qx / norm, qy / norm, qz / norm, qw / norm
+    roll = math.atan2(
+        2.0 * (qw * qx + qy * qz), 1.0 - 2.0 * (qx * qx + qy * qy)
+    )
+    sinp = 2.0 * (qw * qy - qz * qx)
+    pitch = (
+        math.copysign(math.pi / 2.0, sinp)
+        if abs(sinp) >= 1.0
+        else math.asin(sinp)
+    )
+    yaw = math.atan2(
+        2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz)
+    )
+    return [x, y, z, roll, pitch, yaw]
+
+
+def _eef_pose6(values: Any, key: str) -> List[float]:
+    """末端位姿归一化为 6 维 xyzrpy（接受 6 维 xyzrpy 或 7 维四元数）。"""
+    pose = _as_float_list(values, key)
+    if len(pose) == 7:
+        return _pose7_to_xyzrpy(pose)
+    if len(pose) != N_EEF_POSE:
+        raise ValueError(
+            f"action field {key!r} needs {N_EEF_POSE} or 7 values, got {len(pose)}"
+        )
+    return pose
 
 
 def _load_linglong_sdk(sdk_root: str) -> Any:
@@ -607,7 +646,7 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
             robot.set_head_joint(q, sync_att=True, relative=self._relative)
 
     def _apply_eef_action(self, key: str, values: Any) -> None:
-        pose = _as_float_list(values, key, N_EEF_POSE)
+        pose = _eef_pose6(values, key)
         pos, rpy = pose[:3], pose[3:6]
         robot = self._robot
         if key == "left_eef":
@@ -689,13 +728,13 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
                 command["head_joints"], "head_joints", N_HEAD_JOINTS
             )
         if "left_eef" in command:
-            pose = _as_float_list(command["left_eef"], "left_eef", N_EEF_POSE)
+            pose = _eef_pose6(command["left_eef"], "left_eef")
             ctrl.arm_pos_exp_l, ctrl.arm_att_exp_l = pose[:3], pose[3:6]
         if "right_eef" in command:
-            pose = _as_float_list(command["right_eef"], "right_eef", N_EEF_POSE)
+            pose = _eef_pose6(command["right_eef"], "right_eef")
             ctrl.arm_pos_exp_r, ctrl.arm_att_exp_r = pose[:3], pose[3:6]
         if "waist_eef" in command:
-            pose = _as_float_list(command["waist_eef"], "waist_eef", N_EEF_POSE)
+            pose = _eef_pose6(command["waist_eef"], "waist_eef")
             ctrl.waist_pos_exp, ctrl.waist_att_exp = pose[:3], pose[3:6]
         if "left_gripper" in command:
             ctrl.cap_l = float(command["left_gripper"])
@@ -747,6 +786,13 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
         unknown = sorted(k for k in command if k not in ACTION_KNOWN_KEYS)
         if unknown:
             raise ValueError(f"unknown linglong action key(s): {unknown}")
+
+        # 遥操会话命令字段只做门控，不驱动硬件；剥离后为空则不产生设备动作
+        command = {
+            k: v for k, v in command.items() if k != ACTION_TELEOP_COMMAND_KEY
+        }
+        if not command:
+            return
 
         if self._dry_run:
             logger.info(

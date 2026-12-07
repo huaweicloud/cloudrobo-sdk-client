@@ -164,7 +164,25 @@ python examples/linglong/cloud_adapter.py --control-mode chassis --chassis-vx 0.
 - SDK 发送端按 URDF 限位（各收紧 5°）自动钳制关节/夹爪目标；`home_pose`
   与预制位姿已取限位内安全值，现场标定后替换。
 
-## 5. 常见问题
+## 5. 遥操（VR）下发
+
+配置 `teleop_to_device` 段后（本示例已含），`sync_client` 会订阅
+`{project_id}/{device_id}/teleop/actions`：
+
+- **会话门控**：`start/pause/resume/finish` 命令帧控制遥操会话；RUNNING 期间
+  不消费 `inference/actions`；动作帧必须携带匹配的 `session_id`。
+- **动作帧映射**（`teleop_to_device.mappings`，语法同 `r2c_to_device`）：
+  `end_effector_poses.<left|right>.pose` → `left_eef`/`right_eef`；
+  `end_effector_states.<left|right>.position` → `left_gripper`/`right_gripper`。
+- **位姿维度**：遥操位姿为 `[x,y,z,qx,qy,qz,qw]` 7 维，适配器自动转为灵龙
+  控制帧需要的 `xyzrpy` 6 维（ZYX 欧拉角，弧度）。
+- **单侧安全**：只出现一只手时另一手保持上帧目标（`required: false` 跳过缺失侧）。
+- **命令帧不下发**：`teleop_command` 字段只用于会话门控，适配器剥离后不驱动硬件。
+
+真机验证建议：`dry_run` 双层保持 `true` 时日志只打印
+`[TELEOP][DRY_RUN] would send: [...]`；确认映射与安全后逐层关闭。
+
+## 6. 常见问题
 
 | 现象 | 排查 |
 |---|---|
