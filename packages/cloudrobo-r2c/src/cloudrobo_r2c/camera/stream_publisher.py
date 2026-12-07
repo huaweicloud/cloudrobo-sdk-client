@@ -213,24 +213,42 @@ class StreamPublisher:
             name=f"camera-{camera_id}",
             source=source,
         )
-        options = rtc.TrackPublishOptions(
-            source=rtc.TrackSource.SOURCE_CAMERA,
-            video_encoding=rtc.VideoEncoding(
-                max_framerate=self._max_framerate,
-                max_bitrate=self._max_bitrate,
-            ),
-        )
+        options = self._build_publish_options()
         publication = await self._room.local_participant.publish_track(track, options)
 
         self._sources[camera_id] = source
         self._tracks[camera_id] = track
         self._publications[camera_id] = publication
         logger.info(
-            "Published camera track: camera=%s sid=%s %dx%d",
+            "Published camera track: camera=%s sid=%s %dx%d "
+            "simulcast=false max_bitrate=%d max_framerate=%d",
             camera_id,
             publication.sid,
             width,
             height,
+            self._max_bitrate,
+            self._max_framerate,
+        )
+
+    def _build_publish_options(self) -> "rtc.TrackPublishOptions":
+        """构建单层视频编码的 TrackPublishOptions。
+
+        必须显式设置 ``simulcast=False``：livekit-ffi 在 ``simulcast``
+        字段缺省时会回退到 Rust 侧默认值 True，自动追加 low/mid 两层
+        simulcast 编码。此时 ``video_encoding.max_bitrate`` 只约束最高层，
+        整路码率上限变成各层 ``max_bitrate`` 之和（例如 640x480 下
+        300kbps 配置实际可到 300k + 225k = 525kbps），配置看起来不生效。
+
+        关闭 simulcast 后只有一个 RTP encoding，``max_bitrate`` /
+        ``max_framerate`` 即为该路视频的整体上限。
+        """
+        return rtc.TrackPublishOptions(
+            source=rtc.TrackSource.SOURCE_CAMERA,
+            simulcast=False,
+            video_encoding=rtc.VideoEncoding(
+                max_framerate=float(self._max_framerate),
+                max_bitrate=int(self._max_bitrate),
+            ),
         )
 
     def reset_local_tracks(self, camera_ids: List[str]) -> None:

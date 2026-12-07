@@ -175,6 +175,7 @@ class CameraCapture:
         default_width: int = 640,
         default_height: int = 480,
         default_fps: int = 20,
+        max_framerate: Optional[int] = None,
         camera_overrides: Optional[Dict[str, Dict[str, int]]] = None,
         camera_source_map: Optional[Dict[str, str]] = None,
     ) -> List[CameraCapability]:
@@ -187,6 +188,8 @@ class CameraCapture:
             camera_device_map: {camera_id: device_identifier} 映射（来自
                 robot_config.yaml 的 camera_streaming.camera_device_map）。
             frame_source: 共享帧槽；为 None 时仅用默认尺寸。
+            max_framerate: 全局帧率上限；能力上报的 fps 不会超过该值，
+                低于上限的 per-camera 覆盖仍然生效。
             camera_overrides: {camera_id: {width, height, fps}} 每路相机
                 独立推流配置，覆盖 default_width/height/fps。未列出的
                 相机或缺失的字段回退到默认值。
@@ -201,6 +204,8 @@ class CameraCapture:
             width = int(ov.get("width", default_width))
             height = int(ov.get("height", default_height))
             fps = int(ov.get("fps", default_fps))
+            if max_framerate is not None:
+                fps = max(1, min(fps, int(max_framerate)))
 
             if frame_source is not None:
                 slot_key = camera_source_map.get(camera_id, camera_id)
