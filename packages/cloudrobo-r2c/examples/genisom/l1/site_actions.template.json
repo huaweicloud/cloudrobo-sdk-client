@@ -1,0 +1,12 @@
+{
+  "approved": false,
+  "approved_by": null,
+  "approved_at": null,
+  "project_id": null,
+  "device_id": null,
+  "actions": [
+    {"id": "A", "primitive": null, "initial_modes": [], "expected_modes": [], "min_hold_s": null, "path": null, "load": null},
+    {"id": "B", "primitive": null, "initial_modes": [], "expected_modes": [], "min_hold_s": null, "path": null, "load": null},
+    {"id": "C", "primitive": null, "initial_modes": [], "expected_modes": [], "min_hold_s": null, "path": null, "load": null}
+  ]
+}

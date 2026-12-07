@@ -1,0 +1,37 @@
+# Fixed, single-step CloudRobo posture service. No navigation actions or joystick.
+schema_version: "v2.1"
+runtime:
+  publish_hz: 10
+  dry_run: true
+  max_duration_s: 0
+  action_response_timeout_s: 3.0
+  action_response_timeout_initial_s: 3.0
+  max_enqueue_actions_per_chunk: 1
+  skip_initial_observations: 0
+  keyboard_control: {enabled: false}
+hardware:
+  type: genisom_l1_stand
+  config:
+    backend: native
+    host: 192.168.234.1
+    send_port: 8081
+    recv_port: 8080
+    allow_motion: false
+    allow_special: false
+    allow_full_input: false
+translator: {type: configurable}
+device_to_r2c:
+  mappings:
+    - {target: id, source: stand_observation_id}
+    - {target: end_effector_states.names, default: [genisom_stand_ready_v1]}
+    - {target: end_effector_states.position, source: stand_ready}
+    - {target: joint_states.names, source: joint_names}
+    - {target: joint_states.position, source: joint_position, required: false}
+    - target: extensions.genisom_l1_status
+      source: status_json
+      extension: {dtype: STRING, shape: []}
+r2c_to_device:
+  mappings:
+    - {target: id, source: id}
+    - {target: timestamp, source: timestamp}
+    - {target: stand_wire_value, source: stand_wire_value}

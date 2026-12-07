@@ -72,3 +72,4 @@ client.publish_observations({
 | [概览](docs/index.md) | 模块介绍与安装 |
 | [命令](docs/commands.md) | CLI 命令详情 |
 | [示例](docs/examples.md) | SDK/CLI 使用示例 |
+| [智身 XG01 L1](examples/genisom/l1/README.md) | 型号配置、联调样例和本地验证 |
