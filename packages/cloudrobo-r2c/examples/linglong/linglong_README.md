@@ -13,8 +13,15 @@ entry-points 注册（与 `examples/songyi/robot` 同模式）：
 ## 0. 前置准备
 
 ```bash
-# 1. 激活环境（已 editable 安装 hw-cloudrobo-r2c）
+# 1. 激活环境（editable 安装 hw-cloudrobo-r2c）
 cd <repo>/packages/cloudrobo-r2c
+pip install -e ".[client,cloud-adapter]"      # 源码改动即时生效
+
+# 说明：editable 安装需要构建期依赖 setuptools>=80 + grpcio-tools==1.80.0
+# （pyproject build-system，编译 protobuf）。现场若 pip 源拿不到 grpcio-tools，
+# 可把 <repo>/packages/cloudrobo-r2c/src 直接加入 venv 的 sys.path
+# （site-packages 下放一个只含该路径的 .pth 文件），效果等同 editable：
+# 运行时使用仓库源码，改代码无需重新安装。
 
 # 2. 安装本适配器包（注册 entry points）
 uv pip install -e examples/linglong/robot    # 或 pip install -e ...
@@ -117,6 +124,14 @@ python examples/linglong/cloud_adapter.py --control-mode chassis --chassis-vx 0.
   路由必须是 `main → forwarder_session`。若写反（`forwarder_session → main`），
   日志会出现 `no frames received on .../device/camera_capability`，云端收不到
   能力、不下发 `CAMERA_START`，推流无法启动。
+- **相机帧源（真机）**：适配器通过 `hardware.config.cameras` 使用 SDK
+  `CameraUdpPullClient` 从 LCAM UDP bridge（`192.168.1.12:16001`）拉 head/left/
+  right 三路 JPEG。机器人为 ROS2 相机时，用 `tools/lcam_ros2_bridge.py`
+  （系统 python3 + rclpy，`source /opt/ros/humble/setup.bash`）把
+  `/camera/*/image_raw/compressed` 转成 LCAM UDP 协议，再以 systemd 用户服务
+  `lcam-bridge` 常驻；适配器 venv 无需安装 rclpy。`camera_streaming` 段的
+  `camera_device_map` / `camera_source_map` 用 head/left/right，
+  `camera_overrides` 按 head 960x720、left/right 960x540 配置。
 
 注意：
 
