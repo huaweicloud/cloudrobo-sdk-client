@@ -94,6 +94,10 @@ AUTO_WRAPPERS = [
     # 数据回流大屏（pb2 直引用，无 wrapper）
     "cloudrobo_r2c.common.models.generated.data_quality_overview_pb2:DataQualityOverview",
     "cloudrobo_r2c.common.models.generated.data_upload_progress_pb2:DataUploadProgress",
+    # 相机推流控制面：能力上报 / 命令下发 / JWT 续签请求
+    "cloudrobo_r2c.common.models:CameraCapabilityReport",
+    "cloudrobo_r2c.common.models:CameraCommand",
+    "cloudrobo_r2c.common.models:TokenRenewRequest",
 ]
 
 # 话题名后缀 → wrapper 类名（auto 模式的预匹配表）。
@@ -113,7 +117,18 @@ TOPIC_SUFFIX_WRAPPERS = {
     "joint_states": "RunTimeMessage",
     "end_effector_states": "RunTimeMessage",
     "end_effector_poses": "RunTimeMessage",
+    # 相机控制面话题（设备/云两侧同名后缀）
+    "camera_capability": "CameraCapabilityReport",
+    "token_renew_request": "TokenRenewRequest",
+    # job/command 承载两类载荷：R2C 通用 CommandMessage 与相机命令
+    # CameraCommand（CAMERA_START/STOP/RTC_TOKEN_RENEW）；预匹配 CameraCommand
+    # 后由 handler 校验 command 取值，非相机命令回退试解析（见 _CAMERA_COMMANDS）。
+    "command/job": "CameraCommand",
 }
+
+# 相机命令取值集合：job/command 预匹配 CameraCommand 时的判别依据
+_CAMERA_COMMANDS = {"CAMERA_START", "CAMERA_STOP", "RTC_TOKEN_RENEW"}
+
 
 
 def topic_preferred_wrapper_name(topic: str) -> Optional[str]:
@@ -283,6 +298,11 @@ def main() -> None:
         if preferred is not None:
             try:
                 obj = preferred.from_protobuf(payload)
+                # job/command 预匹配 CameraCommand 时校验命令取值：非相机命令
+                # （普通 R2C CommandMessage）回退试解析，避免误判。
+                if preferred_name == "CameraCommand":
+                    if getattr(obj, "command", "") not in _CAMERA_COMMANDS:
+                        raise ValueError("payload is not a camera command")
                 best = (0, 0, preferred_name, obj)
             except Exception:
                 logger.debug(

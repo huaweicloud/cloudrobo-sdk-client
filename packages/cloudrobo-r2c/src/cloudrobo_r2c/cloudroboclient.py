@@ -514,11 +514,16 @@ def _start_topic_runtime(topics_cfg: Any, session: Any, robot_client: Any):
 
 
 def _start_camera_streaming(
-    session: Any, robot_client: Any, camera_streaming_cfg: Any
+    session: Any,
+    robot_client: Any,
+    camera_streaming_cfg: Any,
+    device_id_override: Optional[str] = None,
 ) -> bool:
     """按 camera_streaming 配置段启动 LiveKit 相机推流。
 
     依赖硬件适配器实现 ICameraFrameSource（共享帧槽），未实现则推流不可用。
+    ``device_id_override`` 用于能力上报的 device_id（bundle 模式下取平台
+    robot_id，云端按该 id 入库）。
     返回是否已启动推流服务（用于关闭流程清理）。
     """
     if camera_streaming_cfg is None:
@@ -532,6 +537,7 @@ def _start_camera_streaming(
         session.start_camera_streaming(
             adapter=robot_client.hardware_adapter,
             camera_streaming_cfg=camera_streaming_cfg,
+            device_id_override=device_id_override,
         )
         return True
     except Exception:
@@ -539,6 +545,30 @@ def _start_camera_streaming(
             "Failed to start camera streaming service; continuing without it"
         )
         return False
+
+
+def _resolve_bundle_device_id(bundle_path: Optional[str]) -> Optional[str]:
+    """读取 bundle 的平台 device_id（robot_id）；非 bundle 模式返回 None。"""
+    if not bundle_path:
+        return None
+    try:
+        from cloudrobo_r2c.common.credential_bundle import CredentialBundleLoader
+
+        bundle, ctx = CredentialBundleLoader.load(bundle_path)
+        try:
+            identity = bundle.identity
+            # DeviceIdentity 字段为 robot_id（平台 robot 标识）；兼容旧命名
+            for attr in ("robot_id", "device_id"):
+                value = getattr(identity, attr, None)
+                if value:
+                    return str(value)
+            return None
+        finally:
+            if ctx is not None:
+                ctx.cleanup()
+    except Exception:
+        logger.debug("resolve bundle device_id failed", exc_info=True)
+        return None
 
 
 def _run_main_loop(robot_client: Any, stop_event: threading.Event, args: Any) -> None:
@@ -666,7 +696,10 @@ def run_edge_client(args: argparse.Namespace) -> None:
         # 同序约束）；零配置零启动——官方既有机型路径不受影响
         topic_runtime = _start_topic_runtime(topics_cfg, session, robot_client)
         camera_streaming_active = _start_camera_streaming(
-            session, robot_client, camera_streaming_cfg
+            session,
+            robot_client,
+            camera_streaming_cfg,
+            device_id_override=_resolve_bundle_device_id(args.bundle),
         )
         robot_client.start()
         _run_main_loop(robot_client, stop_event, args)

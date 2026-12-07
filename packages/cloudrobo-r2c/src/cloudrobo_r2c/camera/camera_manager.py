@@ -62,10 +62,17 @@ class CameraManager:
         session: Any,
         frame_source: Optional[ICameraFrameSource] = None,
         camera_streaming_cfg: Optional[Any] = None,
+        device_id_override: Optional[str] = None,
     ):
         self._session = session
         self._frame_source = frame_source
         self._cfg = self._normalize_cfg(camera_streaming_cfg)
+        # 能力上报里的 device_id：云端按平台 robot_id 入库，bundle 模式下
+        # 主 session 的 device_id 是本地占位（如 "local"），必须用云身份覆盖，
+        # 否则云端把能力记到未知设备、界面显示 cameras 为空。
+        self._device_id_override = (
+            str(device_id_override) if device_id_override else None
+        )
 
         self._publisher: Optional[StreamPublisher] = None
         self._captures: Dict[str, CameraCapture] = {}
@@ -380,7 +387,7 @@ class CameraManager:
             f"device/camera_capability"
         )
         report = CameraCapabilityReport(
-            device_id=self._session.device_id,
+            device_id=self._device_id_override or self._session.device_id,
             cameras=cameras,
             timestamp=self._now_ms(),
         )
