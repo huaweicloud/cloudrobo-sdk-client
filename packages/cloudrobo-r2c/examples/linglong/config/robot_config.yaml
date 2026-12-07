@@ -74,6 +74,17 @@ hardware:
       port: 4141
       enable_on_connect: true       # connect 时自动上使能 + 摇操模式（阻塞数秒）
 
+    # ── 相机（LCAM UDP pull；SDK CameraUdpPullClient）─────────────────
+    # 三路 JPEG：head(0, 960x720)、left(1)/right(2, 960x540)，相机 bridge
+    # 默认在 192.168.1.12:16001（可与本体不同机）。enabled=false 时不拉流、
+    # camera_streaming 自动不可用（不会上报相机能力）。
+    cameras:
+      enabled: true
+      host: "192.168.1.12"
+      port: 16001
+      poll_hz: 30
+      camera_ids: {head: 0, left: 1, right: 2}
+
     # ── 动作解析 ───────────────────────────────────────────────────
     relative: false                 # true：动作组按叠加（增量）解析
     dry_run: true                   # 硬件层 dry_run：首次联调保持 true
@@ -182,3 +193,32 @@ r2c_to_device:
     - target: "base_vel"
       source: "extensions.chassis_vel"
       required: false
+
+# ── 相机推流（LiveKit WebRTC；帧源为 adapter 的 LCAM UDP 拉流帧槽）──────
+# 云端下发 CAMERA_START 后，camera_manager 经 LiveKit 推流；能力信息上报到
+# {pid}/{did}/device/camera_capability（forwarder 路由须为 main →
+# forwarder_session，否则云端收不到能力、不会下发 CAMERA_START）。
+# camera_device_map 的 key 即 capability 的 camera_id；source 走
+# camera_source_map → adapter.get_latest_frame(camera_id)。
+camera_streaming:
+  enabled: true
+  camera_device_map:
+    head: "head"
+    left: "left"
+    right: "right"
+  camera_source_map:
+    head: "head"
+    left: "left"
+    right: "right"
+  default_width: 960
+  default_height: 720
+  default_fps: 20
+  camera_overrides:
+    head: {width: 960, height: 720, fps: 20}
+    left: {width: 960, height: 540, fps: 20}
+    right: {width: 960, height: 540, fps: 20}
+  max_bitrate: 500000
+  max_framerate: 20
+  connect_timeout: 5.0
+  dynacast: true
+  auto_stop_on_no_viewer: true

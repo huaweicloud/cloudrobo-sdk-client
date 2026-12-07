@@ -247,6 +247,11 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
         self._mode_mgr: Optional[Any] = None       # RobotModeManager 实例（真机）
         self._connected = False
         self._last_observation: Dict[str, Any] = {}
+        # 相机帧源（ICameraFrameSource：LCAM UDP 拉流）——cameras.enabled 时
+        # 在 connect 中懒创建；帧槽供 camera_manager 推流读取
+        self._camera_client: Optional[Any] = None
+        self._camera_id_map: Dict[str, int] = {}
+        self._camera_last_ts: Dict[str, float] = {}
         self._send_lock = threading.Lock()
 
         home = cfg.get("home_pose")
@@ -361,7 +366,11 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
         )
         robot.configure_chassis_state_tcp(
             ip=str(chassis_cfg.get("ip", self._sdk.DEFAULT_CHASSIS_IP)),
-            port=int(chassis_cfg.get("state_port", self._sdk.DEFAULT_CHASSIS_STATE_PORT)),
+            # 部分 SDK 交付版本未导出该常量（sdk_base 定义但 __init__ 未 re-export）
+            port=int(chassis_cfg.get(
+                "state_port",
+                getattr(self._sdk, "DEFAULT_CHASSIS_STATE_PORT", 19204),
+            )),
         )
         try:
             ok = robot.wait_for_first_state_udp(
@@ -375,6 +384,7 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
             self._robot = robot
             self._ensure_mode_manager()
             self._enable_and_enter_operation()
+            self._ensure_camera_client()
         except Exception:
             # 连接半途失败：释放已打开的 socket，避免泄漏
             try:
@@ -388,6 +398,7 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
 
     def disconnect(self) -> None:
         robot, self._robot = self._robot, None
+        self._stop_camera_client()
         if robot is not None:
             try:
                 # 断开前底盘停车（最后一次 send 联动底盘 TCP）
@@ -511,6 +522,68 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
                 "position": [float(v) for v in (ee_states.get("position") or [])],
             },
         }
+
+    # ── 相机帧源（ICameraFrameSource：LCAM UDP pull）──────────────────
+    # SDK CameraUdpPullClient 后台线程按 poll_hz 向相机 bridge 发 REQUEST，
+    # 缓存 head(0)/left(1)/right(2) 三路 JPEG。帧槽供 camera_manager 推流读取；
+    # cameras.enabled=false（缺省）时不创建客户端、camera_streaming 自动不可用。
+
+    CAMERA_DEFAULT_IDS: Dict[str, int] = {"head": 0, "left": 1, "right": 2}
+
+    def _ensure_camera_client(self) -> None:
+        if self._camera_client is not None or self.mock_enabled:
+            return
+        cam_cfg = dict(self._cfg.get("cameras", {}) or {})
+        if not bool(cam_cfg.get("enabled", False)):
+            return
+        cid_map = dict(cam_cfg.get("camera_ids") or self.CAMERA_DEFAULT_IDS)
+        self._camera_id_map = {str(k): int(v) for k, v in cid_map.items()}
+        host = str(cam_cfg.get("host") or self._cfg.get("ip", ""))
+        port = int(cam_cfg.get("port", 16001))
+        self._camera_client = self._sdk.CameraUdpPullClient(
+            robot_host=host,
+            robot_port=port,
+            poll_hz=float(cam_cfg.get("poll_hz", 30.0)),
+        )
+        logger.info(
+            "linglong camera UDP pull started (host=%s port=%s ids=%s)",
+            host, port, self._camera_id_map,
+        )
+
+    def _stop_camera_client(self) -> None:
+        client, self._camera_client = self._camera_client, None
+        if client is not None:
+            try:
+                client.stop()
+            except Exception:
+                logger.warning("linglong camera client stop failed", exc_info=True)
+
+    def get_latest_frame(self, camera_id: str) -> Optional[Any]:
+        """ICameraFrameSource：最新 BGR 帧（numpy ndarray）；无有效帧返回 None。"""
+        client = self._camera_client
+        if client is None:
+            return None
+        sdk_id = self._camera_id_map.get(str(camera_id))
+        if sdk_id is None:
+            return None
+        frame = client.get_frame(sdk_id)
+        if not frame.valid or not frame.jpg_bytes:
+            return None
+        try:
+            import cv2
+            import numpy as np
+        except ImportError:  # pragma: no cover - 环境缺 opencv
+            logger.warning("linglong camera needs opencv-python-headless")
+            return None
+        arr = cv2.imdecode(np.frombuffer(frame.jpg_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if arr is None:
+            return None
+        self._camera_last_ts[str(camera_id)] = time.monotonic()
+        return arr
+
+    def get_latest_timestamp(self, camera_id: str) -> float:
+        """ICameraFrameSource：与最近一帧对应的 monotonic 时间戳（秒）。"""
+        return float(self._camera_last_ts.get(str(camera_id), 0.0))
 
     # ── 动作（真机：写入 SDK 控制帧后 send）─────────────────────────
 
