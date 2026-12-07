@@ -131,3 +131,35 @@ r2c_to_device:
     - target: "base_vel"
       source: "extensions.chassis_vel"
       required: false
+
+
+# ── 遥操（VR）→ 灵龙设备命令（方案 B：复用 adapter.send_action）──────────
+# 源为 TeleopFrame 展开字段（teleop.proto 2026-11-16 版）：
+#   end_effector_poses.<left|right>.pose      每手位姿 [x,y,z,qx,qy,qz,qw]
+#   end_effector_states.<left|right>.position  每手扳机 0..1（0 闭合、1 张开）
+# 位姿 7 维四元数由适配器转换为灵龙控制帧需要的 xyzrpy 6 维；只出现一手时
+# 另一手保持不动（required: false 自动跳过缺失侧）。遥操只下发末端组
+# （mode=1），与关节动作互斥——与灵龙控制帧语义一致。
+# 会话命令帧（start/pause/resume/finish）只输出 teleop_command，不驱动设备。
+teleop_to_device:
+  mappings:
+    - target: "teleop_command"
+      source: "command"
+      use_assign_dotted: false
+      required: false
+    - target: "left_eef"
+      source: "end_effector_poses.left.pose"
+      use_assign_dotted: false
+      required: false
+    - target: "right_eef"
+      source: "end_effector_poses.right.pose"
+      use_assign_dotted: false
+      required: false
+    - target: "left_gripper"
+      source: "end_effector_states.left.position"
+      use_assign_dotted: false
+      required: false
+    - target: "right_gripper"
+      source: "end_effector_states.right.position"
+      use_assign_dotted: false
+      required: false
