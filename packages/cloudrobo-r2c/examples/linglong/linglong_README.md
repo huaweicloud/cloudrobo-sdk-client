@@ -143,6 +143,10 @@ python examples/linglong/cloud_adapter.py --control-mode chassis --chassis-vx 0.
   让 `device/camera_capability` 定期重发——转发链路没有 retained 语义，云端订阅
   若晚于首次上报建立，只能靠后续重发拿到相机列表（云端 cameras 为空时优先
   检查该值是否 >0 以及 forwarder 的 camera_capability 统计是否递增）。
+- **codec 必须与实际推流一致**：`camera_streaming.codec`（默认 `vp8`，与 Python
+  LiveKit SDK 的实际编码一致）。云端按 capability 的 codec 选择订阅编码，
+  若报 `h264` 而实际推 VP8，SFU 日志会出现 `subscribed_codecs="vp8:[Low=false,
+  Medium=false, High=false]"`、云端拿不到帧并在约 10 秒后判定启动失败。
 - **capability 的 device_id**：bundle 模式下 `cloudroboclient` 用平台
   `robot_id`（bundle `device_info.json`）覆盖能力上报的 `device_id`；主 session
   的本地占位（如 `local`）不会被上报，否则云端无法把相机能力归到该机器人、
