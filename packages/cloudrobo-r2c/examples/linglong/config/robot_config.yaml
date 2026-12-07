@@ -202,21 +202,24 @@ r2c_to_device:
 # camera_source_map → adapter.get_latest_frame(camera_id)。
 camera_streaming:
   enabled: true
+  # camera_id 必须用云端约定（2 路：front/wrist；3 路：front/right_wrist/
+  # left_wrist；4 路：left_front/right_front/left_wrist/right_wrist）。
+  # 灵龙三路按头部+双臂腕部映射：front=head、left_wrist=左腕、right_wrist=右腕。
   camera_device_map:
-    head: "head"
-    left: "left"
-    right: "right"
+    front: "head"
+    left_wrist: "left"
+    right_wrist: "right"
   camera_source_map:
-    head: "head"
-    left: "left"
-    right: "right"
+    front: "head"
+    left_wrist: "left"
+    right_wrist: "right"
   default_width: 960
   default_height: 720
   default_fps: 20
   camera_overrides:
-    head: {width: 960, height: 720, fps: 20}
-    left: {width: 960, height: 540, fps: 20}
-    right: {width: 960, height: 540, fps: 20}
+    front: {width: 960, height: 720, fps: 20}
+    left_wrist: {width: 960, height: 540, fps: 20}
+    right_wrist: {width: 960, height: 540, fps: 20}
   max_bitrate: 500000
   max_framerate: 20
   # 能力上报的视频编码：必须与 LiveKit 实际推流编码一致（Python LiveKit SDK
