@@ -88,6 +88,13 @@ python -m cloudrobo_r2c.cloudroboclient \
 # 终端 2：订阅观测，确认状态上行（20 关节名 + 末端位姿 + 夹爪 + extensions.chassis）
 python examples/observation_subscriber.py
 
+# 相机控制面（能力/命令/续签）——listener auto 模式已内置相机 proto：
+# camera_capability → CameraCapabilityReport、token_renew_request →
+# TokenRenewRequest、job/command → 按 command 取值区分 CameraCommand 与 CommandMessage
+python -m cloudrobo_r2c.tools.custom_topic_listener \
+    --project-id r2c --device-id local --endpoints '' --mode peer \
+    --topic-name '{project_id}/{device_id}/device/camera_capability' --timeout 60
+
 # 终端 3：云适配器（订阅观测 → round-robin 回发 ≥3 个安全动作）
 python examples/linglong/cloud_adapter.py --control-mode joint      # 关节+夹爪（默认）
 python examples/linglong/cloud_adapter.py --control-mode cartesian  # 末端位姿（观测基准 ±2cm 微动）
@@ -136,6 +143,10 @@ python examples/linglong/cloud_adapter.py --control-mode chassis --chassis-vx 0.
   让 `device/camera_capability` 定期重发——转发链路没有 retained 语义，云端订阅
   若晚于首次上报建立，只能靠后续重发拿到相机列表（云端 cameras 为空时优先
   检查该值是否 >0 以及 forwarder 的 camera_capability 统计是否递增）。
+- **capability 的 device_id**：bundle 模式下 `cloudroboclient` 用平台
+  `robot_id`（bundle `device_info.json`）覆盖能力上报的 `device_id`；主 session
+  的本地占位（如 `local`）不会被上报，否则云端无法把相机能力归到该机器人、
+  界面显示 cameras 为空。
 
 注意：
 
