@@ -176,8 +176,15 @@ python examples/linglong/cloud_adapter.py --control-mode nav --nav-route LM4,LM7
   （系统 python3 + rclpy，`source /opt/ros/humble/setup.bash`）把
   `/camera/*/image_raw/compressed` 转成 LCAM UDP 协议，再以 systemd 用户服务
   `lcam-bridge` 常驻；适配器 venv 无需安装 rclpy。`camera_streaming` 段的
-  `camera_device_map` / `camera_source_map` 用 head/left/right，
+  `camera_device_map` / `camera_source_map` 用 front/left_wrist/right_wrist，
   `camera_overrides` 按 head 960x720、left/right 960x540 配置。
+- **观测图像与深度**：`get_observation` 把三路彩色帧以顶层键 `head/left/right`
+  并入观测，`device_to_r2c` 的 `images.color.*` 规则经 `ndarray_to_jpeg` 编码；
+  头部深度由 `tools/depth_ros2_bridge.py`（系统 python3 + rclpy）订阅
+  `/camera/head/depth/image_raw`（16UC1），zlib 分片 UDP 发到
+  `hardware.config.depth.port`（默认 16002），适配器重组为 `uint16 ndarray`
+  写入 `depth_head`，经 `ndarray_to_png` 编码为 16 位 PNG 写入
+  `images.depth.head`。实测观测约 720KB/帧（彩色 3 路 + 深度）。
 - **能力周期重发**：`camera_streaming.capability_republish_interval_s`（默认 30s）
   让 `device/camera_capability` 定期重发——转发链路没有 retained 语义，云端订阅
   若晚于首次上报建立，只能靠后续重发拿到相机列表（云端 cameras 为空时优先
