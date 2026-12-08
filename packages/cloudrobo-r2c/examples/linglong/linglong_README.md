@@ -39,9 +39,12 @@ ping 192.168.1.28
 - `runtime.dry_run`（sync_client 层）：action 不下发到硬件适配器
 - `hardware.config.dry_run`（硬件层）：`send_action` 只打印不执行
 
-`mode_manager.enable_on_connect: true` 会在连接时执行上使能时序（阻塞数
-秒）；首次联调建议置 `false`，确认现场控制权后再开。测试人员远离工作
-空间，急停可随时拍下。底盘动作前确认四周无障碍。
+`mode_manager.enable_on_connect: true`（默认）会在连接时执行上使能时序（阻塞数
+秒），并按 `mode_manager.mode` 进入工作模式：默认 `autonomous`（上使能 + 自主
+模式，`inference_teleop_mode=1`，云端动作/遥操可执行）；`operation` 则为摇操
+模式（`inference_teleop_mode=0`）。真机接入前确认现场控制权归属；不需要自动
+使能时置 `enable_on_connect: false`（只读状态）。测试人员远离工作空间，急停可
+随时拍下。底盘动作前确认四周无障碍。
 
 ## 1. 启动机器人主程序（cloudroboclient 统一入口）
 
