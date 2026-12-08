@@ -114,12 +114,13 @@ python examples/linglong/cloud_adapter.py --control-mode chassis --chassis-vx 0.
 4. 确认无误后双层 `dry_run: false`，**急停值守**下小步骤验证真机动作
 
 `seq6` 模式说明：6 组动作往返循环——关节 A→B→C、末端 C→B→A、末端 A→B→C、
-关节 C→B→A；**关节组基准为 `hardware.config.home_pose`（20 关节、含腰部 4 轴，
-是关节角而非末端位姿，避免逆解多解与现场 home 不一致）**，A/C = home ± 0.1 rad；
-末端组为观测当前末端 ±Δ（z ±2cm、yaw ±0.03 rad，含 left_ee/right_ee/waist_ee）；
-夹爪随 A/B/C 组同步开合：**A=1 张开、B=0.5 半闭、C=0 闭合**；**腰部末端横滚
-（waist_ee roll）恒为 0**。home_pose 默认读取 repo 根 `config/robot_config.yaml`
-（现场标定值），可用 `--home-config` 指定。
+关节 C→B→A；**关节组基准取「末端动作执行后采集的实际关节」**（20 关节，含腰部
+4 轴与头部 2 轴），保证末端 A/C 与关节 A/C 为同一状态；末端组为观测当前末端
+±Δ（z ±2cm、yaw ±0.03 rad，含 left_ee/right_ee/waist_ee）；夹爪随 A/B/C 组同步
+开合：**A=1 张开、B=0.5 半闭、C=0 闭合**；**腰部末端横滚（waist_ee roll）恒为 0**。
+`hardware.config.home_pose`（同样 20 关节含腰/头，关节角）用于标定偏差对照与
+采集失败时兜底；home_pose 默认读取 repo 根 `config/robot_config.yaml`（现场值），
+可用 `--home-config` 指定。
 
 启动时先执行**标定阶段**：单独下发 3 个末端动作 A→B→C，并采集每个动作执行后
 观测到的实际关节角（作为关节 A/B/C 的目标），保证「末端 A ↔ 关节 A、末端 C ↔
