@@ -115,7 +115,8 @@ python examples/linglong/cloud_adapter.py --control-mode chassis --chassis-vx 0.
 
 `seq6` 模式说明：6 组动作往返循环——关节 A→B→C、末端 C→B→A、末端 A→B→C、
 关节 C→B→A（B 组为首次观测到的当前位姿快照，A/C 为 ±Δ：关节 ±0.1 rad、
-末端 z/yaw ±2cm/±0.03 rad）；关节含腰部 4 关节，末端含 left_ee/right_ee/waist_ee。
+末端 z/yaw ±2cm/±0.03 rad）；关节含腰部 4 关节，末端含 left_ee/right_ee/waist_ee；
+夹爪随 A/B/C 组同步开合：**A=1 张开、B=0.5 半闭、C=0 闭合**。
 
 ## 4. 能力与通道速查
 
