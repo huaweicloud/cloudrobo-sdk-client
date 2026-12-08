@@ -114,9 +114,13 @@ python examples/linglong/cloud_adapter.py --control-mode chassis --chassis-vx 0.
 4. 确认无误后双层 `dry_run: false`，**急停值守**下小步骤验证真机动作
 
 `seq6` 模式说明：6 组动作往返循环——关节 A→B→C、末端 C→B→A、末端 A→B→C、
-关节 C→B→A（B 组为首次观测到的当前位姿快照，A/C 为 ±Δ：关节 ±0.1 rad、
-末端 z/yaw ±2cm/±0.03 rad）；关节含腰部 4 关节，末端含 left_ee/right_ee/waist_ee；
-夹爪随 A/B/C 组同步开合：**A=1 张开、B=0.5 半闭、C=0 闭合**。
+关节 C→B→A（B 组为当前位姿，A/C 为 ±Δ：末端 z/yaw ±2cm/±0.03 rad）；关节含
+腰部 4 关节，末端含 left_ee/right_ee/waist_ee；夹爪随 A/B/C 组同步开合：
+**A=1 张开、B=0.5 半闭、C=0 闭合**；**腰部末端横滚（waist_ee roll）恒为 0**。
+
+启动时先执行**标定阶段**：单独下发 3 个末端动作 A→B→C，并采集每个动作执行后
+观测到的实际关节角（作为关节 A/B/C 的目标），保证「末端 A ↔ 关节 A、末端 C ↔
+关节 C」是同一状态，随后进入 12 步循环。
 
 ## 4. 能力与通道速查
 
