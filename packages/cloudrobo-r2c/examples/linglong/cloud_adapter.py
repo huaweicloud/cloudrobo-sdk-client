@@ -532,12 +532,14 @@ def run_linglong_cloud_adapter(args: argparse.Namespace) -> None:
             group = {1: "A", 0: "B", -1: "C"}[sign]
             step_gripper = SEQ6_GRIPPER_BY_SIGN.get(sign, gripper)
             if kind == "joint":
-                # 关节组以 home_pose 为基准（A=home+Δ / B=home / C=home−Δ），
-                # 不做逆解采集，避免多解与实际 home 不一致。
-                if home_pose:
+                # 关节组基准用「末端动作执行后采集的实际关节」（含腰部 4 轴
+                # 与头部 2 轴）：末端 A/C 与关节 A/C 为同一状态。home_pose
+                # 仅作采集失败时的兜底与标定偏差对照。
+                captured = seq6_joint_by_group.get(group)
+                if captured:
+                    joints_base, joints_sign = captured, 0
+                elif home_pose:
                     joints_base, joints_sign = home_pose, sign
-                elif seq6_joint_by_group.get(group):
-                    joints_base, joints_sign = seq6_joint_by_group[group], 0
                 else:
                     return
                 try:
