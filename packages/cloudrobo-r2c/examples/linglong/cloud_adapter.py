@@ -349,6 +349,28 @@ def build_seq6_eef_action(
     return Actions.from_dict(payload)
 
 
+def load_home_pose(robot_config_path: str, expect: int = N_JOINTS) -> List[float]:
+    """读取 robot_config 的 hardware.config.home_pose（20 关节，含腰部 4 轴）。
+
+    home_pose 必须是**关节角**（不是末端位姿）：末端位姿逆解可能多解，
+    与实际 home 关节不一致；seq6 的关节组以此为基准（A/C = home ± Δ）。
+    """
+    import yaml
+
+    with open(robot_config_path, encoding="utf-8") as fh:
+        cfg = yaml.safe_load(fh)
+    home = ((cfg or {}).get("hardware") or {}).get("config", {}).get("home_pose")
+    if not home:
+        raise ValueError(f"home_pose not found in {robot_config_path}")
+    values = [float(v) for v in home]
+    if len(values) != expect:
+        raise ValueError(
+            f"home_pose in {robot_config_path} has {len(values)} joints "
+            f"(expect {expect}, 含腰部 4 轴)"
+        )
+    return values
+
+
 def run_linglong_cloud_adapter(args: argparse.Namespace) -> None:
     """订阅观测，round-robin 回发预制动作（观测驱动，无定时器）。"""
     from cloudrobo_r2c import ClientConfig, R2CClient
@@ -358,6 +380,35 @@ def run_linglong_cloud_adapter(args: argparse.Namespace) -> None:
         raise ValueError(f"unknown control mode: {mode!r}")
     if mode == MODE_JOINT:
         validate_predefined(_PREDEFINED_JOINT)
+    home_pose: List[float] = []
+    if mode == MODE_SEQ6:
+        # 关节组基准取 home_pose（20 关节含腰）；避免末端逆解多解不一致。
+        # 候选顺序：部署现场 config（repo 根/config）→ 示例模板；可用
+        # --home-config 显式指定。
+        here = os.path.dirname(os.path.abspath(__file__))
+        candidates = [
+            # 部署现场配置（repo 根/config）：含现场标定的 home_pose
+            os.path.join(here, "..", "..", "..", "..", "config", "robot_config.yaml"),
+            # 示例模板（未部署现场配置时兜底）
+            os.path.join(here, "config", "robot_config.yaml"),
+        ]
+        home_path = args.home_config or next(
+            (p for p in candidates if os.path.exists(p)), candidates[0]
+        )
+        try:
+            home_pose = load_home_pose(home_path)
+            logger.info(
+                "seq6 home_pose loaded (%s): waist=%s",
+                os.path.abspath(home_path),
+                [round(v, 3) for v in home_pose[14:18]],
+            )
+        except Exception as exc:
+            logger.warning(
+                "seq6 home_pose load failed (%s): %s; falling back to "
+                "calibration-captured joints",
+                home_path,
+                exc,
+            )
     if mode == MODE_CHASSIS and (args.chassis_vx or args.chassis_w):
         logger.warning(
             "chassis mode will STREAM vx=%.2f w=%.2f — confirm the floor "
@@ -442,6 +493,17 @@ def run_linglong_cloud_adapter(args: argparse.Namespace) -> None:
                         seq6_pending_group,
                         [round(v, 3) for v in joints_now[14:18]],
                     )
+                    if home_pose:
+                        dev = max(
+                            abs(a - b) for a, b in zip(joints_now, home_pose)
+                        )
+                        log = logger.warning if dev > 0.2 else logger.info
+                        log(
+                            "seq6 calib: group %s max deviation from "
+                            "home_pose = %.3f rad",
+                            seq6_pending_group,
+                            dev,
+                        )
                 seq6_pending_group = None
             if len(seq6_joint_by_group) < len(seq6_calib_order):
                 group = seq6_calib_order[len(seq6_joint_by_group)]
@@ -470,8 +532,13 @@ def run_linglong_cloud_adapter(args: argparse.Namespace) -> None:
             group = {1: "A", 0: "B", -1: "C"}[sign]
             step_gripper = SEQ6_GRIPPER_BY_SIGN.get(sign, gripper)
             if kind == "joint":
-                joints = seq6_joint_by_group.get(group)
-                if not joints:
+                # 关节组以 home_pose 为基准（A=home+Δ / B=home / C=home−Δ），
+                # 不做逆解采集，避免多解与实际 home 不一致。
+                if home_pose:
+                    joints_base, joints_sign = home_pose, sign
+                elif seq6_joint_by_group.get(group):
+                    joints_base, joints_sign = seq6_joint_by_group[group], 0
+                else:
                     return
                 try:
                     joint_names = list(observation.joint_states.names)
@@ -483,8 +550,8 @@ def run_linglong_cloud_adapter(args: argparse.Namespace) -> None:
                     now_ms=now_ms,
                     joint_names=joint_names,
                     gripper=step_gripper,
-                    base_joints=joints,
-                    sign=0,
+                    base_joints=joints_base,
+                    sign=joints_sign,
                     chunk_size=args.chunk_size,
                 )
             else:
@@ -605,6 +672,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=float,
         default=0.0,
         help="chassis mode angular velocity (rad/s); default 0 = stop frames only",
+    )
+    parser.add_argument(
+        "--home-config",
+        type=str,
+        default=None,
+        help="seq6: robot_config path whose hardware.config.home_pose (20 joints, "
+        "incl. waist) is the joint-group baseline (default: sibling "
+        "config/robot_config.yaml)",
     )
     return parser.parse_args(argv)
 
