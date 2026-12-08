@@ -47,8 +47,11 @@ import json
 import logging
 import math
 import os
+import socket
+import struct
 import threading
 import time
+import zlib
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from cloudrobo_r2c.common.utils import summarize_observation_for_log
@@ -309,6 +312,12 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
         self._camera_client: Optional[Any] = None
         self._camera_id_map: Dict[str, int] = {}
         self._camera_last_ts: Dict[str, float] = {}
+        # 深度接收（ROS2 深度桥 → 本地 UDP；16UC1 zlib 分片协议 "DPTH"）
+        self._depth_sock: Optional[socket.socket] = None
+        self._depth_thread: Optional[threading.Thread] = None
+        self._depth_stop = threading.Event()
+        self._latest_depth: Optional[Any] = None
+        self._depth_parts: Dict[int, Any] = {}
         self._send_lock = threading.Lock()
         # 站点导航（SEER 原厂 3051/3066/1100）：与灵龙 SDK 动作链路解耦，
         # 独立线程；mock 变体不启动导航。
@@ -466,6 +475,7 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
             self._ensure_camera_client()
             if self._nav is not None:
                 self._nav.start()
+            self._ensure_depth_receiver()
         except Exception:
             # 连接半途失败：释放已打开的 socket，避免泄漏
             try:
@@ -484,6 +494,7 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
             except Exception:
                 logger.warning("seer navigation stop failed", exc_info=True)
         robot, self._robot = self._robot, None
+        self._stop_depth_receiver()
         self._stop_camera_client()
         if robot is not None:
             try:
@@ -508,7 +519,7 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
 
     # ── 观测 ─────────────────────────────────────────────────────────
 
-    def _build_observation(self, sens: Any) -> Dict[str, Any]:
+    def _build_observation(self, sens: Any, images: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         eef_left = [float(v) for v in sens.epos_h[0][:N_EEF_POSE]]
         eef_right = [float(v) for v in sens.epos_h[1][:N_EEF_POSE]]
         eef_waist = [float(v) for v in sens.epos_waist[:N_EEF_POSE]]
@@ -543,7 +554,30 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
                 "chassis": [chassis_vel[0], chassis_vel[1], battery],
             },
         }
+        if images:
+            # 相机帧（BGR ndarray）以**顶层键**并入观测（与 dummy/songyi 一致，
+            # device_to_r2c 的 source_path 直接取 "head"/"left"/...）；
+            # ndarray_to_jpeg/ndarray_to_png 规则负责编码为 images.color/depth
+            obs.update(images)
         return obs
+
+    def _collect_camera_images(self) -> Dict[str, Any]:
+        """取三路彩色相机最新帧（无帧的通道跳过，避免阻塞观测）。"""
+        client = self._camera_client
+        if client is None:
+            return {}
+        images: Dict[str, Any] = {}
+        for name in ("head", "left", "right"):
+            try:
+                frame = self.get_latest_frame(name)
+            except Exception:
+                frame = None
+            if frame is not None:
+                images[name] = frame
+        depth = self._latest_depth
+        if depth is not None:
+            images['depth_head'] = depth
+        return images
 
     def get_observation(self) -> Mapping[str, Any]:
         if self.mock_enabled:
@@ -556,7 +590,7 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
                 raise RuntimeError("linglong adapter is not connected")
             robot.fetch_robot_state()
             sens = robot.sens
-        obs = self._build_observation(sens)
+        obs = self._build_observation(sens, images=self._collect_camera_images())
         self._last_observation = obs
         return obs
 
@@ -662,6 +696,81 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
                 client.stop()
             except Exception:
                 logger.warning("linglong camera client stop failed", exc_info=True)
+
+    # ── 深度接收（ROS2 深度桥 → 本地 UDP）──────────────────────────
+    # 协议：magic "DPTH" + seq(u32) + idx(u16) + cnt(u16) + h(u16) + w(u16)
+    #       + stamp_ns(u64) + zlib(raw uint16 深度图分片)
+    _DEPTH_HDR = struct.Struct("!4sI H H H H Q")
+
+    def _ensure_depth_receiver(self) -> None:
+        if self._depth_sock is not None or self.mock_enabled:
+            return
+        depth_cfg = dict(self._cfg.get("depth", {}) or {})
+        if not bool(depth_cfg.get("enabled", False)):
+            return
+        port = int(depth_cfg.get("port", 16002))
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 << 20)
+        sock.bind(("0.0.0.0", port))
+        sock.settimeout(0.5)
+        self._depth_sock = sock
+        self._depth_stop.clear()
+        self._depth_thread = threading.Thread(
+            target=self._depth_loop, name="linglong-depth", daemon=True
+        )
+        self._depth_thread.start()
+        logger.info("linglong depth receiver started (udp :%d)", port)
+
+    def _stop_depth_receiver(self) -> None:
+        self._depth_stop.set()
+        thread, self._depth_thread = self._depth_thread, None
+        if thread is not None:
+            thread.join(timeout=1.5)
+        sock, self._depth_sock = self._depth_sock, None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        self._depth_parts.clear()
+
+    def _depth_loop(self) -> None:
+        hdr = self._DEPTH_HDR
+        while not self._depth_stop.is_set():
+            sock = self._depth_sock
+            if sock is None:
+                return
+            try:
+                pkt, _ = sock.recvfrom(2048)
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            if len(pkt) <= hdr.size:
+                continue
+            magic, seq, idx, cnt, h, w, _stamp = hdr.unpack_from(pkt)
+            if magic != b"DPTH" or cnt == 0 or idx >= cnt:
+                continue
+            ent = self._depth_parts.get(seq)
+            if ent is None or ent["cnt"] != cnt:
+                ent = {"cnt": cnt, "parts": [None] * cnt, "h": h, "w": w}
+                self._depth_parts[seq] = ent
+            ent["parts"][idx] = pkt[hdr.size:]
+            if any(p is None for p in ent["parts"]):
+                continue
+            try:
+                import numpy as np  # noqa: PLC0415
+
+                raw = zlib.decompress(b"".join(ent["parts"]))
+                self._latest_depth = (
+                    np.frombuffer(raw, dtype=np.uint16)[: h * w].reshape(h, w)
+                )
+            except Exception:
+                logger.warning("depth frame decode failed", exc_info=True)
+            self._depth_parts.pop(seq, None)
+            if len(self._depth_parts) > 2:
+                for key in sorted(self._depth_parts)[:-2]:
+                    self._depth_parts.pop(key, None)
 
     def get_latest_frame(self, camera_id: str) -> Optional[Any]:
         """ICameraFrameSource：最新 BGR 帧（numpy ndarray）；无有效帧返回 None。"""
