@@ -177,6 +177,7 @@ class CameraCapture:
         default_fps: int = 20,
         camera_overrides: Optional[Dict[str, Dict[str, int]]] = None,
         camera_source_map: Optional[Dict[str, str]] = None,
+        codec: str = "vp8",
     ) -> List[CameraCapability]:
         """基于配置映射 + 帧槽实际帧尺寸枚举能力信息。
 
@@ -192,6 +193,9 @@ class CameraCapture:
                 相机或缺失的字段回退到默认值。
             camera_source_map: {camera_id: 帧槽 key} 翻译映射（可选）；
                 取帧时用翻译后的帧槽 key，能力上报的 camera_id 不变。
+            codec: 能力上报的视频编码，须与 LiveKit 实际推流编码一致
+                （Python LiveKit SDK 默认 VP8）；云端按该值选择订阅编码，
+                不一致会导致订阅不到视频层（无画面）。
         """
         camera_overrides = camera_overrides or {}
         camera_source_map = camera_source_map or {}
@@ -222,7 +226,7 @@ class CameraCapture:
                     name=str(device),
                     resolution=f"{width}x{height}",
                     fps=fps,
-                    codec="h264",
+                    codec=str(codec),
                 )
             )
         return capabilities

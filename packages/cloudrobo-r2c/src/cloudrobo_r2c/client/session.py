@@ -726,6 +726,7 @@ class R2CSession:
         self,
         adapter: Any = None,
         camera_streaming_cfg: Any = None,
+        device_id_override: Optional[str] = None,
     ) -> Any:
         """启动相机推流服务（注入帧槽、订阅命令、上报能力）。
 
@@ -740,6 +741,8 @@ class R2CSession:
         Args:
             adapter: 硬件适配器（可选，需实现 ICameraFrameSource）。
             camera_streaming_cfg: 相机推流配置（CameraStreamingConfig 或 dict）。
+            device_id_override: 能力上报使用的 cloud device_id（bundle 模式下
+               取平台 robot_id；缺省用本会话 device_id）。
         """
         from cloudrobo_r2c.core.interfaces import ICameraFrameSource
 
@@ -749,6 +752,8 @@ class R2CSession:
         self._set_frame_source(frame_source)
 
         mgr = self.camera_manager
+        if device_id_override:
+            mgr._device_id_override = str(device_id_override)
         if camera_streaming_cfg is not None and hasattr(mgr, "_cfg"):
             mgr._cfg = mgr._normalize_cfg(camera_streaming_cfg)
         mgr.initialize()
