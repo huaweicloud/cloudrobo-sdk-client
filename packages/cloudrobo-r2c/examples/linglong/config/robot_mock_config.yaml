@@ -25,7 +25,7 @@ runtime:
   action_response_timeout_s: 3.0
   action_response_timeout_initial_s: 3.0
   action_response_timeout_backoff: 3.0
-  max_enqueue_actions_per_chunk: 30
+  max_enqueue_actions_per_chunk: 60
   enable_action_chunk_alignment: false
   skip_initial_observations: 1
 
