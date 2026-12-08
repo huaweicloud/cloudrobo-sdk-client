@@ -351,16 +351,26 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
         )
 
     def _enable_and_enter_operation(self) -> None:
-        """connect 时自动上使能 + 摇操模式（RobotModeManager 时序阻塞）。"""
+        """connect 时自动上使能 + 进入工作模式（RobotModeManager 时序阻塞）。
+
+        工作模式由 ``mode_manager.mode`` 决定（默认 ``autonomous``）：
+        - ``autonomous``（默认）：上使能 + 自主模式（inference_teleop_mode=1），
+          云端推理/遥操动作可执行；
+        - ``operation``：上使能 + 摇操模式（inference_teleop_mode=0）。
+        """
         if self._mode_mgr is None:
             return
         mode_cfg = dict(self._cfg.get("mode_manager", {}) or {})
         if not bool(mode_cfg.get("enable_on_connect", True)):
             return
-        logger.info("linglong mode manager: enable_up + operation mode ...")
+        mode = str(mode_cfg.get("mode", "autonomous") or "autonomous").lower()
+        logger.info("linglong mode manager: enable_up + %s mode ...", mode)
         self._mode_mgr.robot_enable_up()
-        self._mode_mgr.robot_operation_mode()
-        logger.info("linglong mode manager: enabled (operation mode)")
+        if mode == "operation":
+            self._mode_mgr.robot_operation_mode()
+        else:
+            self._mode_mgr.robot_autonomous_mode()
+        logger.info("linglong mode manager: enabled (%s mode)", mode)
 
     # ── lifecycle ────────────────────────────────────────────────────
 
