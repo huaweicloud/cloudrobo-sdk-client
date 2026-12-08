@@ -72,7 +72,11 @@ hardware:
     mode_manager:
       enabled: true
       port: 4141
-      enable_on_connect: true       # connect 时自动上使能 + 摇操模式（阻塞数秒）
+      # connect 时自动上使能 + 进入工作模式（阻塞数秒，SDK 时序要求）：
+      # 默认「上使能 + 自主模式」（inference_teleop_mode=1，云端动作/遥操可执行）；
+      # mode: operation 则进入摇操模式（inference_teleop_mode=0）。
+      enable_on_connect: true
+      mode: "autonomous"            # autonomous（默认）/ operation（摇操）
 
     # ── 相机（LCAM UDP pull；SDK CameraUdpPullClient）─────────────────
     # 三路 JPEG：head(0, 960x720)、left(1)/right(2, 960x540)，相机 bridge
