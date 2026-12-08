@@ -65,7 +65,22 @@ DEFAULT_CLIENT_ID = "linglong-cloud-adapter"
 MODE_JOINT = "joint"
 MODE_CARTESIAN = "cartesian"
 MODE_CHASSIS = "chassis"
+MODE_SEQ6 = "seq6"
 CHUNK_SIZE = 60                     # 30Hz × 2s（publish_hz × 2）
+
+# ── 6 组动作序列（12 步往返）─────────────────────────────────────────
+# 关节 A → 关节 B → 关节 C → 末端 C → 末端 B → 末端 A →
+# 末端 A → 末端 B → 末端 C → 关节 C → 关节 B → 关节 A → 循环。
+# B = 观测到的当前位姿（首次观测快照）；A = B + Δ；C = B − Δ。
+SEQ6_STEPS: List[tuple] = (
+    ("joint", +1), ("joint", 0), ("joint", -1),
+    ("eef", -1), ("eef", 0), ("eef", +1),
+    ("eef", +1), ("eef", 0), ("eef", -1),
+    ("joint", -1), ("joint", 0), ("joint", +1),
+)
+SEQ6_JOINT_DELTA_RAD = 0.1          # 关节偏移 ±0.1 rad（约 5.7°）
+SEQ6_EEF_POS_DELTA_M = 0.02         # 末端位置偏移 ±2cm
+SEQ6_EEF_RPY_DELTA_RAD = 0.03       # 末端姿态偏移 ±0.03 rad
 
 # ── 灵龙关节布局（与机器人侧观测一致）──────────────────────────────
 N_ARM_JOINTS = 7
@@ -263,12 +278,78 @@ def _extract_eef_baseline(observation: Any) -> Dict[str, List[float]]:
     return {name: by_name[name] for name in EEF_POSE_NAMES}
 
 
+def build_seq6_joint_action(
+    now_ms: int,
+    joint_names: Sequence[str],
+    gripper: float,
+    base_joints: Sequence[float],
+    sign: int,
+    chunk_size: int,
+) -> Any:
+    """seq6 关节动作：以当前位姿为基准加 ±Δ（sign=0 即原样回显 B 组）。"""
+    from cloudrobo_r2c.common.models import Actions
+
+    joints = [float(v) for v in base_joints]
+    if sign:
+        joints = [v + float(sign) * SEQ6_JOINT_DELTA_RAD for v in joints]
+    payload: Dict[str, Any] = {
+        "timestamp": now_ms,
+        "chunk_size": chunk_size,
+        "joint_states": {
+            "names": list(joint_names) or list(LINGLONG_JOINT_NAMES),
+            "position": [joints] * chunk_size,
+            "velocity": [[0.0] * len(joints)] * chunk_size,
+            "torque": [[0.0] * len(joints)] * chunk_size,
+        },
+        "end_effector_poses": {},
+        "end_effector_states": {
+            "names": list(GRIPPER_NAMES),
+            "position": [[gripper, gripper]] * chunk_size,
+        },
+        "localization": {"odom_pose": [], "map_pose": []},
+    }
+    return Actions.from_dict(payload)
+
+
+def build_seq6_eef_action(
+    now_ms: int,
+    base_eef: Dict[str, List[float]],
+    gripper: float,
+    sign: int,
+    chunk_size: int,
+) -> Any:
+    """seq6 末端动作：以当前位姿为基准，z/yaw 加 ±Δ（sign=0 即原样回显 B 组）。"""
+    from cloudrobo_r2c.common.models import Actions
+
+    poses = {}
+    for name in EEF_POSE_NAMES:
+        pose = [float(v) for v in base_eef[name][:6]]
+        if sign:
+            pose[2] += float(sign) * SEQ6_EEF_POS_DELTA_M
+            pose[5] += float(sign) * SEQ6_EEF_RPY_DELTA_RAD
+        poses[name] = pose
+    payload: Dict[str, Any] = {
+        "timestamp": now_ms,
+        "chunk_size": chunk_size,
+        "joint_states": {"names": [], "position": [], "velocity": [], "torque": []},
+        "end_effector_poses": {
+            name: {"pose": [poses[name]] * chunk_size} for name in EEF_POSE_NAMES
+        },
+        "end_effector_states": {
+            "names": list(GRIPPER_NAMES),
+            "position": [[gripper, gripper]] * chunk_size,
+        },
+        "localization": {"odom_pose": [], "map_pose": []},
+    }
+    return Actions.from_dict(payload)
+
+
 def run_linglong_cloud_adapter(args: argparse.Namespace) -> None:
     """订阅观测，round-robin 回发预制动作（观测驱动，无定时器）。"""
     from cloudrobo_r2c import ClientConfig, R2CClient
 
     mode = args.control_mode
-    if mode not in (MODE_JOINT, MODE_CARTESIAN, MODE_CHASSIS):
+    if mode not in (MODE_JOINT, MODE_CARTESIAN, MODE_CHASSIS, MODE_SEQ6):
         raise ValueError(f"unknown control mode: {mode!r}")
     if mode == MODE_JOINT:
         validate_predefined(_PREDEFINED_JOINT)
@@ -302,10 +383,11 @@ def run_linglong_cloud_adapter(args: argparse.Namespace) -> None:
 
     action_index = 0
     eef_baseline: Dict[str, List[float]] = {}
+    joint_baseline: List[float] = []
     gripper = DEFAULT_GRIPPER
 
     def on_observation(observation: Any) -> None:
-        nonlocal action_index, eef_baseline, gripper
+        nonlocal action_index, eef_baseline, gripper, joint_baseline
 
         if logger.isEnabledFor(logging.DEBUG):
             normalized = normalize_for_logging(observation)
@@ -314,8 +396,63 @@ def run_linglong_cloud_adapter(args: argparse.Namespace) -> None:
                 json.dumps(normalized, ensure_ascii=False, indent=2),
             )
         now_ms = int(time.time() * 1000)
-        index = action_index % (3 if mode != MODE_CHASSIS else 1)
-        if mode == MODE_JOINT:
+        index = action_index % (len(SEQ6_STEPS) if mode == MODE_SEQ6 else (3 if mode != MODE_CHASSIS else 1))
+        if mode == MODE_SEQ6:
+            # 首次观测快照当前位姿 → 关节/末端 B 组基准（A/C 为 ±Δ）
+            if not joint_baseline or not eef_baseline:
+                try:
+                    joint_baseline = [
+                        float(v) for v in observation.joint_states.position
+                    ]
+                except Exception:
+                    joint_baseline = []
+                try:
+                    eef_baseline = _extract_eef_baseline(observation)
+                except Exception:
+                    eef_baseline = {}
+                if len(joint_baseline) != N_JOINTS:
+                    logger.warning(
+                        "seq6: observation joint_states has %d joints (expect %d); "
+                        "joint steps will be skipped",
+                        len(joint_baseline), N_JOINTS,
+                    )
+                    joint_baseline = []
+                if joint_baseline and eef_baseline:
+                    logger.info(
+                        "seq6 baseline captured: joints=%s eef_left=%s",
+                        [round(v, 3) for v in joint_baseline[:5]],
+                        [round(v, 3) for v in eef_baseline["left"][:6]],
+                    )
+            kind, sign = SEQ6_STEPS[index]
+            if kind == "joint":
+                if not joint_baseline:
+                    return
+                try:
+                    joint_names = list(observation.joint_states.names)
+                except Exception:
+                    joint_names = []
+                if len(joint_names) != N_JOINTS:
+                    joint_names = list(LINGLONG_JOINT_NAMES)
+                action = build_seq6_joint_action(
+                    now_ms=now_ms,
+                    joint_names=joint_names,
+                    gripper=gripper,
+                    base_joints=joint_baseline,
+                    sign=sign,
+                    chunk_size=args.chunk_size,
+                )
+            else:
+                if not eef_baseline:
+                    return
+                action = build_seq6_eef_action(
+                    now_ms=now_ms,
+                    base_eef=eef_baseline,
+                    gripper=gripper,
+                    sign=sign,
+                    chunk_size=args.chunk_size,
+                )
+            detail = f"{kind} step#{index} sign={sign:+d}"
+        elif mode == MODE_JOINT:
             try:
                 joint_names = list(observation.joint_states.names)
             except Exception:
@@ -394,10 +531,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--control-mode",
-        choices=(MODE_JOINT, MODE_CARTESIAN, MODE_CHASSIS),
-        default=MODE_JOINT,
-        help="joint (default): 20-joint poses; cartesian: eef poses "
-        "baseline-echo ±2cm; chassis: extensions.chassis_vel stream",
+        choices=(MODE_SEQ6, MODE_JOINT, MODE_CARTESIAN, MODE_CHASSIS),
+        default=MODE_SEQ6,
+        help="seq6 (default): 6-group round-trip sequence — joint A→B→C, eef "
+        "C→B→A, eef A→B→C, joint C→B→A (B = current pose snapshot, A/C = "
+        "±Δ); joint: 20-joint poses; cartesian: eef poses baseline-echo ±2cm; "
+        "chassis: extensions.chassis_vel stream",
     )
     parser.add_argument(
         "--chunk-size",

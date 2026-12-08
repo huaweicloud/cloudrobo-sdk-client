@@ -99,7 +99,8 @@ python -m cloudrobo_r2c.tools.custom_topic_listener \
     --topic-name '{project_id}/{device_id}/device/camera_capability' --timeout 60
 
 # 终端 3：云适配器（订阅观测 → round-robin 回发 ≥3 个安全动作）
-python examples/linglong/cloud_adapter.py --control-mode joint      # 关节+夹爪（默认）
+python examples/linglong/cloud_adapter.py --control-mode seq6        # 6 组往返序列（默认）
+python examples/linglong/cloud_adapter.py --control-mode joint      # 关节+夹爪
 python examples/linglong/cloud_adapter.py --control-mode cartesian  # 末端位姿（观测基准 ±2cm 微动）
 python examples/linglong/cloud_adapter.py --control-mode chassis    # 底盘扩展通道（默认只发停车帧）
 python examples/linglong/cloud_adapter.py --control-mode chassis --chassis-vx 0.1  # 现场确认后匀速
@@ -108,9 +109,13 @@ python examples/linglong/cloud_adapter.py --control-mode chassis --chassis-vx 0.
 推荐顺序：
 
 1. 先跑 mock 配置 + 观测订阅 → 确认上行字段/关节名对齐
-2. 加跑云适配器 joint 模式（mock 下动作推进仿真状态，可观测闭环）
+2. 加跑云适配器 seq6/joint 模式（mock 下动作推进仿真状态，可观测闭环）
 3. 真机：`dry_run` 双层 `true` 跑通链路 → 日志比对观测与动作
 4. 确认无误后双层 `dry_run: false`，**急停值守**下小步骤验证真机动作
+
+`seq6` 模式说明：6 组动作往返循环——关节 A→B→C、末端 C→B→A、末端 A→B→C、
+关节 C→B→A（B 组为首次观测到的当前位姿快照，A/C 为 ±Δ：关节 ±0.1 rad、
+末端 z/yaw ±2cm/±0.03 rad）；关节含腰部 4 关节，末端含 left_ee/right_ee/waist_ee。
 
 ## 4. 能力与通道速查
 
