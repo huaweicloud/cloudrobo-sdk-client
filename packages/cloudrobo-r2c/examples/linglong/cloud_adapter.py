@@ -329,6 +329,9 @@ def build_seq6_eef_action(
         if sign:
             pose[2] += float(sign) * SEQ6_EEF_POS_DELTA_M
             pose[5] += float(sign) * SEQ6_EEF_RPY_DELTA_RAD
+        if name == "waist_ee":
+            # 腰部末端横滚（roll, pose[3]）恒为 0
+            pose[3] = 0.0
         poses[name] = pose
     payload: Dict[str, Any] = {
         "timestamp": now_ms,
@@ -387,9 +390,20 @@ def run_linglong_cloud_adapter(args: argparse.Namespace) -> None:
     eef_baseline: Dict[str, List[float]] = {}
     joint_baseline: List[float] = []
     gripper = DEFAULT_GRIPPER
+    # seq6 两阶段状态：先单独执行 3 个末端动作（A/B/C）并采集各自执行后的
+    # 实际关节角；随后循环时关节 A/C 直接用该采集值，保证「末端 A↔关节 A、
+    # 末端 C↔关节 C」是同一状态。
+    seq6_calib_order = ("A", "B", "C")
+    seq6_eef_sign = {"A": +1, "B": 0, "C": -1}
+    seq6_joint_by_group: Dict[str, List[float]] = {}
+    seq6_pending_group = None
+    seq6_loop_index = 0
+    seq6_base_eef: Dict[str, List[float]] = {}
 
     def on_observation(observation: Any) -> None:
         nonlocal action_index, eef_baseline, gripper, joint_baseline
+        nonlocal seq6_joint_by_group, seq6_pending_group, seq6_loop_index
+        nonlocal seq6_base_eef
 
         if logger.isEnabledFor(logging.DEBUG):
             normalized = normalize_for_logging(observation)
@@ -400,36 +414,64 @@ def run_linglong_cloud_adapter(args: argparse.Namespace) -> None:
         now_ms = int(time.time() * 1000)
         index = action_index % (len(SEQ6_STEPS) if mode == MODE_SEQ6 else (3 if mode != MODE_CHASSIS else 1))
         if mode == MODE_SEQ6:
-            # 首次观测快照当前位姿 → 关节/末端 B 组基准（A/C 为 ±Δ）
-            if not joint_baseline or not eef_baseline:
+            # 阶段 1（标定）：先单独执行 3 个末端动作 A→B→C，每步执行后的
+            # 观测关节即该组结果 —— 保证「末端 A ↔ 关节 A、末端 C ↔ 关节 C」
+            # 是同一状态（关节组不再用 B±Δ 近似）。
+            if not seq6_base_eef:
                 try:
-                    joint_baseline = [
+                    seq6_base_eef = _extract_eef_baseline(observation)
+                except Exception:
+                    seq6_base_eef = {}
+                if seq6_base_eef:
+                    logger.info(
+                        "seq6 baseline eef captured: left=%s",
+                        [round(v, 3) for v in seq6_base_eef["left"][:6]],
+                    )
+            if seq6_pending_group is not None:
+                try:
+                    joints_now = [
                         float(v) for v in observation.joint_states.position
                     ]
                 except Exception:
-                    joint_baseline = []
-                try:
-                    eef_baseline = _extract_eef_baseline(observation)
-                except Exception:
-                    eef_baseline = {}
-                if len(joint_baseline) != N_JOINTS:
-                    logger.warning(
-                        "seq6: observation joint_states has %d joints (expect %d); "
-                        "joint steps will be skipped",
-                        len(joint_baseline), N_JOINTS,
-                    )
-                    joint_baseline = []
-                if joint_baseline and eef_baseline:
+                    joints_now = []
+                if len(joints_now) == N_JOINTS:
+                    seq6_joint_by_group[seq6_pending_group] = joints_now
                     logger.info(
-                        "seq6 baseline captured: joints=%s eef_left=%s",
-                        [round(v, 3) for v in joint_baseline[:5]],
-                        [round(v, 3) for v in eef_baseline["left"][:6]],
+                        "seq6 calib: captured joints for group %s "
+                        "(waist_j1..j4=%s)",
+                        seq6_pending_group,
+                        [round(v, 3) for v in joints_now[14:18]],
                     )
-            kind, sign = SEQ6_STEPS[index]
-            # 夹爪随 A/B/C 组开合：A(+1)=1 张开、B(0)=0.5、C(−1)=0 闭合
+                seq6_pending_group = None
+            if len(seq6_joint_by_group) < len(seq6_calib_order):
+                group = seq6_calib_order[len(seq6_joint_by_group)]
+                if not seq6_base_eef:
+                    return
+                sign = seq6_eef_sign[group]
+                action = build_seq6_eef_action(
+                    now_ms=now_ms,
+                    base_eef=seq6_base_eef,
+                    gripper=SEQ6_GRIPPER_BY_SIGN[sign],
+                    sign=sign,
+                    chunk_size=args.chunk_size,
+                )
+                client.publish_actions(action)
+                seq6_pending_group = group
+                action_index += 1
+                logger.info(
+                    "[%s] seq6 calib: sent eef %s (sign=%+d), waiting joints",
+                    ADAPTER_NAME, group, sign,
+                )
+                return
+            # 阶段 2（循环）：12 步往返；关节步直接用采集到的关节 A/B/C，
+            # 末端步用 eef A/B/C（腰部末端横滚恒 0）。
+            kind, sign = SEQ6_STEPS[seq6_loop_index]
+            seq6_loop_index = (seq6_loop_index + 1) % len(SEQ6_STEPS)
+            group = {1: "A", 0: "B", -1: "C"}[sign]
             step_gripper = SEQ6_GRIPPER_BY_SIGN.get(sign, gripper)
             if kind == "joint":
-                if not joint_baseline:
+                joints = seq6_joint_by_group.get(group)
+                if not joints:
                     return
                 try:
                     joint_names = list(observation.joint_states.names)
@@ -441,21 +483,25 @@ def run_linglong_cloud_adapter(args: argparse.Namespace) -> None:
                     now_ms=now_ms,
                     joint_names=joint_names,
                     gripper=step_gripper,
-                    base_joints=joint_baseline,
-                    sign=sign,
+                    base_joints=joints,
+                    sign=0,
                     chunk_size=args.chunk_size,
                 )
             else:
-                if not eef_baseline:
-                    return
                 action = build_seq6_eef_action(
                     now_ms=now_ms,
-                    base_eef=eef_baseline,
+                    base_eef=seq6_base_eef,
                     gripper=step_gripper,
                     sign=sign,
                     chunk_size=args.chunk_size,
                 )
-            detail = f"{kind} step#{index} sign={sign:+d}"
+            client.publish_actions(action)
+            action_index += 1
+            logger.info(
+                "[%s] seq6 step: %s group=%s (waist_ee roll=0)",
+                ADAPTER_NAME, kind, group,
+            )
+            return
         elif mode == MODE_JOINT:
             try:
                 joint_names = list(observation.joint_states.names)
