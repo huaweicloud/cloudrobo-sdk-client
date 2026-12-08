@@ -81,6 +81,8 @@ SEQ6_STEPS: List[tuple] = (
 SEQ6_JOINT_DELTA_RAD = 0.1          # 关节偏移 ±0.1 rad（约 5.7°）
 SEQ6_EEF_POS_DELTA_M = 0.02         # 末端位置偏移 ±2cm
 SEQ6_EEF_RPY_DELTA_RAD = 0.03       # 末端姿态偏移 ±0.03 rad
+# 夹爪随 A/B/C 组开合：A(+1)=1 张开、B(0)=0.5 半闭、C(−1)=0 闭合
+SEQ6_GRIPPER_BY_SIGN = {1: 1.0, 0: 0.5, -1: 0.0}
 
 # ── 灵龙关节布局（与机器人侧观测一致）──────────────────────────────
 N_ARM_JOINTS = 7
@@ -424,6 +426,8 @@ def run_linglong_cloud_adapter(args: argparse.Namespace) -> None:
                         [round(v, 3) for v in eef_baseline["left"][:6]],
                     )
             kind, sign = SEQ6_STEPS[index]
+            # 夹爪随 A/B/C 组开合：A(+1)=1 张开、B(0)=0.5、C(−1)=0 闭合
+            step_gripper = SEQ6_GRIPPER_BY_SIGN.get(sign, gripper)
             if kind == "joint":
                 if not joint_baseline:
                     return
@@ -436,7 +440,7 @@ def run_linglong_cloud_adapter(args: argparse.Namespace) -> None:
                 action = build_seq6_joint_action(
                     now_ms=now_ms,
                     joint_names=joint_names,
-                    gripper=gripper,
+                    gripper=step_gripper,
                     base_joints=joint_baseline,
                     sign=sign,
                     chunk_size=args.chunk_size,
@@ -447,7 +451,7 @@ def run_linglong_cloud_adapter(args: argparse.Namespace) -> None:
                 action = build_seq6_eef_action(
                     now_ms=now_ms,
                     base_eef=eef_baseline,
-                    gripper=gripper,
+                    gripper=step_gripper,
                     sign=sign,
                     chunk_size=args.chunk_size,
                 )
