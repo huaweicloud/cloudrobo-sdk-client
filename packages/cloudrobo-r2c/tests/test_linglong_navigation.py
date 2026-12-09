@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -31,6 +32,10 @@ class FakeSeerApi:
         self.x = 3.0666
         self.y = -1.4309
         self.angle = -0.0339
+        self.is_stop = True
+        self.vx = 0.0
+        self.vy = 0.0
+        self.w = 0.0
         self.task_payload: Dict[str, Any] = {}
 
     def request(self, code: int, payload: Optional[dict] = None) -> Dict[str, Any]:
@@ -55,10 +60,10 @@ class FakeSeerApi:
                 "y": self.y,
                 "angle": self.angle,
                 "confidence": 0.9904,
-                "is_stop": True,
-                "vx": 0.0,
-                "vy": 0.0,
-                "w": 0.0,
+                "is_stop": self.is_stop,
+                "vx": self.vx,
+                "vy": self.vy,
+                "w": self.w,
                 "emergency": False,
                 "blocked": False,
                 "errors": [],
@@ -134,6 +139,53 @@ def test_single_station_dispatch_and_arrival() -> None:
     assert state["map_name"] == MAP
     assert state["map_md5"] == MAP_MD5
     assert state["available_stations"] == ["LM1", "LM4"]
+
+
+def test_success_waits_for_stop_then_completes() -> None:
+    client = make_client()
+    client._dispatch_goal("goal-wait", "LM1")
+    api = client.api
+    api.task_status = 4
+    api.current_station = "LM1"
+    api.x, api.y, api.angle = 0.009, 0.012, 3.1252
+    api.is_stop = False
+    api.vx = 0.1
+
+    client._poll_status()
+    state = client.get_navigation_state()
+    assert state["state"] == "running"
+    assert state["arrived"] is False
+    assert "waiting for stable arrival" in state["error"]
+    assert state["is_stop"] is False
+    assert state["vx"] == 0.1
+    assert client._active is not None
+
+    api.is_stop = True
+    api.vx = 0.0
+    client._poll_status()
+    state = client.get_navigation_state()
+    assert state["state"] == "completed"
+    assert state["arrived"] is True
+
+
+def test_success_without_stop_fails_after_grace() -> None:
+    client = make_client(arrival_grace_s=0.01)
+    client._dispatch_goal("goal-slow", "LM1")
+    api = client.api
+    api.task_status = 4
+    api.current_station = "LM1"
+    api.x, api.y, api.angle = 0.009, 0.012, 3.1252
+    api.is_stop = False
+    api.vx = 0.1
+
+    client._poll_status()
+    assert client.get_navigation_state()["state"] == "running"
+    time.sleep(0.03)
+    client._poll_status()
+    state = client.get_navigation_state()
+    assert state["state"] == "failed"
+    assert "did not pass within" in state["error"]
+    assert client._active is None
 
 
 def test_route_dispatch_builds_move_task_list() -> None:
@@ -338,6 +390,10 @@ def test_navigation_state_round_trip() -> None:
         "map_name": MAP,
         "map_md5": MAP_MD5,
         "available_stations": ["LM1", "LM4"],
+        "is_stop": True,
+        "vx": 0.001,
+        "vy": 0.002,
+        "w": 0.003,
     }
     state = NavigationState.from_dict(payload)
     back = NavigationState.from_protobuf(state.serialize())
@@ -346,4 +402,6 @@ def test_navigation_state_round_trip() -> None:
     assert back.route == ["LM4", "LM1"]
     assert back.current_pose == payload["current_pose"]
     assert back.available_stations == ["LM1", "LM4"]
+    assert back.is_stop is True
+    assert back.to_dict()["vx"] == 0.001
     assert back.to_dict()["timestamp"] == 1765000000000
