@@ -45,6 +45,7 @@ import os
 import struct
 import sys
 import time
+import uuid
 from typing import Any, Dict, List, Sequence
 
 # _cloud_adapter_common 位于 examples/（本脚本上一级目录）；直接运行脚本
@@ -66,6 +67,7 @@ MODE_JOINT = "joint"
 MODE_CARTESIAN = "cartesian"
 MODE_CHASSIS = "chassis"
 MODE_SEQ6 = "seq6"
+MODE_NAV = "nav"
 CHUNK_SIZE = 60                     # 30Hz × 2s（publish_hz × 2）
 
 # ── 6 组动作序列（12 步往返）─────────────────────────────────────────
@@ -263,6 +265,56 @@ def build_chassis_action(
     return Actions.from_dict(payload)
 
 
+def build_nav_action(
+    now_ms: int,
+    goal_id: str,
+    *,
+    station: str | None = None,
+    route: Sequence[str] | None = None,
+    chunk_size: int = 1,
+) -> Any:
+    """构建 SEER 站点导航 Action（action.extensions，STRING 扩展）。
+
+    只发一帧：goal_id 是云端生成的导航请求 id（不使用 timestamp）；
+    station 与 route 二选一，route 优先。
+    """
+    from cloudrobo_r2c.common.models import Actions
+
+    if route:
+        extensions = {
+            "nav_route": {
+                "dtype": "STRING",
+                "shape": [],
+                "data": json.dumps(list(route)).encode("utf-8"),
+            }
+        }
+    elif station:
+        extensions = {
+            "nav_goal": {
+                "dtype": "STRING",
+                "shape": [],
+                "data": station.encode("utf-8"),
+            }
+        }
+    else:
+        raise ValueError("nav mode needs --nav-station or --nav-route")
+    extensions["nav_goal_id"] = {
+        "dtype": "STRING",
+        "shape": [],
+        "data": goal_id.encode("utf-8"),
+    }
+    payload: Dict[str, Any] = {
+        "timestamp": now_ms,
+        "chunk_size": chunk_size,
+        "joint_states": {"names": [], "position": [], "velocity": [], "torque": []},
+        "end_effector_poses": {},
+        "end_effector_states": {"names": [], "position": []},
+        "localization": {"odom_pose": [], "map_pose": []},
+        "extensions": extensions,
+    }
+    return Actions.from_dict(payload)
+
+
 def _extract_eef_baseline(observation: Any) -> Dict[str, List[float]]:
     """从观测抓当前末端位姿（cartesian 基准；缺失时报错提示）。"""
     try:
@@ -376,10 +428,14 @@ def run_linglong_cloud_adapter(args: argparse.Namespace) -> None:
     from cloudrobo_r2c import ClientConfig, R2CClient
 
     mode = args.control_mode
-    if mode not in (MODE_JOINT, MODE_CARTESIAN, MODE_CHASSIS, MODE_SEQ6):
+    if mode not in (MODE_JOINT, MODE_CARTESIAN, MODE_CHASSIS, MODE_SEQ6, MODE_NAV):
         raise ValueError(f"unknown control mode: {mode!r}")
     if mode == MODE_JOINT:
         validate_predefined(_PREDEFINED_JOINT)
+    if mode == MODE_NAV and not (args.nav_station or args.nav_route):
+        raise ValueError("nav mode needs --nav-station or --nav-route")
+    if mode == MODE_NAV and args.nav_station and args.nav_route:
+        raise ValueError("nav mode accepts either --nav-station or --nav-route, not both")
     home_pose: List[float] = []
     if mode == MODE_SEQ6:
         # 关节组基准取 home_pose（20 关节含腰）；避免末端逆解多解不一致。
@@ -438,6 +494,7 @@ def run_linglong_cloud_adapter(args: argparse.Namespace) -> None:
     client = R2CClient.connect(config)
 
     action_index = 0
+    nav_sent = False
     eef_baseline: Dict[str, List[float]] = {}
     joint_baseline: List[float] = []
     gripper = DEFAULT_GRIPPER
@@ -454,7 +511,7 @@ def run_linglong_cloud_adapter(args: argparse.Namespace) -> None:
     def on_observation(observation: Any) -> None:
         nonlocal action_index, eef_baseline, gripper, joint_baseline
         nonlocal seq6_joint_by_group, seq6_pending_group, seq6_loop_index
-        nonlocal seq6_base_eef
+        nonlocal seq6_base_eef, nav_sent
 
         if logger.isEnabledFor(logging.DEBUG):
             normalized = normalize_for_logging(observation)
@@ -463,6 +520,32 @@ def run_linglong_cloud_adapter(args: argparse.Namespace) -> None:
                 json.dumps(normalized, ensure_ascii=False, indent=2),
             )
         now_ms = int(time.time() * 1000)
+        if mode == MODE_NAV:
+            if nav_sent:
+                return
+            goal_id = args.nav_goal_id or str(uuid.uuid4())
+            action = build_nav_action(
+                now_ms=now_ms,
+                goal_id=goal_id,
+                station=args.nav_station,
+                route=(
+                    [s.strip() for s in args.nav_route.split(",") if s.strip()]
+                    if args.nav_route
+                    else None
+                ),
+                chunk_size=1,
+            )
+            client.publish_actions(action)
+            nav_sent = True
+            logger.info(
+                "[%s] Sent navigation action: goal_id=%s station=%r route=%r "
+                "(status on state/navigation_states)",
+                ADAPTER_NAME,
+                goal_id,
+                args.nav_station,
+                args.nav_route,
+            )
+            return
         index = action_index % (len(SEQ6_STEPS) if mode == MODE_SEQ6 else (3 if mode != MODE_CHASSIS else 1))
         if mode == MODE_SEQ6:
             # 阶段 1（标定）：先单独执行 3 个末端动作 A→B→C，每步执行后的
@@ -650,18 +733,37 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--control-mode",
-        choices=(MODE_SEQ6, MODE_JOINT, MODE_CARTESIAN, MODE_CHASSIS),
+        choices=(MODE_SEQ6, MODE_JOINT, MODE_CARTESIAN, MODE_CHASSIS, MODE_NAV),
         default=MODE_SEQ6,
         help="seq6 (default): 6-group round-trip sequence — joint A→B→C, eef "
         "C→B→A, eef A→B→C, joint C→B→A (B = current pose snapshot, A/C = "
         "±Δ); joint: 20-joint poses; cartesian: eef poses baseline-echo ±2cm; "
-        "chassis: extensions.chassis_vel stream",
+        "chassis: extensions.chassis_vel stream; nav: one SEER station "
+        "navigation action",
     )
     parser.add_argument(
         "--chunk-size",
         type=int,
         default=CHUNK_SIZE,
         help="action chunk size (default 60 = 30Hz x 2s)",
+    )
+    parser.add_argument(
+        "--nav-station",
+        type=str,
+        default=None,
+        help="nav mode: single station name, e.g. LM1",
+    )
+    parser.add_argument(
+        "--nav-route",
+        type=str,
+        default=None,
+        help="nav mode: comma-separated fixed route, e.g. LM4,LM7,LM1",
+    )
+    parser.add_argument(
+        "--nav-goal-id",
+        type=str,
+        default=None,
+        help="nav mode: navigation request id (default: generated UUID)",
     )
     parser.add_argument(
         "--chassis-vx",

@@ -41,6 +41,7 @@ hardware:
     dry_run: false
     relative: false
     chassis: { enabled: true }
+    nav: { enabled: false }
     # mock 仿真参数（可选）：
     mock:
       max_joint_speed_rad_s: 1.5    # 关节最大角速度（rad/s）

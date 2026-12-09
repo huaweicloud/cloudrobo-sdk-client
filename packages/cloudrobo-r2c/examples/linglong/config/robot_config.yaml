@@ -68,6 +68,22 @@ hardware:
       tcp_on_send: true             # SDK send() 联动底盘 TCP 速度命令
       timeout_s: 0.2
 
+    # ── 站点导航（SEER 原厂 3051/3066/1100，独立线程）─────────────────
+    # execute=false：只允许 1100/1301 只读；现场确认后显式开启才允许运动。
+    nav:
+      enabled: true
+      host: "192.168.1.204"
+      execute: false
+      map_name: "20261110094929257"
+      map_md5: "5275c80aca617f1e2ae4b809300ca84e"  # 零售 14 站/44 边
+      allowed_owner: ""              # 1060 locked=true 时仅允许该 owner
+      min_confidence: 0.8
+      position_tolerance_m: 0.1
+      yaw_tolerance_rad: 0.1
+      poll_interval_s: 0.5
+      timeout_s: 1.0
+      stop_wait_s: 2.0
+
     # ── 模式管理（UDP 4141 上使能/模式包）──────────────────────────
     mode_manager:
       enabled: true
@@ -113,6 +129,12 @@ hardware:
       rate_hz: 30                    # 本地发布频率（Hz）
       collector: "get_runtime"       # adapter.get_runtime → 观测同源组帧
     # 说明：runtime.current_state（会话级周期上报）已废止，状态统一走本绑定。
+    # 导航状态：SEER 站点导航任务（灵龙包自有 NavigationState proto）。
+    "{project_id}/{device_id}/state/navigation_states":
+      proto: "linglong.navigation_state"
+      direction: "publish"
+      rate_hz: 2
+      collector: "get_navigation_state"
 
 translator:
   type: "configurable"
@@ -196,6 +218,25 @@ r2c_to_device:
     # 固定底盘场景（config.chassis.enabled=false）速度目标恒置零。
     - target: "base_vel"
       source: "extensions.chassis_vel"
+      required: false
+    # ── SEER 站点导航（下行 action.extensions，STRING 扩展）──────────
+    # 云端 payload 携带：
+    #   nav_goal     = "LM1"（单站站点名）
+    #   nav_route    = '["LM4","LM7","LM1"]'（多点固定路径）
+    #   nav_goal_id  = "<UUID/ULID>"（云端生成的导航请求 id）
+    #   nav_command  = "cancel" | "pause" | "resume"
+    # nav_goal_id 不使用 action timestamp；nav_command 必须搭配同一 id。
+    - target: "nav_goal"
+      source: "extensions.nav_goal"
+      required: false
+    - target: "nav_route"
+      source: "extensions.nav_route"
+      required: false
+    - target: "nav_goal_id"
+      source: "extensions.nav_goal_id"
+      required: false
+    - target: "nav_command"
+      source: "extensions.nav_command"
       required: false
 
 # ── 相机推流（LiveKit WebRTC；帧源为 adapter 的 LCAM UDP 拉流帧槽）──────

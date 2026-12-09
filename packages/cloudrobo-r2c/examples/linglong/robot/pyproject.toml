@@ -1,7 +1,7 @@
 [build-system]
-# grpcio-tools 给兼容范围而非精确锁版本。运行时 protobuf 由官方
-# hw-cloudrobo-r2c 锁定 7.35.0；本包不编译 proto，无需 grpcio-tools。
-requires = ["setuptools>=64"]
+# Runtime protobuf is pinned by hw-cloudrobo-r2c (7.35.0). Keep a
+# compatible grpcio-tools range; gencode is validated at import time.
+requires = ["setuptools>=64", "grpcio-tools>=1.80,<1.83"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -20,8 +20,24 @@ dependencies = []
 #   安装：uv pip install -e examples/linglong/robot
 [tool.setuptools]
 package-dir = { "linglong_robot" = "." }
-packages = ["linglong_robot"]
+packages = [
+    "linglong_robot",
+    "linglong_robot.models",
+    "linglong_robot.models.generated",
+    "linglong_robot.proto",
+]
+
+# 构建时自动编译灵龙包自有 proto（navigation_state.proto），
+# 生成 models/generated/navigation_state_pb2.py（不入库）。
+[tool.setuptools.cmdclass]
+compile_protobuf = "linglong_robot._build_commands.CompileProtobufCommand"
+build_py = "linglong_robot._build_commands.BuildPyWithProtobuf"
+egg_info = "linglong_robot._build_commands.EggInfoWithProtobuf"
+build_editable = "linglong_robot._build_commands.BuildEditableWithProtobuf"
 
 [project.entry-points."r2c_sdk.adapters"]
 linglong = "linglong_robot.linglong_adapter:create_linglong_adapter"
 linglong_mock = "linglong_robot.linglong_adapter:create_linglong_mock_adapter"
+
+[project.entry-points."r2c_sdk.protos"]
+"linglong.navigation_state" = "linglong_robot.navigation_state:NavigationState"
