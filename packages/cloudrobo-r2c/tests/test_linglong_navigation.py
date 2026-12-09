@@ -133,6 +133,7 @@ def test_single_station_dispatch_and_arrival() -> None:
     assert state["target"] == "LM1"
     assert state["map_name"] == MAP
     assert state["map_md5"] == MAP_MD5
+    assert state["available_stations"] == ["LM1", "LM4"]
 
 
 def test_route_dispatch_builds_move_task_list() -> None:
@@ -336,6 +337,7 @@ def test_navigation_state_round_trip() -> None:
         "confidence": 0.99,
         "map_name": MAP,
         "map_md5": MAP_MD5,
+        "available_stations": ["LM1", "LM4"],
     }
     state = NavigationState.from_dict(payload)
     back = NavigationState.from_protobuf(state.serialize())
@@ -343,4 +345,5 @@ def test_navigation_state_round_trip() -> None:
     assert back.target == "LM1"
     assert back.route == ["LM4", "LM1"]
     assert back.current_pose == payload["current_pose"]
+    assert back.available_stations == ["LM1", "LM4"]
     assert back.to_dict()["timestamp"] == 1765000000000
