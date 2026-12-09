@@ -126,6 +126,28 @@ python examples/linglong/cloud_adapter.py --control-mode chassis --chassis-vx 0.
 观测到的实际关节角（作为关节 A/B/C 的目标），保证「末端 A ↔ 关节 A、末端 C ↔
 关节 C」是同一状态，随后进入 12 步循环。
 
+## 3.1 SEER 站点导航（可选）
+
+灵龙包自带 `NavigationState` proto（`proto/navigation_state.proto`，不进 r2c
+官方 proto），状态发布到 `{pid}/{did}/state/navigation_states`。
+
+```bash
+# 单站（LM1）；goal_id 由云端生成，不使用 action timestamp
+python examples/linglong/cloud_adapter.py --control-mode nav --nav-station LM1
+
+# 多点固定路径（第一站必须是当前站）
+python examples/linglong/cloud_adapter.py --control-mode nav --nav-route LM4,LM7,LM1
+```
+
+- 下行仍走 `action.extensions`：`nav_goal` / `nav_route` / `nav_goal_id` /
+  `nav_command`（`cancel|pause|resume` 必须带同一个 `nav_goal_id`）。
+- `robot_config.yaml` 的 `hardware.config.nav` 默认 `execute: false`，只允许
+  1100/1301 只读；现场确认后显式改为 `true` 才允许 3051/3066/3001/3002/3003。
+- `nav.map_md5` 必须与 1100 的 `current_map_md5` 一致，否则预检拒绝。
+- 遥操开始会先 3003 取消导航并等待停稳；确认停稳后才接受遥操帧。
+- 导航期间普通上身动作帧可继续下发，但 `base_vel`/底盘速度不能与 SEER 导航
+  同时生效（底盘运动权单 owner）。
+
 ## 4. 能力与通道速查
 
 | 能力 | 上行（观测） | 下行（动作键） |
