@@ -43,6 +43,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
@@ -92,9 +93,25 @@ ACTION_CHASSIS_STOP_KEY = "chassis_stop"                    # true → 底盘停
 # 遥操会话命令字段（teleop_to_device 映射的 command）：只用于会话门控，
 # 不驱动硬件；send_action 会剥离后再下发。
 ACTION_TELEOP_COMMAND_KEY = "teleop_command"
+# 站点导航字段（r2c_to_device 从 action.extensions 映射）：
+#   nav_goal     单站站点名（如 LM1）
+#   nav_route    多点路线 JSON 数组字符串
+#   nav_goal_id  云端生成的导航请求 id（不是 timestamp）
+#   nav_command  cancel / pause / resume，必须搭配 nav_goal_id
+ACTION_NAV_GOAL_KEY = "nav_goal"
+ACTION_NAV_ROUTE_KEY = "nav_route"
+ACTION_NAV_GOAL_ID_KEY = "nav_goal_id"
+ACTION_NAV_COMMAND_KEY = "nav_command"
+ACTION_NAV_KEYS = {
+    ACTION_NAV_GOAL_KEY,
+    ACTION_NAV_ROUTE_KEY,
+    ACTION_NAV_GOAL_ID_KEY,
+    ACTION_NAV_COMMAND_KEY,
+}
 ACTION_KNOWN_KEYS = (
     set(ACTION_JOINT_KEYS) | set(ACTION_EEF_KEYS) | set(ACTION_GRIPPER_KEYS)
     | {ACTION_BASE_VEL_KEY, ACTION_CHASSIS_STOP_KEY, ACTION_TELEOP_COMMAND_KEY}
+    | ACTION_NAV_KEYS
 )
 
 # mode：0=关节模式，1=末端模式（maniSdkCtrlDataClass.mode）
@@ -293,6 +310,18 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
         self._camera_id_map: Dict[str, int] = {}
         self._camera_last_ts: Dict[str, float] = {}
         self._send_lock = threading.Lock()
+        # 站点导航（SEER 原厂 3051/3066/1100）：与灵龙 SDK 动作链路解耦，
+        # 独立线程；mock 变体不启动导航。
+        nav_cfg = dict(cfg.get("nav", {}) or {})
+        self._nav_enabled = bool(nav_cfg.get("enabled", False)) and not self.mock_enabled
+        self._nav: Optional[Any] = None
+        if self._nav_enabled:
+            try:
+                from .seer_nav import SeerNavClient
+            except ImportError:  # pragma: no cover - direct script/local test
+                from seer_nav import SeerNavClient  # type: ignore
+
+            self._nav = SeerNavClient(nav_cfg)
 
         home = cfg.get("home_pose")
         if home is not None:
@@ -435,6 +464,8 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
             self._ensure_mode_manager()
             self._enable_and_enter_operation()
             self._ensure_camera_client()
+            if self._nav is not None:
+                self._nav.start()
         except Exception:
             # 连接半途失败：释放已打开的 socket，避免泄漏
             try:
@@ -447,6 +478,11 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
         logger.info("linglong robot connected (ctrl=%s)", robot.peer())
 
     def disconnect(self) -> None:
+        if self._nav is not None:
+            try:
+                self._nav.stop()
+            except Exception:
+                logger.warning("seer navigation stop failed", exc_info=True)
         robot, self._robot = self._robot, None
         self._stop_camera_client()
         if robot is not None:
@@ -578,6 +614,19 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
                 "position": [float(v) for v in (ee_states.get("position") or [])],
             },
         }
+
+    # ── 导航状态（state/navigation_states collector）─────────────────
+
+    def get_navigation_state(self) -> Optional[Mapping[str, Any]]:
+        """Collector for ``{project_id}/{device_id}/state/navigation_states``.
+
+        Returns None until the SEER client has produced its first status, so
+        the topic runtime can skip the frame.
+        """
+        if self._nav is None:
+            return None
+        state = self._nav.get_navigation_state()
+        return state or None
 
     # ── 相机帧源（ICameraFrameSource：LCAM UDP pull）──────────────────
     # SDK CameraUdpPullClient 后台线程按 poll_hz 向相机 bridge 发 REQUEST，
@@ -791,17 +840,68 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
     def send_action(self, command: Mapping[str, Any]) -> None:
         """下发动作（r2c_to_device 映射后的键值）。
 
-        dry_run：只打印 observation/action 不下发（链路比对）。
+        导航扩展只触发 ``SeerNavClient`` 的异步任务，不进入灵龙 SDK 控制帧；
+        普通动作键照常下发。硬件 ``dry_run`` 时导航也只打印、不提交。
         """
         unknown = sorted(k for k in command if k not in ACTION_KNOWN_KEYS)
         if unknown:
             raise ValueError(f"unknown linglong action key(s): {unknown}")
 
-        # 遥操会话命令字段只做门控，不驱动硬件；剥离后为空则不产生设备动作
-        command = {
-            k: v for k, v in command.items() if k != ACTION_TELEOP_COMMAND_KEY
+        # 遥操会话开始 = 运动权切换：先取消导航并确认停稳，失败则拒绝遥操。
+        teleop_cmd = command.get(ACTION_TELEOP_COMMAND_KEY)
+        teleop_value = ""
+        if isinstance(teleop_cmd, str):
+            teleop_value = teleop_cmd.strip().lower()
+        elif isinstance(teleop_cmd, Mapping):
+            teleop_value = next(iter(teleop_cmd), "")
+        if self._nav is not None:
+            if teleop_value in ("start", "begin"):
+                ok, reason = self._nav.cancel_and_wait_stopped()
+                if not ok:
+                    raise ValueError(f"teleop start rejected: {reason}")
+            elif teleop_value in ("finish", "quit", "stop"):
+                self._nav.release_teleop()
+
+        nav_goal = command.get(ACTION_NAV_GOAL_KEY)
+        nav_route = command.get(ACTION_NAV_ROUTE_KEY)
+        nav_command = command.get(ACTION_NAV_COMMAND_KEY)
+        nav_goal_id = command.get(ACTION_NAV_GOAL_ID_KEY)
+        has_nav = bool(nav_goal or nav_route or nav_command)
+        if has_nav:
+            if self._nav is None:
+                logger.warning(
+                    "navigation command ignored: nav disabled or mock variant"
+                )
+            elif not isinstance(nav_goal_id, str) or not nav_goal_id.strip():
+                raise ValueError("navigation command requires a non-empty nav_goal_id")
+            elif self._dry_run:
+                logger.info(
+                    "[DRY_RUN] navigation: goal_id=%s goal=%r route=%r command=%r",
+                    nav_goal_id,
+                    nav_goal,
+                    nav_route,
+                    nav_command,
+                )
+            else:
+                if nav_command:
+                    self._nav.submit_command(nav_goal_id, str(nav_command))
+                elif nav_route:
+                    route = nav_route
+                    if isinstance(route, str):
+                        route = json.loads(route)
+                    if not isinstance(route, (list, tuple)):
+                        raise ValueError("nav_route must be a JSON array of station names")
+                    self._nav.submit_route(nav_goal_id, [str(s) for s in route])
+                else:
+                    self._nav.submit_goal(nav_goal_id, str(nav_goal))
+
+        # 导航扩展只触发任务；剩余动作键仍按原链路下发（边走边动臂）。
+        motion = {
+            k: v
+            for k, v in command.items()
+            if k != ACTION_TELEOP_COMMAND_KEY and k not in ACTION_NAV_KEYS
         }
-        if not command:
+        if not motion:
             return
 
         if self._dry_run:
@@ -809,11 +909,11 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
                 "[DRY_RUN] observation: %s",
                 summarize_observation_for_log(self._last_observation),
             )
-            logger.info("[DRY_RUN] action: %s", dict(command))
+            logger.info("[DRY_RUN] action: %s", dict(motion))
             return
 
         if self.mock_enabled:
-            self._mock_send(command)
+            self._mock_send(motion)
             self._mock_step()
             return
 
@@ -821,7 +921,7 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
         if robot is None:
             raise RuntimeError("linglong adapter is not connected")
         with self._send_lock:
-            self._apply_action_to_ctrl(command)
+            self._apply_action_to_ctrl(motion)
             robot.send()
 
     # ── 命令 ─────────────────────────────────────────────────────────

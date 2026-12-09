@@ -32,6 +32,7 @@ DEFAULT_PUBLISHER_RELIABILITY_BY_MESSAGE = {
     "token_renew_request": "RELIABLE",
     "end_effector_states": "BEST_EFFORT",
     "localization_states": "BEST_EFFORT",
+    "navigation_states": "BEST_EFFORT",
     "imu_states": "BEST_EFFORT",
     "heartbeats": "BEST_EFFORT",
 }
@@ -45,6 +46,7 @@ DEFAULT_PUBLISHER_PRIORITY_BY_MESSAGE: Dict[str, str] = {
     "joint_states": "DATA",
     "end_effector_states": "DATA",
     "localization_states": "DATA",
+    "navigation_states": "DATA",
     "imu_states": "DATA",
     "heartbeats": "BACKGROUND",
     "camera_capability": "DATA",
@@ -72,6 +74,7 @@ SUPPORTED_MESSAGE_TYPES = frozenset(
         "joint_states",
         "end_effector_states",
         "localization_states",
+        "navigation_states",
         "imu_states",
         "heartbeats",
         # --- 相机推流相关（LiveKit WebRTC 视频流） ---
