@@ -16,11 +16,13 @@ from .linglong_adapter import (
     create_linglong_adapter,
     create_linglong_mock_adapter,
 )
+from .navigation_state import NavigationState
 
 __all__ = [
     "LINGLONG_JOINT_NAMES",
     "LingLongHardwareAdapter",
     "LingLongMockAdapter",
+    "NavigationState",
     "create_linglong_adapter",
     "create_linglong_mock_adapter",
 ]
