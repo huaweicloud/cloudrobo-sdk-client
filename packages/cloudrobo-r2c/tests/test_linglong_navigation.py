@@ -299,6 +299,21 @@ def test_snapshot_converts_to_navigation_state() -> None:
     assert state.state == "running"
 
 
+def test_navigation_state_collector_accepts_tick() -> None:
+    import linglong_adapter as adapter
+
+    robot = adapter.LingLongHardwareAdapter(
+        {"nav": {"enabled": True, "execute": False}}, ""
+    )
+
+    class FakeNav:
+        def get_navigation_state(self):
+            return {"timestamp": 1, "source": "seer", "state": "running"}
+
+    robot._nav = FakeNav()
+    assert robot.get_navigation_state(0)["state"] == "running"
+
+
 def test_navigation_state_round_trip() -> None:
     from navigation_state import NavigationState
 

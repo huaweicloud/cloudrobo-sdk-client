@@ -617,7 +617,7 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
 
     # ── 导航状态（state/navigation_states collector）─────────────────
 
-    def get_navigation_state(self) -> Optional[Mapping[str, Any]]:
+    def get_navigation_state(self, tick: int = 0) -> Optional[Mapping[str, Any]]:
         """Collector for ``{project_id}/{device_id}/state/navigation_states``.
 
         Returns None until the SEER client has produced its first status, so
