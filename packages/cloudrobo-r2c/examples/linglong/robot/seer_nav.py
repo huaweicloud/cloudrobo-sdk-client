@@ -138,6 +138,7 @@ class SeerNavClient:
         self.poll_interval_s = max(0.1, float(cfg.get("poll_interval_s", 0.5)))
         self.timeout_s = max(0.05, float(cfg.get("timeout_s", 1.0)))
         self.stop_wait_s = max(0.2, float(cfg.get("stop_wait_s", 2.0)))
+        self.arrival_grace_s = max(0.0, float(cfg.get("arrival_grace_s", 2.0)))
         self.stopped_speed = float(cfg.get("stopped_speed", DEFAULT_STOPPED_SPEED))
         self.task_states = dict(
             success=int(cfg.get("success_status", 4)),
@@ -466,6 +467,7 @@ class SeerNavClient:
 
         bound = self._is_bound(state, active)
         task_status = int(state.get("task_status", 0))
+        now = time.monotonic()
         position_error, yaw_error = self._arrival_errors(state, active)
         stationary = (
             state.get("is_stop") is True
@@ -496,7 +498,29 @@ class SeerNavClient:
             if arrived:
                 new_state, error = "completed", ""
             else:
-                new_state, error = "failed", "task success but arrival checks failed"
+                with self._lock:
+                    success_since = active.get("success_since")
+                    if success_since is None:
+                        success_since = now
+                        active["success_since"] = now
+                detail = (
+                    f"is_stop={state.get('is_stop')} "
+                    f"vx={state.get('vx')} vy={state.get('vy')} w={state.get('w')} "
+                    f"position_error={position_error:.3f} "
+                    f"yaw_error={yaw_error:.3f} confidence={confidence:.3f}"
+                )
+                if now - float(success_since) <= self.arrival_grace_s:
+                    # SEER reports success while the chassis may still be
+                    # decelerating.  Keep the active handle so a later stop/
+                    # arrival sample can still turn this into completed.
+                    new_state = "running"
+                    error = f"task success; waiting for stable arrival ({detail})"
+                else:
+                    new_state = "failed"
+                    error = (
+                        "task success but arrival checks did not pass within "
+                        f"{self.arrival_grace_s:.1f}s ({detail})"
+                    )
         elif task_status == self.task_states["failure"]:
             new_state, error = "failed", "native navigation task failed"
         elif task_status == self.task_states["canceled"]:
@@ -505,6 +529,8 @@ class SeerNavClient:
             new_state, error = "unknown", "missing or invalid task status"
 
         with self._lock:
+            if task_status != self.task_states["success"]:
+                active["success_since"] = None
             active["state"] = new_state
             active["task_status"] = task_status
             active["arrived"] = arrived
@@ -626,6 +652,10 @@ class SeerNavClient:
             "map_name": "",
             "map_md5": "",
             "available_stations": [],
+            "is_stop": False,
+            "vx": 0.0,
+            "vy": 0.0,
+            "w": 0.0,
         }
 
     def _snapshot_from_state(
@@ -661,6 +691,10 @@ class SeerNavClient:
             "map_name": str(state.get("current_map", "") or ""),
             "map_md5": str(state.get("current_map_md5", "") or ""),
             "available_stations": list(self._available_stations),
+            "is_stop": state.get("is_stop") is True,
+            "vx": float(state.get("vx", 0.0) or 0.0),
+            "vy": float(state.get("vy", 0.0) or 0.0),
+            "w": float(state.get("w", 0.0) or 0.0),
         }
 
     def _reject(
