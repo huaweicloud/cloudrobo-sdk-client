@@ -25,6 +25,7 @@ publisher_reliability_by_message:
   joint_states: "BEST_EFFORT"
   end_effector_states: "BEST_EFFORT"
   localization_states: "BEST_EFFORT"
+  navigation_states: "BEST_EFFORT"
   imu_states: "BEST_EFFORT"
   heartbeats: "BEST_EFFORT"
 publisher_congestion_control_by_message:
