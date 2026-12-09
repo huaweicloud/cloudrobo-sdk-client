@@ -35,4 +35,5 @@ message NavigationState {
   double confidence = 16;         // 1100 localization confidence
   string map_name = 17;
   string map_md5 = 18;
+  repeated string available_stations = 19; // current 1301 station ids
 }

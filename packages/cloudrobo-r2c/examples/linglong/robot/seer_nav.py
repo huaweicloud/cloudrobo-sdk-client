@@ -154,6 +154,7 @@ class SeerNavClient:
         self._motion_lock = threading.Lock()
         self._active: Optional[Dict[str, Any]] = None
         self._goal_poses: Dict[str, Tuple[float, float, float]] = {}
+        self._available_stations: List[str] = []
         self._owner = "idle"  # idle | nav | teleop
         self._last_status: Optional[Dict[str, Any]] = None
         self._snapshot: Dict[str, Any] = self._empty_snapshot()
@@ -312,6 +313,7 @@ class SeerNavClient:
                 "r": float(item.get("r", 0.0)),
             }
         self._goal_poses = {k: (v["x"], v["y"], v["r"]) for k, v in stations.items()}
+        self._available_stations = list(stations.keys())
         return state, stations
 
     def _dispatch_goal(self, goal_id: str, station: str) -> None:
@@ -445,6 +447,14 @@ class SeerNavClient:
                     self._active["error"] = f"status read failed: {exc}"
                 self._snapshot["error"] = f"status read failed: {exc}"
             return
+
+        try:
+            stations = self.api.request(1301).get("stations", [])
+            ids = [str(s["id"]) for s in stations if s.get("id")]
+            with self._lock:
+                self._available_stations = ids
+        except Exception:
+            logger.debug("1301 station refresh failed", exc_info=True)
 
         with self._lock:
             self._last_status = state
@@ -615,6 +625,7 @@ class SeerNavClient:
             "confidence": 0.0,
             "map_name": "",
             "map_md5": "",
+            "available_stations": [],
         }
 
     def _snapshot_from_state(
@@ -649,6 +660,7 @@ class SeerNavClient:
             "confidence": confidence,
             "map_name": str(state.get("current_map", "") or ""),
             "map_md5": str(state.get("current_map_md5", "") or ""),
+            "available_stations": list(self._available_stations),
         }
 
     def _reject(
