@@ -27,6 +27,9 @@ packages = [
     "linglong_robot.proto",
 ]
 
+[tool.setuptools.package-data]
+"linglong_robot.proto" = ["*.proto"]
+
 # 构建时自动编译灵龙包自有 proto（navigation_state.proto），
 # 生成 models/generated/navigation_state_pb2.py（不入库）。
 [tool.setuptools.cmdclass]
