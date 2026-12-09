@@ -74,6 +74,7 @@ class NavigationState:
     confidence: float = 0.0
     map_name: str = ""
     map_md5: str = ""
+    available_stations: List[str] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "NavigationState":
@@ -86,6 +87,11 @@ class NavigationState:
         if not isinstance(route, (list, tuple)):
             raise ValidationError(
                 "NavigationState: Field 'route' must be a list of strings"
+            )
+        available = data.get("available_stations") or []
+        if not isinstance(available, (list, tuple)):
+            raise ValidationError(
+                "NavigationState: Field 'available_stations' must be a list of strings"
             )
         task_status = data.get("task_status", 0)
         if isinstance(task_status, bool) or not isinstance(task_status, int):
@@ -117,6 +123,7 @@ class NavigationState:
             confidence=float(data.get("confidence", 0.0) or 0.0),
             map_name=_string(data.get("map_name"), "map_name"),
             map_md5=_string(data.get("map_md5"), "map_md5"),
+            available_stations=[_string(v, "available_stations[]") for v in available],
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -139,6 +146,7 @@ class NavigationState:
             "confidence": self.confidence,
             "map_name": self.map_name,
             "map_md5": self.map_md5,
+            "available_stations": list(self.available_stations),
         }
 
     def to_protobuf(self) -> Any:
@@ -164,6 +172,7 @@ class NavigationState:
         pb.confidence = self.confidence
         pb.map_name = self.map_name
         pb.map_md5 = self.map_md5
+        pb.available_stations.extend(self.available_stations)
         return pb
 
     def serialize(self) -> bytes:
@@ -195,6 +204,7 @@ class NavigationState:
             confidence=pb.confidence,
             map_name=pb.map_name,
             map_md5=pb.map_md5,
+            available_stations=list(pb.available_stations),
         )
 
 
