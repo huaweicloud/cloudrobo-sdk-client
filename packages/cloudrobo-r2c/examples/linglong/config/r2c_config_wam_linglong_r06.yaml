@@ -44,12 +44,8 @@ routes:
         slice_end: 7
         target_key: "state"
         list_mode: "extend"
-      # ---- state[7] 左夹爪（0..1 → [-1,1]，公式 2*clip(g,0,1)-1） ----------
+      # ---- state[7] 左夹爪（0..1，r06 服务要求 0..1，服务内部自己做 2g-1）----
       - source_path: "end_effector_states.position"
-        transforms:
-          - list_to_ndarray
-          - normalize: {type: "scale", source_min: 0.0, source_max: 1.0, range: [-1.0, 1.0]}
-          - array_to_list
         slice_start: 0
         slice_end: 1
         target_key: "state"
@@ -60,12 +56,8 @@ routes:
         slice_end: 14
         target_key: "state"
         list_mode: "extend"
-      # ---- state[15] 右夹爪（0..1 → [-1,1]，同上） -------------------------
+      # ---- state[15] 右夹爪（0..1，同上） -----------------------------------
       - source_path: "end_effector_states.position"
-        transforms:
-          - list_to_ndarray
-          - normalize: {type: "scale", source_min: 0.0, source_max: 1.0, range: [-1.0, 1.0]}
-          - array_to_list
         slice_start: 1
         slice_end: 2
         target_key: "state"
@@ -197,23 +189,15 @@ routes:
         target_key: "joint_states.names"
         required: false
       # ---- 夹爪按名字回填 end_effector_states（机器人端 source_name_ref 取值）----
-      # 模型输出的夹爪在 [-1, 1]（-1 闭合、1 张开，可能越界）。先按
-      # (clip(v,-1,1)+1)/2 转回 0..1（normalize 的 clip 语义），再按名字回填；
+      # 当前 r06 服务（172.30.77.2:8000）返回的 actions 夹爪已经是 0..1
+      # （服务内部做过 (clip(v,-1,1)+1)/2），这里直接回填、不再转换；
       # 机器人端下发前再按 0.5 阈值二值化。
       - source_tensor: "actions"
         source_index: [":", 7]
-        transforms:
-          - list_to_ndarray
-          - normalize: {type: "scale", source_min: -1.0, source_max: 1.0, range: [0.0, 1.0]}
-          - array_to_list
         target_key: "end_effector_states.position"
         target_index: [":", 0]
       - source_tensor: "actions"
         source_index: [":", 15]
-        transforms:
-          - list_to_ndarray
-          - normalize: {type: "scale", source_min: -1.0, source_max: 1.0, range: [0.0, 1.0]}
-          - array_to_list
         target_key: "end_effector_states.position"
         target_index: [":", 1]
       - source_value: ["left_gripper", "right_gripper"]
