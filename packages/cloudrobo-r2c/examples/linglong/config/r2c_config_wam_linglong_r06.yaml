@@ -16,8 +16,14 @@
 #     images.color.front / left_wrist / right_wrist 编码为 JPEG；main 尚未合并这段。
 #   - 机器人端 task 必须是 r06 profiles/r06/instructions.json 中的指令。
 #   - r06 服务需以 --da3-weights 启动（R2C 不提供深度）。
+#   - HTTP route 不要配置 serial_transform / deserial_transform：requests 自己做
+#     JSON 序列化，配 json_pack 会把请求体再编码成一个字符串，服务端直接 400；
+#     json_unpack 对已是 dict 的响应也会抛 TypeError。
+#   - 机器人端 task 不是 r06 支持的指令时，用 adapter 的 --task 覆盖（或改
+#     device_to_r2c.task 后重启 client），否则服务端同样 400。
 #
-# 未做真机验证；仅用于离线映射验证与联调。
+# 2026-12-10 已在机器人 dry_run 下真机验证：推理 200、32x20 动作发布成功
+# （带三路 RGB 与头部深度的观测约 3 秒一帧，闭环前仍需提速）。
 # =============================================================================
 schema_version: "v3.4"
 default_route: "linglong_r06"
