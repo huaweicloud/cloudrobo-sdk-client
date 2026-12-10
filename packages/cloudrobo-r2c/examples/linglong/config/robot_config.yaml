@@ -105,6 +105,14 @@ hardware:
       poll_hz: 30
       camera_ids: {head: 0, left: 1, right: 2}
 
+    # ── 深度（ROS2 深度桥 → 本地 UDP；16UC1 zlib 分片）────────────────
+    # depth_ros2_bridge.py 订阅 /camera/head/depth/image_raw，压缩后发到
+    # 本端口；adapter 接收后以 uint16 ndarray 放进观测 images.depth.head，
+    # 由 ndarray_to_png 编码为 16 位 PNG 上云。
+    depth:
+      enabled: true
+      port: 16002
+
     # ── 动作解析 ───────────────────────────────────────────────────
     relative: false                 # true：动作组按叠加（增量）解析
     dry_run: true                   # 硬件层 dry_run：首次联调保持 true
@@ -166,6 +174,28 @@ device_to_r2c:
     - target_key: "extensions.chassis"
       source_path: "extensions.chassis"
       extension: { dtype: FLOAT32, shape: [3] }
+
+    # ── 相机图像（随观测上行）──────────────────────────────────────
+    # adapter 的 images：head/left/right 为 BGR ndarray，经 ndarray_to_jpeg
+    # 编码为 JPEG 后写入 images.color.*（云端 camera_id 约定 front/left_wrist/
+    # right_wrist）。无帧时该通道跳过（required: false）。
+    - target_key: "images.color.front"
+      source_path: "head"
+      transforms: ndarray_to_jpeg
+      required: false
+    - target_key: "images.color.left_wrist"
+      source_path: "left"
+      transforms: ndarray_to_jpeg
+      required: false
+    - target_key: "images.color.right_wrist"
+      source_path: "right"
+      transforms: ndarray_to_jpeg
+      required: false
+    # 头部深度（16UC1 uint16 ndarray → 16 位 PNG）
+    - target_key: "images.depth.head"
+      source_path: "depth_head"
+      transforms: ndarray_to_png
+      required: false
 
 # ── 下行： R2C action step → adapter.send_action() 入参 ────────────────
 # 关节组按 joint_states.names 匹配（source_name_ref），单臂动作只覆盖对应组，
