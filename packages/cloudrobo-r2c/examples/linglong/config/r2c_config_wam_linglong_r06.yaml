@@ -183,14 +183,23 @@ routes:
         target_key: "joint_states.names"
         required: false
       # ---- 夹爪按名字回填 end_effector_states（机器人端 source_name_ref 取值）----
-      # 第 7、15 列（左/右夹爪 0..1）同时写进 end_effector_states.position，
-      # 并带 names，机器人端按名字而不是 index 取夹爪。
+      # 第 7、15 列是左右夹爪（r06 返回 0..1）。机器人侧需要 [-1, 1]：
+      # 用 transform 做 2*clip(g, 0, 1) - 1（normalize 的 scale + clip 语义），
+      # 再写入 end_effector_states.position 并带 names，机器人端按名字取。
       - source_tensor: "actions"
         source_index: [":", 7]
+        transforms:
+          - list_to_ndarray
+          - normalize: {type: "scale", source_min: 0.0, source_max: 1.0, range: [-1.0, 1.0]}
+          - array_to_list
         target_key: "end_effector_states.position"
         target_index: [":", 0]
       - source_tensor: "actions"
         source_index: [":", 15]
+        transforms:
+          - list_to_ndarray
+          - normalize: {type: "scale", source_min: 0.0, source_max: 1.0, range: [-1.0, 1.0]}
+          - array_to_list
         target_key: "end_effector_states.position"
         target_index: [":", 1]
       - source_value: ["left_gripper", "right_gripper"]
