@@ -19,6 +19,17 @@ jobs:
         with:
           fetch-depth: 0  # pr_gate 需要 base/head 两个 commit 做 diff 与 git show
 
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'  # pip-audit 要求 Python >= 3.10
+
+      - name: 安装门禁工具（ruff/black/pip-audit/yamllint/mdl；缺失时 pr_gate 自动 SKIP 降级）
+        run: |
+          python -m pip install ruff black pip-audit yamllint
+          # mdl 是 Ruby gem，ubuntu runner 已预装 Ruby，sudo 装入系统 gem 目录保证 mdl 在 PATH 上
+          sudo gem install mdl --no-document
+
       - name: PR gate（阻断级：编译/密钥/License；警告与敏感词仅 annotation）
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
