@@ -75,6 +75,10 @@ class NavigationState:
     map_name: str = ""
     map_md5: str = ""
     available_stations: List[str] = field(default_factory=list)
+    is_stop: bool = False
+    vx: float = 0.0
+    vy: float = 0.0
+    w: float = 0.0
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "NavigationState":
@@ -103,6 +107,11 @@ class NavigationState:
             raise ValidationError(
                 "NavigationState: Field 'arrived' must be a bool"
             )
+        is_stop = data.get("is_stop", False)
+        if not isinstance(is_stop, bool):
+            raise ValidationError(
+                "NavigationState: Field 'is_stop' must be a bool"
+            )
 
         return cls(
             timestamp=timestamp,
@@ -124,6 +133,10 @@ class NavigationState:
             map_name=_string(data.get("map_name"), "map_name"),
             map_md5=_string(data.get("map_md5"), "map_md5"),
             available_stations=[_string(v, "available_stations[]") for v in available],
+            is_stop=is_stop,
+            vx=float(data.get("vx", 0.0) or 0.0),
+            vy=float(data.get("vy", 0.0) or 0.0),
+            w=float(data.get("w", 0.0) or 0.0),
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -147,6 +160,10 @@ class NavigationState:
             "map_name": self.map_name,
             "map_md5": self.map_md5,
             "available_stations": list(self.available_stations),
+            "is_stop": self.is_stop,
+            "vx": self.vx,
+            "vy": self.vy,
+            "w": self.w,
         }
 
     def to_protobuf(self) -> Any:
@@ -173,6 +190,10 @@ class NavigationState:
         pb.map_name = self.map_name
         pb.map_md5 = self.map_md5
         pb.available_stations.extend(self.available_stations)
+        pb.is_stop = self.is_stop
+        pb.vx = self.vx
+        pb.vy = self.vy
+        pb.w = self.w
         return pb
 
     def serialize(self) -> bytes:
@@ -205,6 +226,10 @@ class NavigationState:
             map_name=pb.map_name,
             map_md5=pb.map_md5,
             available_stations=list(pb.available_stations),
+            is_stop=pb.is_stop,
+            vx=pb.vx,
+            vy=pb.vy,
+            w=pb.w,
         )
 
 
