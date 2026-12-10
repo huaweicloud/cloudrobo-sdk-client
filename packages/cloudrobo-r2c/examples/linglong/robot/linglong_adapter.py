@@ -61,12 +61,13 @@ from cloudrobo_r2c.robots.commands.base import AdapterCommand
 logger = logging.getLogger(__name__)
 
 # ── 关节布局（与 linglong_h_sdk 状态帧/控制帧一一对应）────────────────
-N_ARM_JOINTS = 7          # 双臂各 7 轴
-N_WAIST_JOINTS = 4        # 腰部 4 轴
-N_HEAD_JOINTS = 2         # 头部 2 轴
-N_JOINTS = 2 * N_ARM_JOINTS + N_WAIST_JOINTS + N_HEAD_JOINTS   # 20
-N_GRIPPERS = 2            # 左右夹爪
-N_EEF_POSE = 6            # 末端位姿 xyzrpy（原样直发，不做四元数转换）
+N_ARM_JOINTS = 7  # 双臂各 7 轴
+N_WAIST_JOINTS = 4  # 腰部 4 轴
+N_HEAD_JOINTS = 2  # 头部 2 轴
+N_JOINTS = 2 * N_ARM_JOINTS + N_WAIST_JOINTS + N_HEAD_JOINTS  # 20
+N_GRIPPERS = 2  # 左右夹爪
+N_EEF_POSE = 6  # 末端位姿 xyzrpy（原样直发，不做四元数转换）
+N_EEF_POSE7 = 7  # 末端位姿 xyz + 四元数（x,y,z,qx,qy,qz,qw）
 
 # 关节名（joint_states.names；与 SDK 状态帧拼接顺序一致）
 LINGLONG_JOINT_NAMES: List[str] = (
@@ -76,11 +77,13 @@ LINGLONG_JOINT_NAMES: List[str] = (
     + [f"head_j{i + 1}" for i in range(N_HEAD_JOINTS)]
 )
 LEFT_ARM_JOINT_NAMES = LINGLONG_JOINT_NAMES[:N_ARM_JOINTS]
-RIGHT_ARM_JOINT_NAMES = LINGLONG_JOINT_NAMES[N_ARM_JOINTS:2 * N_ARM_JOINTS]
-WAIST_JOINT_NAMES = LINGLONG_JOINT_NAMES[2 * N_ARM_JOINTS:2 * N_ARM_JOINTS + N_WAIST_JOINTS]
-HEAD_JOINT_NAMES = LINGLONG_JOINT_NAMES[2 * N_ARM_JOINTS + N_WAIST_JOINTS:]
+RIGHT_ARM_JOINT_NAMES = LINGLONG_JOINT_NAMES[N_ARM_JOINTS : 2 * N_ARM_JOINTS]
+WAIST_JOINT_NAMES = LINGLONG_JOINT_NAMES[2 * N_ARM_JOINTS : 2 * N_ARM_JOINTS + N_WAIST_JOINTS]
+HEAD_JOINT_NAMES = LINGLONG_JOINT_NAMES[2 * N_ARM_JOINTS + N_WAIST_JOINTS :]
 GRIPPER_NAMES = ["left_gripper", "right_gripper"]
-EEF_POSE_NAMES = ["left_ee", "right_ee", "waist_ee"]   # 观测 end_effector_poses 顺序
+EEF_POSE_NAMES = ["left_ee", "right_ee", "waist_ee"]  # 观测 end_effector_poses 顺序
+# 左右臂的 xyz+四元数（7 维）位姿，与上面的 6 维 xyzrpy 并存；动作可分时控制。
+EEF_QUAT_NAMES = ["left_ee_quat", "right_ee_quat"]
 
 # send_action 动作键（r2c_to_device 的 target 名，云端下发映射的键）
 ACTION_JOINT_KEYS: Dict[str, int] = {
@@ -89,10 +92,13 @@ ACTION_JOINT_KEYS: Dict[str, int] = {
     "waist_joints": N_WAIST_JOINTS,
     "head_joints": N_HEAD_JOINTS,
 }
-ACTION_EEF_KEYS = ("left_eef", "right_eef", "waist_eef")   # 6 维 xyzrpy
-ACTION_GRIPPER_KEYS = ("left_gripper", "right_gripper")    # 0~1 归一化开度
-ACTION_BASE_VEL_KEY = "base_vel"                            # [vx, w]
-ACTION_CHASSIS_STOP_KEY = "chassis_stop"                    # true → 底盘停车
+ACTION_EEF_KEYS = ("left_eef", "right_eef", "waist_eef")  # 6 维 xyzrpy
+# 左右臂 xyz+四元数（7 维）末端位姿目标；与 ACTION_EEF_KEYS 可分时控制，
+# 但同一动作里不能同时出现（send_action 校验）。
+ACTION_EEF_QUAT_KEYS = ("left_eef_quat", "right_eef_quat")
+ACTION_GRIPPER_KEYS = ("left_gripper", "right_gripper")  # 0~1 归一化开度
+ACTION_BASE_VEL_KEY = "base_vel"  # [vx, w]
+ACTION_CHASSIS_STOP_KEY = "chassis_stop"  # true → 底盘停车
 # 遥操会话命令字段（teleop_to_device 映射的 command）：只用于会话门控，
 # 不驱动硬件；send_action 会剥离后再下发。
 ACTION_TELEOP_COMMAND_KEY = "teleop_command"
@@ -112,7 +118,10 @@ ACTION_NAV_KEYS = {
     ACTION_NAV_COMMAND_KEY,
 }
 ACTION_KNOWN_KEYS = (
-    set(ACTION_JOINT_KEYS) | set(ACTION_EEF_KEYS) | set(ACTION_GRIPPER_KEYS)
+    set(ACTION_JOINT_KEYS)
+    | set(ACTION_EEF_KEYS)
+    | set(ACTION_EEF_QUAT_KEYS)
+    | set(ACTION_GRIPPER_KEYS)
     | {ACTION_BASE_VEL_KEY, ACTION_CHASSIS_STOP_KEY, ACTION_TELEOP_COMMAND_KEY}
     | ACTION_NAV_KEYS
 )
@@ -146,18 +155,10 @@ def _pose7_to_xyzrpy(pose: Sequence[float]) -> List[float]:
     x, y, z, qx, qy, qz, qw = (float(v) for v in pose[:7])
     norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw) or 1.0
     qx, qy, qz, qw = qx / norm, qy / norm, qz / norm, qw / norm
-    roll = math.atan2(
-        2.0 * (qw * qx + qy * qz), 1.0 - 2.0 * (qx * qx + qy * qy)
-    )
+    roll = math.atan2(2.0 * (qw * qx + qy * qz), 1.0 - 2.0 * (qx * qx + qy * qy))
     sinp = 2.0 * (qw * qy - qz * qx)
-    pitch = (
-        math.copysign(math.pi / 2.0, sinp)
-        if abs(sinp) >= 1.0
-        else math.asin(sinp)
-    )
-    yaw = math.atan2(
-        2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz)
-    )
+    pitch = math.copysign(math.pi / 2.0, sinp) if abs(sinp) >= 1.0 else math.asin(sinp)
+    yaw = math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
     return [x, y, z, roll, pitch, yaw]
 
 
@@ -167,10 +168,36 @@ def _eef_pose6(values: Any, key: str) -> List[float]:
     if len(pose) == 7:
         return _pose7_to_xyzrpy(pose)
     if len(pose) != N_EEF_POSE:
-        raise ValueError(
-            f"action field {key!r} needs {N_EEF_POSE} or 7 values, got {len(pose)}"
-        )
+        raise ValueError(f"action field {key!r} needs {N_EEF_POSE} or 7 values, got {len(pose)}")
     return pose
+
+
+def _xyzrpy_to_pose7(pose: Sequence[float]) -> List[float]:
+    """[x,y,z,roll,pitch,yaw] → [x,y,z,qx,qy,qz,qw]（ZYX 内旋，弧度）。
+
+    ``_pose7_to_xyzrpy`` 的逆变换，用于把 SDK 的 xyzrpy 观测同时上报成
+    xyz+四元数位姿。
+    """
+    x, y, z, roll, pitch, yaw = (float(v) for v in pose[:N_EEF_POSE])
+    cr, sr = math.cos(roll / 2.0), math.sin(roll / 2.0)
+    cp, sp = math.cos(pitch / 2.0), math.sin(pitch / 2.0)
+    cy, sy = math.cos(yaw / 2.0), math.sin(yaw / 2.0)
+    qw = cr * cp * cy + sr * sp * sy
+    qx = sr * cp * cy - cr * sp * sy
+    qy = cr * sp * cy + sr * cp * sy
+    qz = cr * cp * sy - sr * sp * cy
+    return [x, y, z, qx, qy, qz, qw]
+
+
+def _eef_pose7(values: Any, key: str) -> List[float]:
+    """末端位姿归一化为 7 维 xyz+四元数（只接受 7 维 x,y,z,qx,qy,qz,qw）。"""
+    pose = _as_float_list(values, key)
+    if len(pose) != N_EEF_POSE7:
+        raise ValueError(
+            f"action field {key!r} needs {N_EEF_POSE7} values (x,y,z,qx,qy,qz,qw), got {len(pose)}"
+        )
+    norm = math.sqrt(sum(v * v for v in pose[3:7])) or 1.0
+    return pose[:3] + [v / norm for v in pose[3:7]]
 
 
 def _load_linglong_sdk(sdk_root: str) -> Any:
@@ -186,8 +213,7 @@ def _load_linglong_sdk(sdk_root: str) -> Any:
         import linglong_h_sdk  # noqa: PLC0415  (vendor SDK, lazy import)
     except ImportError as exc:  # pragma: no cover - 环境缺依赖
         raise ImportError(
-            "cannot import linglong_h_sdk; check sdk_root and its "
-            "requirements (numpy, PyYAML)"
+            "cannot import linglong_h_sdk; check sdk_root and its requirements (numpy, PyYAML)"
         ) from exc
     return linglong_h_sdk
 
@@ -302,9 +328,9 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
         self._config_dir = str(_config_dir or "")
         self._dry_run = bool(cfg.get("dry_run", False))
         self._relative = bool(cfg.get("relative", False))
-        self._sdk: Optional[Any] = None            # linglong_h_sdk 模块（真机）
-        self._robot: Optional[Any] = None          # LinglongHSdkClass 实例（真机）
-        self._mode_mgr: Optional[Any] = None       # RobotModeManager 实例（真机）
+        self._sdk: Optional[Any] = None  # linglong_h_sdk 模块（真机）
+        self._robot: Optional[Any] = None  # LinglongHSdkClass 实例（真机）
+        self._mode_mgr: Optional[Any] = None  # RobotModeManager 实例（真机）
         self._connected = False
         self._last_observation: Dict[str, Any] = {}
         # 相机帧源（ICameraFrameSource：LCAM UDP 拉流）——cameras.enabled 时
@@ -342,18 +368,14 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
 
         chassis_cfg = dict(cfg.get("chassis", {}) or {})
         self._chassis_enabled = bool(chassis_cfg.get("enabled", True))
-        self._chassis_vel: List[float] = [0.0, 0.0]   # base_vel 目标（保持）
+        self._chassis_vel: List[float] = [0.0, 0.0]  # base_vel 目标（保持）
 
         if self.mock_enabled:
             self._mock_ctrl = _MockCtrl()
             self._mock_state = _MockState()
             mock_cfg = dict(cfg.get("mock", {}) or {})
-            self._mock_joint_speed = max(
-                1e-3, float(mock_cfg.get("max_joint_speed_rad_s", 1.5))
-            )
-            self._mock_tcp_speed = max(
-                1e-3, float(mock_cfg.get("max_tcp_speed_m_s", 0.25))
-            )
+            self._mock_joint_speed = max(1e-3, float(mock_cfg.get("max_joint_speed_rad_s", 1.5)))
+            self._mock_tcp_speed = max(1e-3, float(mock_cfg.get("max_tcp_speed_m_s", 0.25)))
             self._mock_last_step = time.monotonic()
         else:
             self._mock_ctrl = None
@@ -418,8 +440,7 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
             return
         if self._dry_run:
             logger.warning(
-                "hardware dry_run is ENABLED: actions will be logged, "
-                "never sent to the robot"
+                "hardware dry_run is ENABLED: actions will be logged, never sent to the robot"
             )
         if self.mock_enabled:
             logger.info("linglong MOCK adapter: in-process simulation (no SDK/socket)")
@@ -429,8 +450,7 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
         sdk_cfg = self._cfg.get("sdk_root")
         if not sdk_cfg:
             raise ValueError(
-                "linglong adapter requires hardware.config.sdk_root "
-                "(linglong_h_sdk delivery root)"
+                "linglong adapter requires hardware.config.sdk_root (linglong_h_sdk delivery root)"
             )
         sdk_root = str(sdk_cfg)
         if not os.path.isabs(sdk_root) and self._config_dir:
@@ -455,10 +475,12 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
         robot.configure_chassis_state_tcp(
             ip=str(chassis_cfg.get("ip", self._sdk.DEFAULT_CHASSIS_IP)),
             # 部分 SDK 交付版本未导出该常量（sdk_base 定义但 __init__ 未 re-export）
-            port=int(chassis_cfg.get(
-                "state_port",
-                getattr(self._sdk, "DEFAULT_CHASSIS_STATE_PORT", 19204),
-            )),
+            port=int(
+                chassis_cfg.get(
+                    "state_port",
+                    getattr(self._sdk, "DEFAULT_CHASSIS_STATE_PORT", 19204),
+                )
+            ),
         )
         try:
             ok = robot.wait_for_first_state_udp(
@@ -519,7 +541,9 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
 
     # ── 观测 ─────────────────────────────────────────────────────────
 
-    def _build_observation(self, sens: Any, images: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def _build_observation(
+        self, sens: Any, images: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
         eef_left = [float(v) for v in sens.epos_h[0][:N_EEF_POSE]]
         eef_right = [float(v) for v in sens.epos_h[1][:N_EEF_POSE]]
         eef_waist = [float(v) for v in sens.epos_waist[:N_EEF_POSE]]
@@ -531,9 +555,12 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
         obs: Dict[str, Any] = {
             "joint_states": {
                 "names": list(LINGLONG_JOINT_NAMES),
-                "position": [float(v) for v in (
-                    list(sens.q[0]) + list(sens.q[1]) + list(sens.waist) + list(sens.head)
-                )],
+                "position": [
+                    float(v)
+                    for v in (
+                        list(sens.q[0]) + list(sens.q[1]) + list(sens.waist) + list(sens.head)
+                    )
+                ],
                 # 速度/力矩 SDK 仅提供双臂；腰/头以 0 填充保持 names 对齐
                 "velocity": [float(v) for v in (list(sens.dq[0]) + list(sens.dq[1]))]
                 + [0.0] * (N_WAIST_JOINTS + N_HEAD_JOINTS),
@@ -541,8 +568,15 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
                 + [0.0] * (N_WAIST_JOINTS + N_HEAD_JOINTS),
             },
             "end_effector_poses": {
-                "names": list(EEF_POSE_NAMES),
-                "pose": [eef_left, eef_right, eef_waist],
+                # 6 维 xyzrpy（原字段）+ 左右臂 7 维 xyz+四元数（新增）
+                "names": list(EEF_POSE_NAMES) + list(EEF_QUAT_NAMES),
+                "pose": [
+                    eef_left,
+                    eef_right,
+                    eef_waist,
+                    _xyzrpy_to_pose7(eef_left),
+                    _xyzrpy_to_pose7(eef_right),
+                ],
             },
             "end_effector_states": {
                 "names": list(GRIPPER_NAMES),
@@ -576,7 +610,7 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
                 images[name] = frame
         depth = self._latest_depth
         if depth is not None:
-            images['depth_head'] = depth
+            images["depth_head"] = depth
         return images
 
     def get_observation(self) -> Mapping[str, Any]:
@@ -629,12 +663,8 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
                 "names": joint_names,
                 # current_state 云端约定关节角/角速度为「度」（deg、deg/s）；
                 # 观测（observation）仍按 SDK 原生弧度上报，两者不混用
-                "position": [
-                    math.degrees(float(v)) for v in (joint.get("position") or [])
-                ],
-                "velocity": [
-                    math.degrees(float(v)) for v in (joint.get("velocity") or [])
-                ],
+                "position": [math.degrees(float(v)) for v in (joint.get("position") or [])],
+                "velocity": [math.degrees(float(v)) for v in (joint.get("velocity") or [])],
                 "torque": [float(v) for v in (joint.get("torque") or [])],
             },
             "end_effector_poses": {
@@ -686,7 +716,9 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
         )
         logger.info(
             "linglong camera UDP pull started (host=%s port=%s ids=%s)",
-            host, port, self._camera_id_map,
+            host,
+            port,
+            self._camera_id_map,
         )
 
     def _stop_camera_client(self) -> None:
@@ -755,16 +787,14 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
             if ent is None or ent["cnt"] != cnt:
                 ent = {"cnt": cnt, "parts": [None] * cnt, "h": h, "w": w}
                 self._depth_parts[seq] = ent
-            ent["parts"][idx] = pkt[hdr.size:]
+            ent["parts"][idx] = pkt[hdr.size :]
             if any(p is None for p in ent["parts"]):
                 continue
             try:
                 import numpy as np  # noqa: PLC0415
 
                 raw = zlib.decompress(b"".join(ent["parts"]))
-                self._latest_depth = (
-                    np.frombuffer(raw, dtype=np.uint16)[: h * w].reshape(h, w)
-                )
+                self._latest_depth = np.frombuffer(raw, dtype=np.uint16)[: h * w].reshape(h, w)
             except Exception:
                 logger.warning("depth frame decode failed", exc_info=True)
             self._depth_parts.pop(seq, None)
@@ -824,6 +854,16 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
         else:
             robot.set_waist_end(pos, rpy, relative=self._relative)
 
+    def _apply_eef_quat_action(self, key: str, values: Any) -> None:
+        """7 维 xyz+四元数目标 → SDK 的 xyzrpy 末端目标。"""
+        pose = _eef_pose7(values, key)
+        xyzrpy = _pose7_to_xyzrpy(pose)
+        robot = self._robot
+        if key == "left_eef_quat":
+            robot.set_left_end(xyzrpy[:3], xyzrpy[3:6], relative=self._relative)
+        else:
+            robot.set_right_end(xyzrpy[:3], xyzrpy[3:6], relative=self._relative)
+
     def _apply_base_vel(self, command: Mapping[str, Any]) -> None:
         if ACTION_BASE_VEL_KEY in command:
             vel = _as_float_list(command[ACTION_BASE_VEL_KEY], ACTION_BASE_VEL_KEY, 2)
@@ -841,12 +881,19 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
         robot = self._robot
         has_joint = any(k in command for k in ACTION_JOINT_KEYS)
         has_eef = any(k in command for k in ACTION_EEF_KEYS)
-        if has_joint and has_eef:
+        has_eef_quat = any(k in command for k in ACTION_EEF_QUAT_KEYS)
+        if has_eef and has_eef_quat:
+            raise ValueError(
+                "linglong action cannot mix 6-DoF xyzrpy and 7-DoF "
+                "xyz+quaternion end-effector targets: send one representation "
+                "per action"
+            )
+        if has_joint and (has_eef or has_eef_quat):
             raise ValueError(
                 "linglong action cannot mix joint and end-effector targets: "
                 "control frame mode=0/1 is exclusive"
             )
-        if has_eef:
+        if has_eef or has_eef_quat:
             robot.set_mode(_MODE_EEF)
         elif has_joint:
             robot.set_mode(_MODE_JOINT)
@@ -856,6 +903,9 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
         for key in ACTION_EEF_KEYS:
             if key in command:
                 self._apply_eef_action(key, command[key])
+        for key in ACTION_EEF_QUAT_KEYS:
+            if key in command:
+                self._apply_eef_quat_action(key, command[key])
         if "left_gripper" in command or "right_gripper" in command:
             # set_cap 双侧同帧下发：缺省侧以当前反馈兜底
             sens = robot.sens
@@ -871,30 +921,28 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
         ctrl = self._mock_ctrl
         has_joint = any(k in command for k in ACTION_JOINT_KEYS)
         has_eef = any(k in command for k in ACTION_EEF_KEYS)
-        if has_joint and has_eef:
+        has_eef_quat = any(k in command for k in ACTION_EEF_QUAT_KEYS)
+        if has_eef and has_eef_quat:
             raise ValueError(
-                "linglong action cannot mix joint and end-effector targets"
+                "linglong action cannot mix 6-DoF xyzrpy and 7-DoF "
+                "xyz+quaternion end-effector targets"
             )
-        if has_eef:
+        if has_joint and (has_eef or has_eef_quat):
+            raise ValueError("linglong action cannot mix joint and end-effector targets")
+        if has_eef or has_eef_quat:
             ctrl.mode = _MODE_EEF
         elif has_joint:
             ctrl.mode = _MODE_JOINT
         if "left_joints" in command:
-            ctrl.arm_q_exp_l = _as_float_list(
-                command["left_joints"], "left_joints", N_ARM_JOINTS
-            )
+            ctrl.arm_q_exp_l = _as_float_list(command["left_joints"], "left_joints", N_ARM_JOINTS)
         if "right_joints" in command:
-            ctrl.arm_q_exp_r = _as_float_list(
-                command["right_joints"], "right_joints", N_ARM_JOINTS
-            )
+            ctrl.arm_q_exp_r = _as_float_list(command["right_joints"], "right_joints", N_ARM_JOINTS)
         if "waist_joints" in command:
             ctrl.waist_q_exp = _as_float_list(
                 command["waist_joints"], "waist_joints", N_WAIST_JOINTS
             )
         if "head_joints" in command:
-            ctrl.head_q_exp = _as_float_list(
-                command["head_joints"], "head_joints", N_HEAD_JOINTS
-            )
+            ctrl.head_q_exp = _as_float_list(command["head_joints"], "head_joints", N_HEAD_JOINTS)
         if "left_eef" in command:
             pose = _eef_pose6(command["left_eef"], "left_eef")
             ctrl.arm_pos_exp_l, ctrl.arm_att_exp_l = pose[:3], pose[3:6]
@@ -904,6 +952,12 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
         if "waist_eef" in command:
             pose = _eef_pose6(command["waist_eef"], "waist_eef")
             ctrl.waist_pos_exp, ctrl.waist_att_exp = pose[:3], pose[3:6]
+        if "left_eef_quat" in command:
+            xyzrpy = _pose7_to_xyzrpy(_eef_pose7(command["left_eef_quat"], "left_eef_quat"))
+            ctrl.arm_pos_exp_l, ctrl.arm_att_exp_l = xyzrpy[:3], xyzrpy[3:6]
+        if "right_eef_quat" in command:
+            xyzrpy = _pose7_to_xyzrpy(_eef_pose7(command["right_eef_quat"], "right_eef_quat"))
+            ctrl.arm_pos_exp_r, ctrl.arm_att_exp_r = xyzrpy[:3], xyzrpy[3:6]
         if "left_gripper" in command:
             ctrl.cap_l = float(command["left_gripper"])
         if "right_gripper" in command:
@@ -978,9 +1032,7 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
         has_nav = bool(nav_goal or nav_route or nav_command)
         if has_nav:
             if self._nav is None:
-                logger.warning(
-                    "navigation command ignored: nav disabled or mock variant"
-                )
+                logger.warning("navigation command ignored: nav disabled or mock variant")
             elif not isinstance(nav_goal_id, str) or not nav_goal_id.strip():
                 raise ValueError("navigation command requires a non-empty nav_goal_id")
             elif self._dry_run:
@@ -1044,9 +1096,9 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
         home = list(self._home_pose)
         command: Dict[str, Any] = {
             "left_joints": home[:N_ARM_JOINTS],
-            "right_joints": home[N_ARM_JOINTS:2 * N_ARM_JOINTS],
-            "waist_joints": home[2 * N_ARM_JOINTS:2 * N_ARM_JOINTS + N_WAIST_JOINTS],
-            "head_joints": home[2 * N_ARM_JOINTS + N_WAIST_JOINTS:],
+            "right_joints": home[N_ARM_JOINTS : 2 * N_ARM_JOINTS],
+            "waist_joints": home[2 * N_ARM_JOINTS : 2 * N_ARM_JOINTS + N_WAIST_JOINTS],
+            "head_joints": home[2 * N_ARM_JOINTS + N_WAIST_JOINTS :],
             ACTION_CHASSIS_STOP_KEY: True,
         }
         if self._dry_run:

@@ -18,7 +18,7 @@
 schema_version: "v2.1"
 
 runtime:
-  publish_hz: 30.0
+  publish_hz: 16.0
   max_duration_s: 0.0
   dry_run: true                     # 首次联调保持 true，验证后再改 false
   # 心跳自动发布（主 session {pid}/{did}/state/heartbeats）
@@ -237,6 +237,14 @@ r2c_to_device:
       required: false
     - target: "waist_eef"
       source: "end_effector_poses.waist_ee.pose"
+      required: false
+    # 左右臂 xyz+四元数（7 维 x,y,z,qx,qy,qz,qw）位姿目标。与 6 维 xyzrpy
+    # 分时控制：两者都能下发，但同一动作里不能同时出现（适配器会拒绝）。
+    - target: "left_eef_quat"
+      source: "end_effector_poses.left_ee_quat.pose"
+      required: false
+    - target: "right_eef_quat"
+      source: "end_effector_poses.right_ee_quat.pose"
       required: false
     # 夹爪：云端把模型输出 (-1..1) 转回 0..1 后按名字回填；下发前按 0.5 二值化
     - target: "left_gripper"
