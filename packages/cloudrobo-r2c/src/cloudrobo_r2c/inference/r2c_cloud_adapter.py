@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import os
 import queue
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Sequence
@@ -19,9 +19,11 @@ from cloudrobo_r2c.core.interfaces import IModelTranslator
 from cloudrobo_r2c.core.transformers import PAYLOAD_CODECS
 from cloudrobo_r2c.inference.r2c_config_normalizer import normalize_config
 from cloudrobo_r2c.inference.route_resolver import RouteResolver
+from cloudrobo_r2c.inference.stop_condition import StopCondition
 from cloudrobo_r2c.translators.model_translator import ConfigurableModelTranslator
 
 logger = logging.getLogger(__name__)
+
 
 @dataclass
 class R2CCloudAdapterConfig:
@@ -69,9 +71,7 @@ class R2CCloudAdapter:
             # the top-level r2c_to_model / model_to_r2c mappings in cloud config.
             self._route_resolver = None
             self._policy_client = policy_client or self._create_openpi_policy_client()
-            self._model_translator = model_translator or ConfigurableModelTranslator(
-                cloud_config
-            )
+            self._model_translator = model_translator or ConfigurableModelTranslator(cloud_config)
             self._model_translator_route: Optional[str] = None
 
     def close(self) -> None:
@@ -109,7 +109,7 @@ class R2CCloudAdapter:
         self._model_translator = ConfigurableModelTranslator(route_config)
         self._model_translator_route = route.config.name
 
-    def r2c_to_model_input(self, observations): 
+    def r2c_to_model_input(self, observations):
         return self._model_translator.r2c_to_model_input(observations)
 
     def model_input_serialize(self, route, model_input):
@@ -119,16 +119,12 @@ class R2CCloudAdapter:
             else None
         )
         if serial_transform:
-            model_input = self._apply_payload_transforms(
-                model_input, serial_transform
-            )
-            
+            model_input = self._apply_payload_transforms(model_input, serial_transform)
+
         return model_input
 
     def model_inference(self, route, model_input):
-        policy_client = (
-            route.policy_client if route is not None else self._policy_client
-        )
+        policy_client = route.policy_client if route is not None else self._policy_client
         return policy_client.infer(model_input)
 
     def model_output_deserialize(self, route, policy_output):
@@ -138,10 +134,8 @@ class R2CCloudAdapter:
             else None
         )
         if deserial_transform:
-            policy_output = self._apply_payload_transforms(
-                policy_output, deserial_transform
-            )
-            
+            policy_output = self._apply_payload_transforms(policy_output, deserial_transform)
+
         return policy_output
 
     def model_output_to_r2c(self, id, model_output):
@@ -159,11 +153,7 @@ class R2CCloudAdapter:
         """
 
         logger.info("Translating Observation.")
-        route = (
-            self._route_resolver.active_route
-            if self._route_resolver is not None
-            else None
-        )
+        route = self._route_resolver.active_route if self._route_resolver is not None else None
         # Ensure the model translator matches the active route's mapping config
         # (each route may carry its own r2c_to_model / model_to_r2c rules).
         self._sync_model_translator(route)
@@ -197,9 +187,7 @@ class R2CCloudAdapter:
         logger.info("Action published.")
 
     @staticmethod
-    def _apply_payload_transforms(
-        payload: Any, transforms: Sequence[Any]
-    ) -> Any:
+    def _apply_payload_transforms(payload: Any, transforms: Sequence[Any]) -> Any:
         """Apply a chain of payload-level transforms."""
         result = payload
         for spec in transforms:
@@ -322,9 +310,7 @@ def _build_legacy_adapter(
         config=R2CCloudAdapterConfig(
             openpi_host=args.openpi_host or str(openpi_config.get("host", "")),
             openpi_port=(
-                args.openpi_port
-                if args.openpi_port is not None
-                else openpi_config.get("port")
+                args.openpi_port if args.openpi_port is not None else openpi_config.get("port")
             ),
             cloud_config_path=args.cloud_config,
             api_key=api_key,
@@ -340,27 +326,46 @@ def _is_route_schema(schema_version: str) -> bool:
     """
     legacy_single_route_versions = {"v2.2", "v3.0", "v3.1", "v3.2"}
     route_versions = {
-        "v3.3", "v3.4", "v3.5", "v3.6", "v3.7", "v3.8", "v3.9",
+        "v3.3",
+        "v3.4",
+        "v3.5",
+        "v3.6",
+        "v3.7",
+        "v3.8",
+        "v3.9",
     }
-    return (
-        schema_version in legacy_single_route_versions
-        or schema_version in route_versions
-    )
+    return schema_version in legacy_single_route_versions or schema_version in route_versions
 
 
 def _drain_observation_queue(
     obs_queue: "queue.Queue[Observations]",
     adapter: R2CCloudAdapter,
     session: Any,
+    stop_condition: Optional[StopCondition] = None,
+    started: Optional[float] = None,
 ) -> None:
-    """Run the latest-wins observation loop until interrupted or an error."""
-    logger.info("Adapter running. Press Ctrl+C to stop.")
+    """Run the latest-wins observation loop until a stop condition or Ctrl+C.
+
+    ``max_iter_num`` counts processed observations (including ones that raised);
+    ``max_run_time`` is measured from loop start. Both are checked before each
+    observation is taken, so an idle adapter still stops once the time limit
+    expires.
+    """
+    condition = stop_condition or StopCondition()
+    started = time.monotonic() if started is None else started
+    processed = 0
+    logger.info("Adapter running. Press Ctrl+C to stop. Stop condition: %s", condition.describe())
     while True:
+        reason = condition.stop_reason(processed, started)
+        if reason:
+            logger.info("Stop condition met: %s", reason)
+            break
         try:
-            observations = obs_queue.get(timeout=1)
+            observations = obs_queue.get(timeout=condition.wait_timeout(started))
         except queue.Empty:
             logger.warning("Still waiting for observation.")
             continue
+        processed += 1
         try:
             adapter.on_observations_routed(observations)
         except KeyboardInterrupt:
@@ -387,8 +392,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         type=str,
         default=None,
         help=(
-            "Path to the platform-issued credential bundle zip or unpacked "
-            "directory (recommended)"
+            "Path to the platform-issued credential bundle zip or unpacked directory (recommended)"
         ),
     )
     parser.add_argument(
@@ -427,7 +431,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--stop-condition",
         default=None,
-        help='Global stop condition in JSON, e.g. \'{"max_iter_num": 100}\'.',
+        help=(
+            "Stop condition as a JSON object (CLI only; the cloud config's "
+            "stop_condition is ignored). Keys: max_iter_num (observations to "
+            "process), max_run_time (seconds). Example: "
+            "'{\"max_iter_num\": 100}'."
+        ),
     )
     parser.add_argument(
         "--cloud-config",
@@ -465,6 +474,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     return parser.parse_args(argv)
 
+
 def subscribe_observation(args, session, obs_process_handler):
     """Start subscription loop (non-blocking); keep process alive in caller."""
     project_id = session.project_id
@@ -479,6 +489,7 @@ def subscribe_observation(args, session, obs_process_handler):
         target_device_id=target_device_id,
     )
 
+
 def main(argv: Optional[Sequence[str]] = None) -> None:
     args = parse_args(argv)
 
@@ -492,6 +503,16 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         logger.warning(
             "--openpi-host is deprecated. Use --host-url and r2c_config.yaml routes instead."
         )
+
+    # Resolve the main-loop stop condition before connecting, so an invalid
+    # --stop-condition fails fast. Only this CLI flag is read; the cloud
+    # config's ``stop_condition`` key is intentionally ignored.
+    try:
+        stop_condition = StopCondition.from_cli(args.stop_condition)
+    except ValueError as exc:
+        logger.error("Invalid stop condition: %s", exc)
+        raise SystemExit(2) from exc
+    logger.info("Stop condition: %s", stop_condition.describe())
 
     session = build_session(args)
 
@@ -542,7 +563,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     subscribe_observation(args, session, on_observations)
 
-    _drain_observation_queue(obs_queue, adapter, session)
+    _drain_observation_queue(obs_queue, adapter, session, stop_condition=stop_condition)
 
 
 if __name__ == "__main__":
