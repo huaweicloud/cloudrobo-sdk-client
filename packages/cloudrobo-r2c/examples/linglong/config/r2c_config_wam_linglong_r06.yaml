@@ -182,6 +182,20 @@ routes:
           - "waist_j4"
         target_key: "joint_states.names"
         required: false
+      # ---- 夹爪按名字回填 end_effector_states（机器人端 source_name_ref 取值）----
+      # 第 7、15 列（左/右夹爪 0..1）同时写进 end_effector_states.position，
+      # 并带 names，机器人端按名字而不是 index 取夹爪。
+      - source_tensor: "actions"
+        source_index: [":", 7]
+        target_key: "end_effector_states.position"
+        target_index: [":", 0]
+      - source_tensor: "actions"
+        source_index: [":", 15]
+        target_key: "end_effector_states.position"
+        target_index: [":", 1]
+      - source_value: ["left_gripper", "right_gripper"]
+        target_key: "end_effector_states.names"
+        required: false
       # r06 不预测底盘；显式下发 [0, 0] 避免底盘保持上帧速度。
       - source_value: [0.0, 0.0]
         target_key: "extensions.chassis_vel"
