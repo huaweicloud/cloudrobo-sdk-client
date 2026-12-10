@@ -1,0 +1,18 @@
+r2c_to_model:
+  mappings:
+    - {target: joint_position, source: joint_states.position}
+model_to_r2c:
+  mappings:
+    - {target: chunk_size, default: 1}
+    - target: extensions.genisom_l1_primitive
+      source: primitive
+      required: false
+      extension: {dtype: STRING, shape: []}
+    - target: extensions.genisom_l1_twist
+      source: twist
+      required: false
+      extension: {dtype: FLOAT64, shape: [4]}
+    - target: extensions.genisom_l1_remote
+      source: remote
+      required: false
+      extension: {dtype: FLOAT64, shape: [19]}

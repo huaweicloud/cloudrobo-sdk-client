@@ -1,0 +1,1 @@
+"""Genisom adapter regression tests."""
