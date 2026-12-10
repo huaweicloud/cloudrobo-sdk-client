@@ -1,0 +1,34 @@
+schema_version: "v2.1"
+runtime:
+  publish_hz: 20
+  max_duration_s: 0.0
+  dry_run: false
+  action_response_timeout_s: 0.6
+  action_response_timeout_initial_s: 0.6
+  max_enqueue_actions_per_chunk: 1
+  skip_initial_observations: 0
+  keyboard_control:
+    enabled: false
+hardware:
+  type: genisom_l1
+  config:
+    backend: sim
+    allow_motion: true
+translator:
+  type: configurable
+device_to_r2c:
+  mappings:
+    - {target: joint_states.names, source: joint_names}
+    - {target: joint_states.position, source: joint_position}
+    - {target: joint_states.velocity, source: joint_velocity}
+    - {target: joint_states.torque, source: joint_torque}
+    - target: extensions.genisom_l1_status
+      source: status_json
+      extension: {dtype: STRING, shape: []}
+r2c_to_device:
+  mappings:
+    - {target: primitive, source: extensions.genisom_l1_primitive, required: false}
+    - {target: twist, source: extensions.genisom_l1_twist, required: false}
+    - {target: remote, source: extensions.genisom_l1_remote, required: false}
+    - {target: deadline_monotonic_ns, source: extensions.genisom_l1_not_after_ns, required: false}
+    - {target: timestamp, source: timestamp, required: false}

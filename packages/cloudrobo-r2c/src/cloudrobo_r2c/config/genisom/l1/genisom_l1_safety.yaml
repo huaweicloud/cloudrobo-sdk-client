@@ -1,0 +1,37 @@
+# Dedicated edge for the reviewed posture example. No joystick or navigation inputs.
+schema_version: "v2.1"
+runtime:
+  publish_hz: 10
+  max_duration_s: 0
+  dry_run: true
+  action_response_timeout_s: 1
+  max_enqueue_actions_per_chunk: 1
+  keyboard_control: {enabled: false}
+hardware:
+  type: genisom_l1_safety
+  config:
+    backend: native
+    host: ""  # Set the device host or export GENISOM_L1_HOST.
+    send_port: 8081
+    recv_port: 8080
+    allow_motion: false
+    allow_full_input: false
+    allow_special: false
+translator: {type: configurable}
+device_to_r2c:
+  mappings:
+    - {target: id, source: safety_observation_id}
+    - {target: joint_states.names, source: joint_names}
+    - {target: joint_states.position, source: joint_position}
+    - {target: joint_states.velocity, source: joint_velocity}
+    - {target: joint_states.torque, source: joint_torque}
+    - target: extensions.genisom_l1_status
+      source: status_json
+      extension: {dtype: STRING, shape: []}
+r2c_to_device:
+  mappings:
+    - {target: id, source: id}
+    - {target: timestamp, source: timestamp}
+    - {target: primitive, source: extensions.genisom_l1_primitive, required: false}
+    - {target: review_sha256, source: extensions.genisom_l1_review_sha256, required: false}
+    - {target: review_action_id, source: extensions.genisom_l1_review_action_id, required: false}
