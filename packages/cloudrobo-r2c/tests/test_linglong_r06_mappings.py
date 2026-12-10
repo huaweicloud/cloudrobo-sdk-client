@@ -156,22 +156,23 @@ def _reply(left_values, right_values):
     return {"actions": actions, "action_shape": [32, 20]}
 
 
-def test_state_grippers_are_mapped_from_unit_range_to_minus_one_plus_one():
+def test_state_grippers_are_forwarded_in_unit_range():
+    """The running r06 service validates state grippers in 0..1 (it applies 2g-1)."""
     request = _translator().r2c_to_model_input(_observation(grippers=(0.2, 0.8)))
-    assert request["state"][7] == pytest.approx(2 * 0.2 - 1)
-    assert request["state"][15] == pytest.approx(2 * 0.8 - 1)
+    assert request["state"][7] == pytest.approx(0.2)
+    assert request["state"][15] == pytest.approx(0.8)
 
 
-def test_reply_grippers_are_mapped_back_to_unit_range_with_clipping():
-    inputs = [-1.0, 1.0, 0.5, 2.0, -2.0, 0.0]
-    expected = [(min(max(v, -1.0), 1.0) + 1) / 2 for v in inputs]
+def test_reply_grippers_are_forwarded_unchanged():
+    """The service already returns grippers in 0..1; only the robot binarises them."""
+    inputs = [0.0, 1.0, 0.5, 0.25, 0.75, 1.0]
     result = _translator().model_output_to_r2c(_reply(inputs, inputs))
     ee = result.end_effector_states
     assert ee.names == ["left_gripper", "right_gripper"]
     positions = np.asarray(ee.position)
     assert positions.shape == (32, 2)
-    assert positions[: len(inputs), 0].tolist() == pytest.approx(expected)
-    assert positions[: len(inputs), 1].tolist() == pytest.approx(expected)
+    assert positions[: len(inputs), 0].tolist() == pytest.approx(inputs)
+    assert positions[: len(inputs), 1].tolist() == pytest.approx(inputs)
     assert 0.0 <= positions.min() and positions.max() <= 1.0
 
 
@@ -193,10 +194,10 @@ def test_missing_intrinsics_is_reported():
 
 @pytest.mark.parametrize(
     ("value", "expected"),
-    [(-1.0, 0.0), (-0.4, 0.0), (0.0, 1.0), (0.4, 1.0), (1.0, 1.0)],
+    [(0.0, 0.0), (0.4, 0.0), (0.5, 1.0), (0.6, 1.0), (1.0, 1.0)],
 )
 def test_robot_side_binarises_grippers_at_half(value, expected):
-    """Model output ``v`` is converted first, so the 0.5 threshold maps to v == 0."""
+    """The model reply is already 0..1; the robot binarises at 0.5 before dispatch."""
     result = _translator().model_output_to_r2c(_reply([value], [value]))
     robot_cfg = yaml.safe_load(ROBOT_CONFIG.read_text(encoding="utf-8"))
     device = ConfigurableDeviceTranslator(robot_cfg)
