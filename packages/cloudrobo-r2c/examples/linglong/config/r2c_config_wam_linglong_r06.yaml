@@ -44,8 +44,12 @@ routes:
         slice_end: 7
         target_key: "state"
         list_mode: "extend"
-      # ---- state[7] 左夹爪（0..1） -----------------------------------------
+      # ---- state[7] 左夹爪（0..1 → [-1,1]，公式 2*clip(g,0,1)-1） ----------
       - source_path: "end_effector_states.position"
+        transforms:
+          - list_to_ndarray
+          - normalize: {type: "scale", source_min: 0.0, source_max: 1.0, range: [-1.0, 1.0]}
+          - array_to_list
         slice_start: 0
         slice_end: 1
         target_key: "state"
@@ -56,8 +60,12 @@ routes:
         slice_end: 14
         target_key: "state"
         list_mode: "extend"
-      # ---- state[15] 右夹爪 ------------------------------------------------
+      # ---- state[15] 右夹爪（0..1 → [-1,1]，同上） -------------------------
       - source_path: "end_effector_states.position"
+        transforms:
+          - list_to_ndarray
+          - normalize: {type: "scale", source_min: 0.0, source_max: 1.0, range: [-1.0, 1.0]}
+          - array_to_list
         slice_start: 1
         slice_end: 2
         target_key: "state"
@@ -138,6 +146,12 @@ routes:
         target_key: "rgb.cam_right_wrist"
         transforms: ["jpeg_passthrough", "jpeg_to_base64"]
         required: true
+      # ---- 三路相机内参（观测 extensions.intrinsics，STRING 里的 JSON）-----
+      # 键与 r06 的相机槽位一致：cam_high / cam_left_wrist / cam_right_wrist。
+      - source_path: "extensions.intrinsics"
+        transforms: ["json_loads"]
+        target_key: "calibrations"
+        required: true
       # ---- 推理参数（常量；改模式需改配置并重启） ---------------------------
       - source_value: "da3"
         target_key: "depth_mode"
@@ -183,14 +197,14 @@ routes:
         target_key: "joint_states.names"
         required: false
       # ---- 夹爪按名字回填 end_effector_states（机器人端 source_name_ref 取值）----
-      # 第 7、15 列是左右夹爪（r06 返回 0..1）。机器人侧需要 [-1, 1]：
-      # 用 transform 做 2*clip(g, 0, 1) - 1（normalize 的 scale + clip 语义），
-      # 再写入 end_effector_states.position 并带 names，机器人端按名字取。
+      # 模型输出的夹爪在 [-1, 1]（-1 闭合、1 张开，可能越界）。先按
+      # (clip(v,-1,1)+1)/2 转回 0..1（normalize 的 clip 语义），再按名字回填；
+      # 机器人端下发前再按 0.5 阈值二值化。
       - source_tensor: "actions"
         source_index: [":", 7]
         transforms:
           - list_to_ndarray
-          - normalize: {type: "scale", source_min: 0.0, source_max: 1.0, range: [-1.0, 1.0]}
+          - normalize: {type: "scale", source_min: -1.0, source_max: 1.0, range: [0.0, 1.0]}
           - array_to_list
         target_key: "end_effector_states.position"
         target_index: [":", 0]
@@ -198,7 +212,7 @@ routes:
         source_index: [":", 15]
         transforms:
           - list_to_ndarray
-          - normalize: {type: "scale", source_min: 0.0, source_max: 1.0, range: [-1.0, 1.0]}
+          - normalize: {type: "scale", source_min: -1.0, source_max: 1.0, range: [0.0, 1.0]}
           - array_to_list
         target_key: "end_effector_states.position"
         target_index: [":", 1]

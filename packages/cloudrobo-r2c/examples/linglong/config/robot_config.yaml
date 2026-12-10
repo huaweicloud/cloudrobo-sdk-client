@@ -174,6 +174,14 @@ device_to_r2c:
     - target_key: "extensions.chassis"
       source_path: "extensions.chassis"
       extension: { dtype: FLOAT32, shape: [3] }
+    # 三路相机内参（STRING 扩展，JSON）。键与 r06 的相机槽位一致，云端映射到
+    # calibrations：cam_high（头部，960x720，inverse_brown_conrady）、
+    # 左右腕（960x540，opencv rational polynomial，按 brown_conrady 8 系数传）。
+    # 来源：linglong camera_intrinsics 归档（设备读取 2026-10-26）。
+    - target_key: "extensions.intrinsics"
+      source_value: '{"cam_high": {"K": [[581.1247100830078, 0.0, 475.2826614379883], [0.0, 580.4024362564087, 367.768271446228], [0.0, 0.0, 1.0]], "hw": [720, 960], "model": "inverse_brown_conrady", "distortion": [-0.056186676025390625, 0.06077481061220169, -0.0009594509028829634, 0.0006572755519300699, -0.01954442635178566], "provenance": "linglong camera_intrinsics archive 2026-10-26 head_rgb 260922302136"}, "cam_left_wrist": {"K": [[505.50669882895, 0.0, 480.25455547565], [0.0, 505.5353514777, 268.05699566265], [0.0, 0.0, 1.0]], "hw": [540, 960], "model": "brown_conrady", "distortion": [2.3067215585, 0.9528580757, 4.57054e-05, -1.23375e-05, 0.0401133077, 2.6998410121, 1.7653735436, 0.2416554916], "provenance": "linglong camera_intrinsics archive 2026-10-26 wrist_left H120UA-I04246106"}, "cam_right_wrist": {"K": [[507.7679719476, 0.0, 479.12325626205], [0.0, 507.7759789987, 267.6885984297], [0.0, 0.0, 1.0]], "hw": [540, 960], "model": "brown_conrady", "distortion": [1.8654543965, 0.5939576422, 7.78683e-05, 5.7787e-06, 0.0180443821, 2.2614625445, 1.2262805512, 0.1282379322], "provenance": "linglong camera_intrinsics archive 2026-10-26 wrist_right H120UA-I04246138"}}'
+      extension: { dtype: STRING, shape: [] }
+      required: false
 
     # ── 相机图像（随观测上行）──────────────────────────────────────
     # adapter 的 images：head/left/right 为 BGR ndarray，经 ndarray_to_jpeg
@@ -230,14 +238,18 @@ r2c_to_device:
     - target: "waist_eef"
       source: "end_effector_poses.waist_ee.pose"
       required: false
-    # 夹爪 0~1（0 闭合、1 张开）
+    # 夹爪：云端把模型输出 (-1..1) 转回 0..1 后按名字回填；下发前按 0.5 二值化
     - target: "left_gripper"
       source: "end_effector_states.position"
       source_name_ref: "left_gripper"
+      transforms:
+        - threshold_binary: {threshold: 0.5, high: 1.0, low: 0.0}
       required: false
     - target: "right_gripper"
       source: "end_effector_states.position"
       source_name_ref: "right_gripper"
+      transforms:
+        - threshold_binary: {threshold: 0.5, high: 1.0, low: 0.0}
       required: false
     # 底盘期望速度 [vx(m/s), w(rad/s)]：R2C 标准动作无底盘字段，走
     # extensions 通道——云端 payload 携带
