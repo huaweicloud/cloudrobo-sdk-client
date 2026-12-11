@@ -29,11 +29,18 @@ class FakeObservation:
 
 
 class FakeAdapter:
-    def __init__(self, *, raise_on: int | None = None, error_on: int | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        raise_on: int | None = None,
+        error_on: int | None = None,
+        interrupt_on_close: bool = False,
+    ) -> None:
         self.count = 0
         self.closed = False
         self._raise_on = raise_on
         self._error_on = error_on
+        self._interrupt_on_close = interrupt_on_close
 
     def on_observations_routed(self, observations) -> None:
         self.count += 1
@@ -43,6 +50,8 @@ class FakeAdapter:
             raise RuntimeError("boom")
 
     def close(self) -> None:
+        if self._interrupt_on_close:
+            raise KeyboardInterrupt
         self.closed = True
 
 
@@ -52,6 +61,13 @@ class FakeSession:
 
     def close(self) -> None:
         self.closed = True
+
+
+class InterruptingQueue:
+    """Queue whose ``get`` raises ``KeyboardInterrupt`` (Ctrl+C while waiting)."""
+
+    def get(self, timeout=None):
+        raise KeyboardInterrupt
 
 
 def _queue_with(count: int) -> "queue.Queue":
@@ -115,6 +131,38 @@ def test_drain_keyboard_interrupt_stops_loop():
     _drain_observation_queue(_queue_with(3), adapter, session)
     assert adapter.count == 2
     assert adapter.closed and session.closed
+
+
+def test_drain_ctrl_c_while_waiting_still_closes_adapter_and_session():
+    """Ctrl+C 落在 obs_queue.get()：不让 KeyboardInterrupt 冒出，照常优雅关闭。"""
+    adapter, session = FakeAdapter(), FakeSession()
+    _drain_observation_queue(InterruptingQueue(), adapter, session)
+    assert adapter.count == 0
+    assert adapter.closed and session.closed
+
+
+def test_drain_second_ctrl_c_during_shutdown_forces_exit(monkeypatch):
+    """优雅关闭期间再次 Ctrl+C：放弃优雅退出并强制退出（不再关闭 session）。"""
+    from cloudrobo_r2c.inference import r2c_cloud_adapter
+
+    forced = []
+    monkeypatch.setattr(r2c_cloud_adapter, "_force_exit", lambda: forced.append(True))
+    adapter, session = FakeAdapter(interrupt_on_close=True), FakeSession()
+    _drain_observation_queue(InterruptingQueue(), adapter, session)
+    assert forced == [True]
+    assert not session.closed
+
+
+def test_force_exit_flushes_logs_then_exits_with_sigint_status(monkeypatch):
+    import os
+
+    from cloudrobo_r2c.inference import r2c_cloud_adapter
+
+    calls = []
+    monkeypatch.setattr(r2c_cloud_adapter.logging, "shutdown", lambda: calls.append("shutdown"))
+    monkeypatch.setattr(os, "_exit", lambda code: calls.append(code))
+    r2c_cloud_adapter._force_exit()
+    assert calls == ["shutdown", 130]
 
 
 def test_drain_continues_after_processing_error():

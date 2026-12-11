@@ -178,10 +178,14 @@ class WebSocketPolicyClient(IPolicyClient):
         """
         self._connect_if_needed()
 
-    def infer(self, payload: Any) -> Dict[str, Any]:
-        """msgpack-pack payload, send, then receive & unpack the response.
+    def infer(self, payload: Any) -> Any:
+        """Send the payload, then receive and return the response as-is.
 
-        A string response indicates a service-side error and raises RuntimeError.
+        The response is not inspected here: ``bytes`` (msgpack) or ``str``
+        (JSON text from services that answer in text) are both returned
+        unchanged. Encoding belongs to the route's transforms, so a ``str`` is
+        neither parsed nor treated as an error in this client and goes on to
+        the ``deserial_transform`` (``json_unpack``).
 
         连接生命周期由 ``connect_strategy`` 控制：
           - lazy_fresh：每次 infer 前若未建连则建连（含 probe），推理完成后断开，
@@ -199,10 +203,6 @@ class WebSocketPolicyClient(IPolicyClient):
 
         try:
             response = self._interruptible_recv()
-            # 字符串响应表示服务端错误
-            if isinstance(response, str):
-                self.close()
-                raise RuntimeError(f"Inference service error: {response}")
         except Exception as e:
             self.close()
             raise e

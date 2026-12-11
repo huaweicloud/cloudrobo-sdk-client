@@ -9,7 +9,7 @@ import math
 from collections.abc import Iterable
 from dataclasses import dataclass
 from importlib import import_module
-from typing import Any, Callable, Dict, Mapping, Sequence
+from typing import Any, Callable, Dict, Mapping, Sequence, Union
 
 import numpy as np
 
@@ -2625,8 +2625,8 @@ def build_transformer_registry(
 # ---------------------------------------------------------------------------
 
 
-def json_pack(payload: Any, config: Any = None) -> bytes:
-    """Serialize payload to JSON bytes (with numpy-aware encoding).
+def json_pack(payload: Any, config: Any = None) -> str:
+    """Serialize payload to a JSON string (with numpy-aware encoding).
 
     numpy arrays/generics are encoded into tagged markers via
     ``_json_safe_numpy`` (recursively, so nested dict/list values are captured)
@@ -2634,18 +2634,23 @@ def json_pack(payload: Any, config: Any = None) -> bytes:
     while staying JSON-compatible. ``ensure_ascii=False`` preserves non-ASCII
     text such as Chinese.
 
+    The result is JSON text (``str``), not UTF-8 bytes: sent over WebSocket it
+    becomes a text frame, which is what inference services that read JSON text
+    expect. ``json_unpack`` accepts it unchanged.
+
     Raises:
         ValueError: If a numpy object has an unsupported dtype
             (void/object/complex128).
     """
     import json
 
-    return json.dumps(_json_safe_numpy(payload), ensure_ascii=False).encode("utf-8")
+    return json.dumps(_json_safe_numpy(payload), ensure_ascii=False)
 
 
-def json_unpack(data: bytes, config: Any = None) -> Any:
-    """Deserialize JSON bytes to payload (with numpy-aware decoding).
+def json_unpack(data: Union[bytes, bytearray, str], config: Any = None) -> Any:
+    """Deserialize JSON text or bytes to payload (with numpy-aware decoding).
 
+    Accepts the ``str`` returned by ``json_pack`` as well as UTF-8 bytes.
     numpy markers are restored back to numpy arrays/generics via
     ``unpack_json_array``, registered as the ``object_hook``.
     """
