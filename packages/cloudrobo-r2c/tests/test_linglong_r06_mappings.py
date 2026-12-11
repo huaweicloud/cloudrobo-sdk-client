@@ -1,16 +1,16 @@
-"""LingLong r06 cloud/robot config: gripper range conversion and intrinsics.
+"""LingLong r06 cloud/robot config: gripper range handling and intrinsics.
 
-- Observations: gripper 0..1 -> state [-1,1] (2*clip(g,0,1)-1).
-- Model reply: gripper [-1,1] -> 0..1 ((clip(v,-1,1)+1)/2), written into
-  end_effector_states by name; the robot binarises at 0.5 before dispatch.
-- Observations carry the three-camera intrinsics JSON in extensions.intrinsics
-  and the cloud config maps it to the request ``calibrations``.
+- Observations and the model reply keep grippers in 0..1 (the running r06
+  service validates state grippers in 0..1 and already returns 0..1 actions);
+  the robot binarises at 0.5 before dispatch.
+- Observations carry the three-camera intrinsics as separate extension
+  sub-items (``intrinsics_<cam>_<field>``: numeric arrays and strings) and the
+  cloud config assembles them into the request ``calibrations``.
 """
 
 from __future__ import annotations
 
 import io
-import json
 import sys
 from pathlib import Path
 
@@ -105,13 +105,34 @@ def _jpeg() -> bytes:
     return buffer.getvalue()
 
 
+def _intrinsics_extensions() -> dict:
+    """One extension per camera field: K/hw/distortion as arrays, text as STRING."""
+    extensions = {}
+    for cam, fields in INTRINSICS.items():
+        tag = cam.lower()
+        extensions[f"intrinsics_{tag}_K"] = ExtensionValue.from_ndarray(
+            np.asarray(fields["K"], dtype=np.float64)
+        )
+        extensions[f"intrinsics_{tag}_hw"] = ExtensionValue.from_ndarray(
+            np.asarray(fields["hw"], dtype=np.int32)
+        )
+        extensions[f"intrinsics_{tag}_model"] = ExtensionValue.from_string(fields["model"])
+        extensions[f"intrinsics_{tag}_distortion"] = ExtensionValue.from_ndarray(
+            np.asarray(fields["distortion"], dtype=np.float64)
+        )
+        extensions[f"intrinsics_{tag}_provenance"] = ExtensionValue.from_string(
+            fields["provenance"]
+        )
+    return extensions
+
+
 def _observation(grippers=(0.2, 0.8), *, intrinsics=True) -> Observations:
     frame = _jpeg()
     extensions = {
         "chassis": ExtensionValue.from_ndarray(np.array([0.1, -0.03, 0.9], dtype=np.float32))
     }
     if intrinsics:
-        extensions["intrinsics"] = ExtensionValue.from_string(json.dumps(INTRINSICS))
+        extensions.update(_intrinsics_extensions())
     return Observations.from_dict(
         {
             "timestamp": 1765060000000,
@@ -176,20 +197,26 @@ def test_reply_grippers_are_forwarded_unchanged():
     assert 0.0 <= positions.min() and positions.max() <= 1.0
 
 
-def test_intrinsics_extension_is_forwarded_as_calibrations():
+def test_intrinsics_subitems_are_assembled_into_calibrations():
     request = _translator().r2c_to_model_input(_observation())
     calibrations = request["calibrations"]
     assert set(calibrations) == {"cam_high", "cam_left_wrist", "cam_right_wrist"}
+    for cam, fields in INTRINSICS.items():
+        assembled = calibrations[cam]
+        assert np.allclose(np.asarray(assembled["K"]), np.asarray(fields["K"]))
+        assert assembled["hw"] == fields["hw"]
+        assert assembled["model"] == fields["model"]
+        assert assembled["distortion"] == pytest.approx(fields["distortion"])
+        assert assembled["provenance"] == fields["provenance"]
     assert calibrations["cam_high"]["model"] == "inverse_brown_conrady"
-    assert calibrations["cam_high"]["hw"] == [720, 960]
-    assert len(calibrations["cam_high"]["distortion"]) == 5
-    assert calibrations["cam_left_wrist"]["model"] == "brown_conrady"
     assert len(calibrations["cam_left_wrist"]["distortion"]) == 8
 
 
-def test_missing_intrinsics_is_reported():
-    with pytest.raises(KeyError, match="intrinsics"):
-        _translator().r2c_to_model_input(_observation(intrinsics=False))
+def test_missing_intrinsics_subitem_is_reported():
+    observation = _observation()
+    del observation.extensions["intrinsics_cam_high_K"]
+    with pytest.raises(KeyError, match="intrinsics_cam_high_K"):
+        _translator().r2c_to_model_input(observation)
 
 
 @pytest.mark.parametrize(
