@@ -57,12 +57,12 @@ def _client(*responses):
 
 
 # ---------------------------------------------------------------------------
-# String responses: JSON text payload vs. service-side error message
+# str responses are passed through untouched (no JSON sniffing)
 # ---------------------------------------------------------------------------
 
 
 def test_infer_returns_json_text_response_for_json_unpack():
-    """JSON 文本响应是数据：原样返回，交给后续的 json_unpack 解码。"""
+    """JSON 文本响应原样返回，交给后续的 json_unpack 解码。"""
     reply = '{"actions": [0.1, 0.2], "done": false}'
     client, socket = _client(reply)
 
@@ -70,7 +70,7 @@ def test_infer_returns_json_text_response_for_json_unpack():
 
     assert response == reply
     assert json_unpack(response) == {"actions": [0.1, 0.2], "done": False}
-    # JSON 负载不是错误：连接保持（lazy_resident），未被判为服务端错误
+    # 文本负载不触发任何关闭：连接保持（lazy_resident）
     assert not socket.closed
 
 
@@ -85,12 +85,25 @@ def test_infer_json_text_roundtrips_a_json_pack_request():
     assert json_unpack(response) == {"actions": [1, 2, 3], "note": "左臂"}
 
 
-def test_infer_still_raises_for_plain_error_text():
+def test_infer_passes_plain_text_through_without_judging_it():
+    """非 JSON 的文本同样原样返回：infer 不把任何 str 当作服务端错误。"""
     client, socket = _client("model not loaded")
 
-    with pytest.raises(RuntimeError, match="Inference service error: model not loaded"):
-        client.infer({"obs": 1})
-    assert socket.closed
+    assert client.infer({"obs": 1}) == "model not loaded"
+    assert not socket.closed
+
+
+def test_infer_never_parses_the_response(monkeypatch):
+    """infer 不尝试读 JSON：即使 json.loads 不可用，文本响应也原样返回。"""
+    import json
+
+    def _must_not_be_called(_obj, *args, **kwargs):
+        raise AssertionError("infer must not parse the response as JSON")
+
+    monkeypatch.setattr(json, "loads", _must_not_be_called)
+    client, _ = _client('{"actions": [0.1, 0.2]}')
+
+    assert client.infer({"obs": 1}) == '{"actions": [0.1, 0.2]}'
 
 
 def test_infer_binary_response_is_returned_unchanged():
