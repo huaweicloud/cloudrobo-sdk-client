@@ -18,7 +18,6 @@ connect-time ``recv()`` (line ~179) that confirms model liveness, gated here by
 
 from __future__ import annotations
 
-import json
 import logging
 from typing import Any, Dict, Optional
 
@@ -39,19 +38,6 @@ _RECV_POLL_INTERVAL = 0.25
 # concurrent handle to call ``close()``, so the probe fails fast instead of
 # blocking forever when the model is not ready.
 _PROBE_TIMEOUT = 5.0
-
-
-def _is_json_text(text: str) -> bool:
-    """Return whether ``text`` parses as a JSON document (object, array or scalar).
-
-    Used to tell a JSON-text payload apart from a plain service-side error
-    message: an error message is free text and fails to parse.
-    """
-    try:
-        json.loads(text)
-    except ValueError:
-        return False
-    return True
 
 
 class WebSocketPolicyClient(IPolicyClient):
@@ -193,13 +179,13 @@ class WebSocketPolicyClient(IPolicyClient):
         self._connect_if_needed()
 
     def infer(self, payload: Any) -> Any:
-        """msgpack-pack payload, send, then receive & unpack the response.
+        """Send the payload, then receive and return the response as-is.
 
-        A ``str`` response that is not JSON text indicates a service-side
-        error and raises RuntimeError. A ``str`` holding JSON text is a valid
-        payload (some services answer with JSON text instead of msgpack): it
-        is returned as-is so the route's ``deserial_transform`` (``json_unpack``)
-        can decode it in the next step.
+        The response is not inspected here: ``bytes`` (msgpack) or ``str``
+        (JSON text from services that answer in text) are both returned
+        unchanged. Encoding belongs to the route's transforms, so a ``str`` is
+        neither parsed nor treated as an error in this client and goes on to
+        the ``deserial_transform`` (``json_unpack``).
 
         连接生命周期由 ``connect_strategy`` 控制：
           - lazy_fresh：每次 infer 前若未建连则建连（含 probe），推理完成后断开，
@@ -217,10 +203,6 @@ class WebSocketPolicyClient(IPolicyClient):
 
         try:
             response = self._interruptible_recv()
-            # 非 JSON 文本的字符串响应表示服务端错误
-            if isinstance(response, str) and not _is_json_text(response):
-                self.close()
-                raise RuntimeError(f"Inference service error: {response}")
         except Exception as e:
             self.close()
             raise e
