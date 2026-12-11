@@ -138,11 +138,62 @@ routes:
         target_key: "rgb.cam_right_wrist"
         transforms: ["jpeg_passthrough", "jpeg_to_base64"]
         required: true
-      # ---- 三路相机内参（观测 extensions.intrinsics，STRING 里的 JSON）-----
-      # 键与 r06 的相机槽位一致：cam_high / cam_left_wrist / cam_right_wrist。
-      - source_path: "extensions.intrinsics"
-        transforms: ["json_loads"]
-        target_key: "calibrations"
+      # ---- 三路相机内参（观测 extensions.intrinsics_<cam>_<field> 子项）----
+      # 数值子项解码为 ndarray 后 array_to_list，文本子项直接是字符串；
+      # 按点路径组装成 r06 的 calibrations（cam_high/cam_left_wrist/cam_right_wrist）。
+      - source_path: "extensions.intrinsics_cam_high_K"
+        transforms: ["array_to_list"]
+        target_key: "calibrations.cam_high.K"
+        required: true
+      - source_path: "extensions.intrinsics_cam_high_hw"
+        transforms: ["array_to_list"]
+        target_key: "calibrations.cam_high.hw"
+        required: true
+      - source_path: "extensions.intrinsics_cam_high_model"
+        target_key: "calibrations.cam_high.model"
+        required: true
+      - source_path: "extensions.intrinsics_cam_high_distortion"
+        transforms: ["array_to_list"]
+        target_key: "calibrations.cam_high.distortion"
+        required: true
+      - source_path: "extensions.intrinsics_cam_high_provenance"
+        target_key: "calibrations.cam_high.provenance"
+        required: true
+      - source_path: "extensions.intrinsics_cam_left_wrist_K"
+        transforms: ["array_to_list"]
+        target_key: "calibrations.cam_left_wrist.K"
+        required: true
+      - source_path: "extensions.intrinsics_cam_left_wrist_hw"
+        transforms: ["array_to_list"]
+        target_key: "calibrations.cam_left_wrist.hw"
+        required: true
+      - source_path: "extensions.intrinsics_cam_left_wrist_model"
+        target_key: "calibrations.cam_left_wrist.model"
+        required: true
+      - source_path: "extensions.intrinsics_cam_left_wrist_distortion"
+        transforms: ["array_to_list"]
+        target_key: "calibrations.cam_left_wrist.distortion"
+        required: true
+      - source_path: "extensions.intrinsics_cam_left_wrist_provenance"
+        target_key: "calibrations.cam_left_wrist.provenance"
+        required: true
+      - source_path: "extensions.intrinsics_cam_right_wrist_K"
+        transforms: ["array_to_list"]
+        target_key: "calibrations.cam_right_wrist.K"
+        required: true
+      - source_path: "extensions.intrinsics_cam_right_wrist_hw"
+        transforms: ["array_to_list"]
+        target_key: "calibrations.cam_right_wrist.hw"
+        required: true
+      - source_path: "extensions.intrinsics_cam_right_wrist_model"
+        target_key: "calibrations.cam_right_wrist.model"
+        required: true
+      - source_path: "extensions.intrinsics_cam_right_wrist_distortion"
+        transforms: ["array_to_list"]
+        target_key: "calibrations.cam_right_wrist.distortion"
+        required: true
+      - source_path: "extensions.intrinsics_cam_right_wrist_provenance"
+        target_key: "calibrations.cam_right_wrist.provenance"
         required: true
       # ---- 推理参数（常量；改模式需改配置并重启） ---------------------------
       - source_value: "da3"
