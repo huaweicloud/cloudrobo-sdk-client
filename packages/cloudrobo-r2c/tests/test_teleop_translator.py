@@ -8,16 +8,14 @@
   ``r2c_to_device`` 同构的配置段；无配置段时按 r2c 契约原样透传）；
 - 左右臂分开：只出现一侧时只下发该侧；
 - 启动校验（``collect_mapping_config_errors`` 覆盖新段）；
-- AgiBot G01 真机/mock 配置加载与 mock 端到端。
+- 双臂遥操配置段（命令帧 / 位姿 / 夹爪）的加载、校验与映射。
 """
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any, Dict
 
 import pytest
-import yaml
 from cloudrobo_r2c.common.models import TeleopFrame
 
 # teleop.proto 生成的 pb2 由构建命令编译到 common/models/generated，不入库；
@@ -30,21 +28,6 @@ except Exception:  # pragma: no cover - pb2 not built yet
     _PB2_OK = False
 
 pytestmark = pytest.mark.skipif(not _PB2_OK, reason="teleop_pb2 not generated")
-
-REAL_CONFIG_PATH = (
-    Path(__file__).resolve().parents[1]
-    / "src"
-    / "cloudrobo_r2c"
-    / "config"
-    / "robot_agibot_g01_config.yaml"
-)
-MOCK_CONFIG_PATH = (
-    Path(__file__).resolve().parents[1]
-    / "src"
-    / "cloudrobo_r2c"
-    / "config"
-    / "robot_agibot_g01_mock_config.yaml"
-)
 
 LEFT_POSE = [0.42, 0.33, 1.07, 0.24, 0.75, -0.57, 0.24]
 RIGHT_POSE = [0.44, -0.33, 1.02, -0.61, -0.19, -0.46, 0.62]
@@ -70,33 +53,40 @@ LEFT_ONLY_FRAME = {
 }
 
 
-def _load_yaml(path: Path) -> Dict[str, Any]:
-    assert path.exists(), f"missing shipped config: {path}"
-    return yaml.safe_load(path.read_text(encoding="utf-8"))
-
-
 def _translator(config: Dict[str, Any]):
     from cloudrobo_r2c.translators import ConfigurableDeviceTranslator
 
     return ConfigurableDeviceTranslator.from_config(config)
 
 
+def _optional(target: str, source: str) -> Dict[str, Any]:
+    return {"target": target, "source": source, "use_assign_dotted": False, "required": False}
+
+
 _CUSTOM_CONFIG = {
     "translator": {"type": "configurable"},
     "teleop_to_device": {
         "mappings": [
-            {
-                "target": "ee_left_target",
-                "source": "end_effector_poses.left.pose",
-                "use_assign_dotted": False,
-                "required": False,
-            },
-            {
-                "target": "teleop_command",
-                "source": "command",
-                "use_assign_dotted": False,
-                "required": False,
-            },
+            _optional("ee_left_target", "end_effector_poses.left.pose"),
+            _optional("teleop_command", "command"),
+        ]
+    },
+}
+
+# 双臂遥操配置段：命令帧只出会话字段；位姿与夹爪左右分开（未握持的手
+# 不产出键）；关节空间预留。机器人配置文件里的 ``teleop_to_device`` 段
+# 与此同构，这里直接内联，不绑定任何具体机器人。
+_BIMANUAL_TELEOP_CONFIG = {
+    "translator": {"type": "configurable"},
+    "teleop_to_device": {
+        "mappings": [
+            _optional("teleop_command", "command"),
+            _optional("left_pose_cmd_ee", "end_effector_poses.left.pose"),
+            _optional("right_pose_cmd_ee", "end_effector_poses.right.pose"),
+            _optional("left_gripper", "end_effector_states.left.position"),
+            _optional("right_gripper", "end_effector_states.right.position"),
+            _optional("joint_names", "joint_states.names"),
+            _optional("arm_cmd_joint_pos", "joint_states.position"),
         ]
     },
 }
@@ -210,11 +200,11 @@ def test_interface_teleop_to_device_is_optional():
         legacy.teleop_to_device(TeleopFrame.from_dict({"timestamp": 1}))
 
     # 支持遥操的 translator 覆盖该方法（配置了 teleop_to_device 段）
-    translator = _translator(_load_yaml(MOCK_CONFIG_PATH))
+    translator = _translator(_BIMANUAL_TELEOP_CONFIG)
     assert isinstance(translator, IDeviceTranslator)
     assert callable(translator.teleop_to_device)
     command = translator.teleop_to_device(TeleopFrame.from_dict(ACTION_FRAME))
-    # 统一语义 0=闭合 / 1=张开：操作端值直传，适配器负责 GDK 换算
+    # 统一语义 0=闭合 / 1=张开：操作端值直传
     assert command["left_gripper"] == pytest.approx(0.2)
 
 
@@ -273,7 +263,9 @@ def test_extensions_decoded_for_rules():
     translator = _translator(config)
     frame = TeleopFrame.from_dict({"timestamp": 1, "extensions": {"left.stick.x": 0.5}})
     assert translator.teleop_to_device(frame)["left_stick_x"] == pytest.approx(0.5)
-    assert _payload_to_mapping(frame, frame)["extensions"]["left"]["stick"]["x"] == pytest.approx(0.5)
+    assert _payload_to_mapping(frame, frame)["extensions"]["left"]["stick"]["x"] == pytest.approx(
+        0.5
+    )
 
 
 def test_invalid_teleop_mapping_rule_fails_startup_validation():
@@ -294,33 +286,42 @@ def test_config_schema_and_export_cover_teleop_section():
     )
     from cloudrobo_r2c.common.schema import RobotConfigSchema
 
-    config = _load_yaml(MOCK_CONFIG_PATH)
+    # RobotConfig 的五个必填段 + 遥操段（最小完整机器人配置）
+    config = {
+        "runtime": {
+            "publish_hz": 30.0,
+            "max_duration_s": 0.0,
+            "action_response_timeout_s": 3.0,
+        },
+        "hardware": {"type": "dummy"},
+        "translator": {"type": "configurable"},
+        "device_to_r2c": {
+            "mappings": [{"target_key": "joint_states.position", "source_path": "joint_positions"}]
+        },
+        "r2c_to_device": {
+            "mappings": [{"target": "joint_positions", "source": "joint_states.position"}]
+        },
+        "teleop_to_device": _BIMANUAL_TELEOP_CONFIG["teleop_to_device"],
+    }
     validated = RobotConfig.model_validate(config)
     assert isinstance(validated.teleop_to_device, TeleopToDeviceConfig)
 
     schema = RobotConfigSchema.from_dict(config)
-    assert any(
-        field.target_key == "left_pose_cmd_ee" for field in schema.teleop_action.fields
-    )
+    assert any(field.target_key == "left_pose_cmd_ee" for field in schema.teleop_action.fields)
     assert "teleop_action" in schema.to_dict()
     # 未配置遥操段 → 空列表（不是错误）
     assert RobotConfigSchema.from_dict({}).teleop_action.fields == []
 
 
 # ---------------------------------------------------------------------------
-# AgiBot G01 配置（真机 + mock）加载与 mock 端到端
+# 双臂遥操配置段：加载、启动校验与映射
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "config_path",
-    [REAL_CONFIG_PATH, MOCK_CONFIG_PATH],
-    ids=["real", "mock"],
-)
-def test_agibot_config_teleop_section_loads_and_maps(config_path):
+def test_bimanual_teleop_section_loads_validates_and_maps():
     from cloudrobo_r2c.core.config_mapper import collect_mapping_config_errors
 
-    config = _load_yaml(config_path)
+    config = _BIMANUAL_TELEOP_CONFIG
     assert collect_mapping_config_errors(config) == []
     translator = _translator(config)
     assert translator._teleop_to_device_mapper is not None
@@ -343,85 +344,21 @@ def test_agibot_config_teleop_section_loads_and_maps(config_path):
     assert start == {"teleop_command": "start"}
 
 
-def _mock_adapter(config: Dict[str, Any]):
-    from cloudrobo_r2c.robots.agibot_g01.agibot_g01_mock_adapter import (
-        create_agibot_g01_mock_adapter,
-    )
-
-    adapter = create_agibot_g01_mock_adapter(config.get("hardware", {}).get("config", {}))
-    adapter.connect()
-    return adapter
-
-
-def test_agibot_mock_end_to_end_teleop_to_mock_state():
-    config = _load_yaml(MOCK_CONFIG_PATH)
-    translator = _translator(config)
-    adapter = _mock_adapter(config)
-
-    before = adapter.get_observation()
-    command = translator.teleop_to_device(TeleopFrame.from_dict(ACTION_FRAME))
-    adapter.send_action(command)
-
-    obs = adapter.get_observation()
-    assert list(before["ee_poses_data"]["pose"][0]) != pytest.approx(LEFT_POSE)
-    assert list(obs["ee_poses_data"]["pose"][0]) == pytest.approx(LEFT_POSE)
-    assert list(obs["gripper_positions"]) == pytest.approx([0.8, 0.2])
-
-
-def test_agibot_mock_teleop_command_frame_does_not_move_device():
-    config = _load_yaml(MOCK_CONFIG_PATH)
-    translator = _translator(config)
-    adapter = _mock_adapter(config)
-
-    before = adapter.get_observation()
-    start = TeleopFrame.from_dict({"timestamp": 1, "start": {}})
-    assert translator.teleop_to_device(start) == {"teleop_command": "start"}
-    # command 帧只含会话字段，直接下发给适配器不会改变任何状态
-    obs = adapter.get_observation()
-    assert list(obs["gripper_positions"]) == pytest.approx(list(before["gripper_positions"]))
-
-
-def test_agibot_mock_end_to_end_single_side_keeps_other_side():
-    """只握左手：左侧更新、右侧保持当前值不动（遥操单手握持核心语义）。"""
-    config = _load_yaml(MOCK_CONFIG_PATH)
-    translator = _translator(config)
-    adapter = _mock_adapter(config)
-
-    before = adapter.get_observation()
-    before_gripper = list(before["gripper_positions"])
-    before_right_pose = list(before["ee_poses_data"]["pose"][1])
-    before_arm = list(before["joint_positions"])
-
-    command = translator.teleop_to_device(TeleopFrame.from_dict(LEFT_ONLY_FRAME))
-    assert "right_pose_cmd_ee" not in command
-    assert "right_gripper" not in command
-    adapter.send_action(command)
-
-    obs = adapter.get_observation()
-    # 左侧更新
-    assert list(obs["ee_poses_data"]["pose"][0]) == pytest.approx(LEFT_POSE)
-    assert obs["gripper_positions"][0] == pytest.approx(0.65)
-    # 右侧保持不动（位姿与夹爪均未下发）
-    assert list(obs["ee_poses_data"]["pose"][1]) == pytest.approx(before_right_pose)
-    assert obs["gripper_positions"][1] == pytest.approx(before_gripper[1])
-    # 关节未在帧内 → 完全不变
-    assert list(obs["joint_positions"]) == pytest.approx(before_arm)
-
-
-def test_agibot_mock_single_side_joints_keep_other_arm():
-    """只下发左臂 7 关节：右臂保持当前关节值（不补零）。"""
-    config = _load_yaml(MOCK_CONFIG_PATH)
-    adapter = _mock_adapter(config)
-
-    before = list(adapter.get_observation()["joint_positions"])
-    target_left = [0.5] * 7
-    adapter.send_action(
+def test_bimanual_teleop_section_passes_joint_space_through():
+    """关节空间（预留）：names 与 position 按原顺序逐维透传。"""
+    frame = TeleopFrame.from_dict(
         {
-            "joint_names": [f"left_arm_joint{i}" for i in range(1, 8)],
-            "arm_cmd_joint_pos": target_left,
+            "timestamp": 1,
+            "session_id": "s-1",
+            "joint_states": {
+                "names": ["left_arm_joint1", "left_arm_joint2"],
+                "position": [0.1, -0.2],
+            },
         }
     )
-    after = list(adapter.get_observation()["joint_positions"])
-    assert after[:7] == pytest.approx(target_left)
-    # 右臂保持原值（而不是被补零）
-    assert after[7:] == pytest.approx(before[7:])
+
+    command = _translator(_BIMANUAL_TELEOP_CONFIG).teleop_to_device(frame)
+
+    assert command["joint_names"] == ["left_arm_joint1", "left_arm_joint2"]
+    assert command["arm_cmd_joint_pos"] == pytest.approx([0.1, -0.2])
+    assert "left_pose_cmd_ee" not in command
