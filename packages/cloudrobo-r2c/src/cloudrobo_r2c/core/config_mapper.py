@@ -460,8 +460,15 @@ class ConfigDrivenMapper:
         for rule in self.rules:
             try:
                 self._map_one_rule(output, payload, rule)
+            except KeyError as e:
+                # The model output has no such source: name the keys it does
+                # carry instead of dumping the whole model output (which may
+                # hold large arrays or images).
+                raise ValueError(
+                    f"{e}, the convert rule is {rule}, {_missing_source_hint(payload, rule)}"
+                ) from None
             except Exception as e:
-                raise ValueError(f"{e}, the convert rule is {rule}")
+                raise ValueError(f"{e}, the convert rule is {rule}") from None
 
         return output
 
@@ -483,11 +490,15 @@ class ConfigDrivenMapper:
         self._assign_rule_target(output, rule, value)
 
     def _resolve_map_value(self, payload: Mapping[str, Any], rule: MapperRule) -> Any:
-        """Resolve the rule's value through source/transforms/slice/extension.
+        """Resolve the rule's value through source/default/transforms/slice/extension.
 
         Returns the module-level ``_SKIP`` sentinel when the rule produces
         no assignment (a non-required source resolved to ``None``); the
         caller then returns early without touching the output.
+
+        A failure while transforming or slicing an already-resolved source
+        reports that source value, so the log shows what the model actually
+        returned for this rule.
         """
         if rule.source_value is not None:
             # source_value writes a constant directly to the target field
@@ -495,39 +506,55 @@ class ConfigDrivenMapper:
             # source_path / source_key / source_tensor / source).
             value = rule.source_value
         else:
-            try:
-                value = _resolve_rule_value(payload, rule)
-            except KeyError:
-                if rule.default is not None:
-                    value = rule.default
-                elif rule.required:
-                    raise KeyError(
-                        f"Missing required source field "
-                        f"'{_rule_source_repr(rule)}' for target '{rule.target}'"
-                    )
-                else:
-                    value = None
-
-            # A ``None`` value means the source field exists but carries no
-            # data (e.g. a camera frame not yet ready).  For required rules
-            # this is a hard error; for non-required rules we simply skip
-            # the assignment — we do *not* inject ``None`` into the output,
-            # because downstream consumers (protobuf, model preprocessors,
-            # tensor constructors) cannot interpret it.
-            if value is None:
-                if rule.required:
-                    raise ValueError(
-                        f"Required source field '{_rule_source_repr(rule)}' "
-                        f"resolved to None for target '{rule.target}'"
-                    )
+            value = self._resolve_source_value(payload, rule)
+            if value is _SKIP:
                 return _SKIP
-
-            value = self._apply_transforms(value, rule, payload)
-            value = _apply_slice(value, start=rule.slice_start, end=rule.slice_end)
+            try:
+                value = self._apply_transforms(value, rule, payload)
+                value = _apply_slice(value, start=rule.slice_start, end=rule.slice_end)
+            except Exception as e:
+                raise ValueError(
+                    f"{e}, the source value is {_brief_value(value)}"
+                ) from None
 
         # ── extension: wrap as self-describing ExtensionValue ────
         if rule.extension is not None:
             value = _wrap_extension_value(value, rule.extension)
+        return value
+
+    def _resolve_source_value(self, payload: Mapping[str, Any], rule: MapperRule) -> Any:
+        """Resolve the rule's raw source value (default and required checks).
+
+        Returns ``_SKIP`` for a non-required source that resolved to ``None``.
+        Raises ``KeyError`` when the source field is absent from *payload* and
+        nothing else supplies it.
+        """
+        try:
+            value = _resolve_rule_value(payload, rule)
+        except KeyError:
+            if rule.default is not None:
+                value = rule.default
+            elif rule.required:
+                raise KeyError(
+                    f"Missing required source field "
+                    f"'{_rule_source_repr(rule)}' for target '{rule.target}'"
+                ) from None
+            else:
+                value = None
+
+        # A ``None`` value means the source field exists but carries no
+        # data (e.g. a camera frame not yet ready).  For required rules
+        # this is a hard error; for non-required rules we simply skip
+        # the assignment — we do *not* inject ``None`` into the output,
+        # because downstream consumers (protobuf, model preprocessors,
+        # tensor constructors) cannot interpret it.
+        if value is None:
+            if rule.required:
+                raise ValueError(
+                    f"Required source field '{_rule_source_repr(rule)}' "
+                    f"resolved to None for target '{rule.target}'"
+                )
+            return _SKIP
         return value
 
     def _assign_rule_target(
@@ -976,6 +1003,84 @@ def _rule_source_repr(rule: MapperRule) -> str:
         return str(rule.source)
     # No source — rule is default-only (typical for extension fields).
     return f"[default]→{rule.target}"
+
+
+# Maximum number of keys / characters quoted in one error message. Model
+# outputs can be large (arrays, images); error logs must stay readable.
+_MAX_KEYS_IN_MESSAGE = 30
+_MAX_VALUE_REPR = 200
+
+
+def _brief_value(value: Any) -> str:
+    """Short, shape-aware rendering of one source value for error messages."""
+    if isinstance(value, np.ndarray):
+        return f"ndarray(shape={value.shape}, dtype={value.dtype})"
+    if isinstance(value, (list, tuple)) and len(value) > 8:
+        return f"{type(value).__name__}[{len(value)}] {list(value[:8])}…"
+    try:
+        text = repr(value)
+    except Exception:  # pragma: no cover - exotic objects
+        return f"<{type(value).__name__}>"
+    if len(text) > _MAX_VALUE_REPR:
+        return text[: _MAX_VALUE_REPR - 1] + "…"
+    return text
+
+
+def _brief_keys(mapping: Mapping[str, Any]) -> List[str]:
+    """Top-level keys of *mapping*, truncated for error messages."""
+    keys = [str(key) for key in mapping.keys()]
+    if len(keys) > _MAX_KEYS_IN_MESSAGE:
+        keys = keys[:_MAX_KEYS_IN_MESSAGE]
+        keys.append("…")
+    return keys
+
+
+def _dotted_breakpoint(
+    payload: Mapping[str, Any], dotted_path: str
+) -> Tuple[Optional[str], Optional[List[str]]]:
+    """Locate where a dotted lookup of *dotted_path* stops.
+
+    Returns ``(prefix, keys)``: the deepest path prefix that still resolves to
+    a mapping and that mapping's keys. ``prefix`` is ``"<root>"`` when the
+    first segment is already missing, and ``(None, None)`` when the whole path
+    resolves (so the failure came from somewhere else).
+    """
+    current: Any = payload
+    walked: List[str] = []
+    for part in dotted_path.split("."):
+        if not isinstance(current, Mapping):
+            return ".".join(walked) or "<root>", None
+        if part not in current:
+            return ".".join(walked) or "<root>", _brief_keys(current)
+        current = current[part]
+        walked.append(part)
+    return None, None
+
+
+def _missing_source_hint(payload: Mapping[str, Any], rule: MapperRule) -> str:
+    """Describe the model-output keys instead of dumping the whole output.
+
+    With ``use_lookup_dotted`` (the default) the source is a dotted path, so
+    the top-level keys alone cannot show where the lookup misses: the message
+    also names the keys at the deepest resolving prefix. With
+    ``use_lookup_dotted: false`` the source is a literal key and the top-level
+    keys are directly comparable.
+    """
+    keys = _brief_keys(payload)
+    if rule.source and not rule.use_lookup_dotted:
+        return (
+            f"source '{rule.source}' is a literal key (use_lookup_dotted=false); "
+            f"the model output keys are {keys}"
+        )
+    if rule.source and rule.use_lookup_dotted and "." in rule.source:
+        prefix, prefix_keys = _dotted_breakpoint(payload, rule.source)
+        if prefix is not None and prefix_keys is not None:
+            return (
+                f"source '{rule.source}' is looked up as a dotted path and breaks "
+                f"at '{prefix}', whose keys are {prefix_keys}; "
+                f"the model output keys are {keys}"
+            )
+    return f"the model output keys are {keys}"
 
 
 def _first_non_empty(mapping: Mapping[str, Any], *, keys: Sequence[str]) -> Optional[Any]:

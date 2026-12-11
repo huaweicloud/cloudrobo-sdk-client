@@ -167,7 +167,18 @@ class R2CCloudAdapter:
         serialized_msg = self.model_inference(route, serialized_msg)
 
         logger.info("Model output received, deserializing.")
-        model_output = self.model_output_deserialize(route, serialized_msg)
+        try:
+            model_output = self.model_output_deserialize(route, serialized_msg)
+        except Exception as e:
+            # The usual cause is a payload/transform mismatch, e.g. the service
+            # answers with a JSON text frame while the route still asks for
+            # msgpack_unpack. Name the received type and point at the model.
+            raise ValueError(
+                f"Failed to deserialize the model output "
+                f"({type(serialized_msg).__name__} received): {e}. "
+                f"Please check the model response and the route's deserial_transform "
+                f"(msgpack_unpack for binary frames, json_unpack for JSON text)."
+            ) from e
 
         logger.info("Model output deserialized, translating to R2C action.")
         actions = self.model_output_to_r2c(observations.id, model_output)
