@@ -8,33 +8,98 @@
 - pause 全停、resume 恢复、finish/quit 回到 IDLE（策略动作恢复执行）；
 - 未声明 ``teleop_to_device`` 段的机器人不订阅 ``teleop/actions``。
 
-使用 AgiBot G01 mock 适配器（tests/conftest.py 注入的 fake a2d_sdk）与
-真实 teleop 配置，避免依赖真机与 GDK。
+使用测试内的最小双臂适配器（记录遥操下发的设备命令并即时生效）与内联
+teleop 配置，不绑定任何具体机器人、真机或厂商 SDK。
 """
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any, Dict, List
 
 import pytest
-import yaml
 from cloudrobo_r2c.common.models import Actions, TeleopFrame
 
-pytestmark = pytest.mark.skipif(
-    TeleopFrame is None, reason="teleop wrapper unavailable"
-)
-
-CONFIG_PATH = (
-    Path(__file__).resolve().parents[1]
-    / "src"
-    / "cloudrobo_r2c"
-    / "config"
-    / "robot_agibot_g01_mock_config.yaml"
-)
+pytestmark = pytest.mark.skipif(TeleopFrame is None, reason="teleop wrapper unavailable")
 
 LEFT_POSE = [0.42, 0.33, 1.07, 0.24, 0.75, -0.57, 0.24]
 RIGHT_POSE = [0.44, -0.33, 1.02, -0.61, -0.19, -0.46, 0.62]
+REST_POSE = [0.3, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+
+# 双臂遥操配置段（与机器人配置文件里的 teleop_to_device 同构）：命令帧只出
+# 会话字段；位姿与夹爪左右分开，未握持的手不产出键。
+TELEOP_CONFIG: Dict[str, Any] = {
+    "translator": {"type": "configurable"},
+    "teleop_to_device": {
+        "mappings": [
+            {
+                "target": "teleop_command",
+                "source": "command",
+                "use_assign_dotted": False,
+                "required": False,
+            },
+            {
+                "target": "left_pose_cmd_ee",
+                "source": "end_effector_poses.left.pose",
+                "use_assign_dotted": False,
+                "required": False,
+            },
+            {
+                "target": "right_pose_cmd_ee",
+                "source": "end_effector_poses.right.pose",
+                "use_assign_dotted": False,
+                "required": False,
+            },
+            {
+                "target": "left_gripper",
+                "source": "end_effector_states.left.position",
+                "use_assign_dotted": False,
+                "required": False,
+            },
+            {
+                "target": "right_gripper",
+                "source": "end_effector_states.right.position",
+                "use_assign_dotted": False,
+                "required": False,
+            },
+        ]
+    },
+}
+
+
+class _FakeDualArmAdapter:
+    """测试用最小双臂适配器：遥操下发的设备命令记录后即时生效。"""
+
+    def __init__(self) -> None:
+        self.pose = [list(REST_POSE), list(REST_POSE)]
+        self.gripper = [0.5, 0.5]
+        self.joint_positions = [0.0] * 14
+        self.sent: List[Dict[str, Any]] = []
+
+    def connect(self) -> None:
+        pass
+
+    def disconnect(self) -> None:
+        pass
+
+    def get_observation(self) -> Dict[str, Any]:
+        return {
+            "joint_positions": list(self.joint_positions),
+            "gripper_positions": list(self.gripper),
+            "ee_poses_data": {
+                "names": ["left", "right"],
+                "pose": [list(pose) for pose in self.pose],
+            },
+        }
+
+    def send_action(self, command) -> None:
+        self.sent.append(dict(command))
+        for side, index in (("left", 0), ("right", 1)):
+            pose = command.get(f"{side}_pose_cmd_ee")
+            if pose is not None:
+                self.pose[index] = list(pose)
+            gripper = command.get(f"{side}_gripper")
+            if gripper is not None:
+                self.gripper[index] = float(gripper)
 
 
 class _FakeTransport:
@@ -47,11 +112,6 @@ class _FakeTransport:
 
     def subscribe(self, topic: str, handler: Any) -> None:
         self.subscriptions.append((topic, handler))
-
-
-def _load_config() -> Dict[str, Any]:
-    assert CONFIG_PATH.exists(), f"missing shipped config: {CONFIG_PATH}"
-    return yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))
 
 
 def _actions_chunk(chunk_size: int = 2) -> Actions:
@@ -81,16 +141,12 @@ def _actions_chunk(chunk_size: int = 2) -> Actions:
 
 def _client(teleop_enabled: bool = True):
     from cloudrobo_r2c.client.session import R2CSession
-    from cloudrobo_r2c.robots.agibot_g01.agibot_g01_mock_adapter import (
-        create_agibot_g01_mock_adapter,
-    )
     from cloudrobo_r2c.sync_client import SyncRobotClient
     from cloudrobo_r2c.translators import ConfigurableDeviceTranslator
 
-    config = _load_config()
-    adapter = create_agibot_g01_mock_adapter(config["hardware"]["config"])
+    adapter = _FakeDualArmAdapter()
     adapter.connect()
-    translator = ConfigurableDeviceTranslator.from_config(config)
+    translator = ConfigurableDeviceTranslator.from_config(TELEOP_CONFIG)
     session = R2CSession(
         transport=_FakeTransport(), client_id="test", project_id="p", device_id="d"
     )
@@ -160,10 +216,9 @@ def test_teleop_action_executes_only_when_running_with_matching_session():
     before = _pose_of(adapter)
     # 未 start：动作帧丢弃
     client._on_teleop_frame(frame)
-    assert adapter.get_observation()["ee_poses_data"]["pose"][0] == pytest.approx(
-        before
-    )
+    assert adapter.get_observation()["ee_poses_data"]["pose"][0] == pytest.approx(before)
     assert client._teleop_dropped_actions == 1
+    assert adapter.sent == []
 
     # start 后同 session_id：执行
     client._on_teleop_frame(
@@ -171,8 +226,8 @@ def test_teleop_action_executes_only_when_running_with_matching_session():
     )
     client._on_teleop_frame(frame)
     assert _pose_of(adapter) == pytest.approx(LEFT_POSE)
-    # 遥操值直传设备，读端反转一次 → 观测 1-0.3
-    assert adapter.get_observation()["gripper_positions"][0] == pytest.approx(0.7)
+    # 遥操触发值直传设备
+    assert adapter.get_observation()["gripper_positions"][0] == pytest.approx(0.3)
 
     # session_id 不匹配：丢弃
     other = TeleopFrame.from_dict(
@@ -185,6 +240,36 @@ def test_teleop_action_executes_only_when_running_with_matching_session():
     client._on_teleop_frame(other)
     assert _pose_of(adapter) == pytest.approx(LEFT_POSE)
     assert client._teleop_dropped_actions == 2
+
+
+def test_teleop_single_side_frame_keeps_other_side():
+    """只握左手：左侧更新，右侧位姿/夹爪与全部关节保持当前值。"""
+    client, adapter, _ = _client()
+    client._on_teleop_frame(
+        TeleopFrame.from_dict({"timestamp": 1, "session_id": "s-1", "start": {}})
+    )
+    before = adapter.get_observation()
+
+    client._on_teleop_frame(
+        TeleopFrame.from_dict(
+            {
+                "timestamp": 2,
+                "session_id": "s-1",
+                "end_effector_poses": {"names": ["left"], "pose": [LEFT_POSE]},
+                "end_effector_states": {"names": ["left"], "position": [0.35]},
+            }
+        )
+    )
+
+    assert adapter.sent == [
+        {"left_pose_cmd_ee": pytest.approx(LEFT_POSE), "left_gripper": pytest.approx(0.35)}
+    ]
+    obs = adapter.get_observation()
+    assert obs["ee_poses_data"]["pose"][0] == pytest.approx(LEFT_POSE)
+    assert obs["gripper_positions"][0] == pytest.approx(0.35)
+    assert obs["ee_poses_data"]["pose"][1] == pytest.approx(before["ee_poses_data"]["pose"][1])
+    assert obs["gripper_positions"][1] == pytest.approx(before["gripper_positions"][1])
+    assert obs["joint_positions"] == pytest.approx(before["joint_positions"])
 
 
 def test_pause_stops_and_finish_returns_to_idle():
