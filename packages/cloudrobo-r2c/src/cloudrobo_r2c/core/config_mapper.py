@@ -1015,6 +1015,9 @@ def _brief_value(value: Any) -> str:
     """Short, shape-aware rendering of one source value for error messages."""
     if isinstance(value, np.ndarray):
         return f"ndarray(shape={value.shape}, dtype={value.dtype})"
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        # Encoded images / raw buffers: never quote their content.
+        return f"{type(value).__name__}(len={len(value)})"
     if isinstance(value, (list, tuple)) and len(value) > 8:
         return f"{type(value).__name__}[{len(value)}] {list(value[:8])}…"
     try:

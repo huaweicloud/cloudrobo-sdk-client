@@ -105,6 +105,17 @@ def test_transform_failure_summarises_an_ndarray_source():
     assert "the source value is ndarray(shape=(3,), dtype=int64)" in str(excinfo.value)
 
 
+def test_transform_failure_never_quotes_a_bytes_source():
+    mapper = _mapper({"target": "x", "source": "a", "slice_start": 0, "slice_end": 1})
+
+    with pytest.raises(ValueError) as excinfo:
+        mapper.map({"a": b"\x00" * 5000})
+
+    message = str(excinfo.value)
+    assert "the source value is bytes(len=5000)" in message
+    assert "\\x00" not in message
+
+
 # ---------------------------------------------------------------------------
 # model_to_r2c: point at the model response
 # ---------------------------------------------------------------------------
