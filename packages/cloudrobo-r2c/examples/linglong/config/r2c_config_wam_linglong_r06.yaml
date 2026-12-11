@@ -44,7 +44,7 @@ routes:
         slice_end: 7
         target_key: "state"
         list_mode: "extend"
-      # ---- state[7] 左夹爪（0..1） -----------------------------------------
+      # ---- state[7] 左夹爪（0..1，r06 服务要求 0..1，服务内部自己做 2g-1）----
       - source_path: "end_effector_states.position"
         slice_start: 0
         slice_end: 1
@@ -56,7 +56,7 @@ routes:
         slice_end: 14
         target_key: "state"
         list_mode: "extend"
-      # ---- state[15] 右夹爪 ------------------------------------------------
+      # ---- state[15] 右夹爪（0..1，同上） -----------------------------------
       - source_path: "end_effector_states.position"
         slice_start: 1
         slice_end: 2
@@ -138,6 +138,63 @@ routes:
         target_key: "rgb.cam_right_wrist"
         transforms: ["jpeg_passthrough", "jpeg_to_base64"]
         required: true
+      # ---- 三路相机内参（观测 extensions.intrinsics_<cam>_<field> 子项）----
+      # 数值子项解码为 ndarray 后 array_to_list，文本子项直接是字符串；
+      # 按点路径组装成 r06 的 calibrations（cam_high/cam_left_wrist/cam_right_wrist）。
+      - source_path: "extensions.intrinsics_cam_high_K"
+        transforms: ["array_to_list"]
+        target_key: "calibrations.cam_high.K"
+        required: true
+      - source_path: "extensions.intrinsics_cam_high_hw"
+        transforms: ["array_to_list"]
+        target_key: "calibrations.cam_high.hw"
+        required: true
+      - source_path: "extensions.intrinsics_cam_high_model"
+        target_key: "calibrations.cam_high.model"
+        required: true
+      - source_path: "extensions.intrinsics_cam_high_distortion"
+        transforms: ["array_to_list"]
+        target_key: "calibrations.cam_high.distortion"
+        required: true
+      - source_path: "extensions.intrinsics_cam_high_provenance"
+        target_key: "calibrations.cam_high.provenance"
+        required: true
+      - source_path: "extensions.intrinsics_cam_left_wrist_K"
+        transforms: ["array_to_list"]
+        target_key: "calibrations.cam_left_wrist.K"
+        required: true
+      - source_path: "extensions.intrinsics_cam_left_wrist_hw"
+        transforms: ["array_to_list"]
+        target_key: "calibrations.cam_left_wrist.hw"
+        required: true
+      - source_path: "extensions.intrinsics_cam_left_wrist_model"
+        target_key: "calibrations.cam_left_wrist.model"
+        required: true
+      - source_path: "extensions.intrinsics_cam_left_wrist_distortion"
+        transforms: ["array_to_list"]
+        target_key: "calibrations.cam_left_wrist.distortion"
+        required: true
+      - source_path: "extensions.intrinsics_cam_left_wrist_provenance"
+        target_key: "calibrations.cam_left_wrist.provenance"
+        required: true
+      - source_path: "extensions.intrinsics_cam_right_wrist_K"
+        transforms: ["array_to_list"]
+        target_key: "calibrations.cam_right_wrist.K"
+        required: true
+      - source_path: "extensions.intrinsics_cam_right_wrist_hw"
+        transforms: ["array_to_list"]
+        target_key: "calibrations.cam_right_wrist.hw"
+        required: true
+      - source_path: "extensions.intrinsics_cam_right_wrist_model"
+        target_key: "calibrations.cam_right_wrist.model"
+        required: true
+      - source_path: "extensions.intrinsics_cam_right_wrist_distortion"
+        transforms: ["array_to_list"]
+        target_key: "calibrations.cam_right_wrist.distortion"
+        required: true
+      - source_path: "extensions.intrinsics_cam_right_wrist_provenance"
+        target_key: "calibrations.cam_right_wrist.provenance"
+        required: true
       # ---- 推理参数（常量；改模式需改配置并重启） ---------------------------
       - source_value: "da3"
         target_key: "depth_mode"
@@ -183,8 +240,9 @@ routes:
         target_key: "joint_states.names"
         required: false
       # ---- 夹爪按名字回填 end_effector_states（机器人端 source_name_ref 取值）----
-      # 第 7、15 列（左/右夹爪 0..1）同时写进 end_effector_states.position，
-      # 并带 names，机器人端按名字而不是 index 取夹爪。
+      # 当前 r06 服务（172.30.77.2:8000）返回的 actions 夹爪已经是 0..1
+      # （服务内部做过 (clip(v,-1,1)+1)/2），这里直接回填、不再转换；
+      # 机器人端下发前再按 0.5 阈值二值化。
       - source_tensor: "actions"
         source_index: [":", 7]
         target_key: "end_effector_states.position"

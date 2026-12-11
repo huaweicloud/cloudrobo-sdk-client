@@ -18,7 +18,7 @@
 schema_version: "v2.1"
 
 runtime:
-  publish_hz: 30.0
+  publish_hz: 16.0
   max_duration_s: 0.0
   dry_run: true                     # 首次联调保持 true，验证后再改 false
   # 心跳自动发布（主 session {pid}/{did}/state/heartbeats）
@@ -174,6 +174,71 @@ device_to_r2c:
     - target_key: "extensions.chassis"
       source_path: "extensions.chassis"
       extension: { dtype: FLOAT32, shape: [3] }
+    # 三路相机内参：按子项上传（每相机 K/hw/model/distortion/provenance 各一个
+    # extension 子项；数值用 FLOAT64/INT32 数组，文本用 STRING），云端再组装成
+    # r06 的 calibrations：cam_high（头部，960x720，inverse_brown_conrady）、
+    # 左右腕（960x540，opencv rational polynomial，按 brown_conrady 8 系数传）。
+    # 来源：linglong camera_intrinsics 归档（设备读取 2026-10-26）。
+    - target_key: "extensions.intrinsics_cam_high_K"
+      source_value: [[581.1247100830078, 0.0, 475.2826614379883], [0.0, 580.4024362564087, 367.768271446228], [0.0, 0.0, 1.0]]
+      extension: { dtype: FLOAT64, shape: [3, 3] }
+      required: false
+    - target_key: "extensions.intrinsics_cam_high_hw"
+      source_value: [720, 960]
+      extension: { dtype: INT32, shape: [2] }
+      required: false
+    - target_key: "extensions.intrinsics_cam_high_model"
+      source_value: 'inverse_brown_conrady'
+      extension: { dtype: STRING, shape: [] }
+      required: false
+    - target_key: "extensions.intrinsics_cam_high_distortion"
+      source_value: [-0.056186676025390625, 0.06077481061220169, -0.0009594509028829634, 0.0006572755519300699, -0.01954442635178566]
+      extension: { dtype: FLOAT64, shape: [5] }
+      required: false
+    - target_key: "extensions.intrinsics_cam_high_provenance"
+      source_value: 'linglong camera_intrinsics archive 2026-10-26 head_rgb 260922302136'
+      extension: { dtype: STRING, shape: [] }
+      required: false
+    - target_key: "extensions.intrinsics_cam_left_wrist_K"
+      source_value: [[505.50669882895, 0.0, 480.25455547565], [0.0, 505.5353514777, 268.05699566265], [0.0, 0.0, 1.0]]
+      extension: { dtype: FLOAT64, shape: [3, 3] }
+      required: false
+    - target_key: "extensions.intrinsics_cam_left_wrist_hw"
+      source_value: [540, 960]
+      extension: { dtype: INT32, shape: [2] }
+      required: false
+    - target_key: "extensions.intrinsics_cam_left_wrist_model"
+      source_value: 'brown_conrady'
+      extension: { dtype: STRING, shape: [] }
+      required: false
+    - target_key: "extensions.intrinsics_cam_left_wrist_distortion"
+      source_value: [2.3067215585, 0.9528580757, 4.57054e-05, -1.23375e-05, 0.0401133077, 2.6998410121, 1.7653735436, 0.2416554916]
+      extension: { dtype: FLOAT64, shape: [8] }
+      required: false
+    - target_key: "extensions.intrinsics_cam_left_wrist_provenance"
+      source_value: 'linglong camera_intrinsics archive 2026-10-26 wrist_left H120UA-I04246106'
+      extension: { dtype: STRING, shape: [] }
+      required: false
+    - target_key: "extensions.intrinsics_cam_right_wrist_K"
+      source_value: [[507.7679719476, 0.0, 479.12325626205], [0.0, 507.7759789987, 267.6885984297], [0.0, 0.0, 1.0]]
+      extension: { dtype: FLOAT64, shape: [3, 3] }
+      required: false
+    - target_key: "extensions.intrinsics_cam_right_wrist_hw"
+      source_value: [540, 960]
+      extension: { dtype: INT32, shape: [2] }
+      required: false
+    - target_key: "extensions.intrinsics_cam_right_wrist_model"
+      source_value: 'brown_conrady'
+      extension: { dtype: STRING, shape: [] }
+      required: false
+    - target_key: "extensions.intrinsics_cam_right_wrist_distortion"
+      source_value: [1.8654543965, 0.5939576422, 7.78683e-05, 5.7787e-06, 0.0180443821, 2.2614625445, 1.2262805512, 0.1282379322]
+      extension: { dtype: FLOAT64, shape: [8] }
+      required: false
+    - target_key: "extensions.intrinsics_cam_right_wrist_provenance"
+      source_value: 'linglong camera_intrinsics archive 2026-10-26 wrist_right H120UA-I04246138'
+      extension: { dtype: STRING, shape: [] }
+      required: false
 
     # ── 相机图像（随观测上行）──────────────────────────────────────
     # adapter 的 images：head/left/right 为 BGR ndarray，经 ndarray_to_jpeg
@@ -230,14 +295,26 @@ r2c_to_device:
     - target: "waist_eef"
       source: "end_effector_poses.waist_ee.pose"
       required: false
-    # 夹爪 0~1（0 闭合、1 张开）
+    # 左右臂 xyz+四元数（7 维 x,y,z,qx,qy,qz,qw）位姿目标。与 6 维 xyzrpy
+    # 分时控制：两者都能下发，但同一动作里不能同时出现（适配器会拒绝）。
+    - target: "left_eef_quat"
+      source: "end_effector_poses.left_ee_quat.pose"
+      required: false
+    - target: "right_eef_quat"
+      source: "end_effector_poses.right_ee_quat.pose"
+      required: false
+    # 夹爪：云端把模型输出 (-1..1) 转回 0..1 后按名字回填；下发前按 0.5 二值化
     - target: "left_gripper"
       source: "end_effector_states.position"
       source_name_ref: "left_gripper"
+      transforms:
+        - threshold_binary: {threshold: 0.5, high: 1.0, low: 0.0}
       required: false
     - target: "right_gripper"
       source: "end_effector_states.position"
       source_name_ref: "right_gripper"
+      transforms:
+        - threshold_binary: {threshold: 0.5, high: 1.0, low: 0.0}
       required: false
     # 底盘期望速度 [vx(m/s), w(rad/s)]：R2C 标准动作无底盘字段，走
     # extensions 通道——云端 payload 携带
