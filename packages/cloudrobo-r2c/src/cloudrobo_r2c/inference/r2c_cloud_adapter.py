@@ -337,6 +337,22 @@ def _is_route_schema(schema_version: str) -> bool:
     return schema_version in legacy_single_route_versions or schema_version in route_versions
 
 
+# Exit status used when a second Ctrl+C abandons the graceful shutdown: the
+# conventional status of a SIGINT termination (128 + 2).
+_FORCED_EXIT_CODE = 130
+
+
+def _force_exit() -> None:
+    """Exit the process at once, skipping the remaining graceful shutdown.
+
+    ``os._exit`` ends the process even when transport background threads are
+    still alive, which is exactly what a second Ctrl+C asks for. Handlers are
+    shut down first so the log line announcing the forced exit is flushed.
+    """
+    logging.shutdown()
+    os._exit(_FORCED_EXIT_CODE)
+
+
 def _drain_observation_queue(
     obs_queue: "queue.Queue[Observations]",
     adapter: R2CCloudAdapter,
@@ -350,10 +366,17 @@ def _drain_observation_queue(
     ``max_run_time`` is measured from loop start. Both are checked before each
     observation is taken, so an idle adapter still stops once the time limit
     expires.
+
+    Ctrl+C is graceful wherever it lands. While waiting on the queue or while
+    processing an observation, the interrupt breaks the loop and the adapter
+    and session are closed (letting ``KeyboardInterrupt`` escape here would
+    skip the close and leave the process hanging on its background threads).
+    A second Ctrl+C during that shutdown abandons it and force-exits.
     """
     condition = stop_condition or StopCondition()
     started = time.monotonic() if started is None else started
     processed = 0
+    interrupted = False
     logger.info("Adapter running. Press Ctrl+C to stop. Stop condition: %s", condition.describe())
     while True:
         reason = condition.stop_reason(processed, started)
@@ -365,10 +388,15 @@ def _drain_observation_queue(
         except queue.Empty:
             logger.warning("Still waiting for observation.")
             continue
+        except KeyboardInterrupt:
+            logger.warning("KeyboardInterrupt while waiting for observation.")
+            interrupted = True
+            break
         processed += 1
         try:
             adapter.on_observations_routed(observations)
         except KeyboardInterrupt:
+            interrupted = True
             break
         except Exception as exc:
             logger.exception(
@@ -376,9 +404,20 @@ def _drain_observation_queue(
                 observations.id,
                 exc,
             )
-    logger.info("Stopping adapter...")
-    adapter.close()
-    session.close()
+    # Graceful shutdown. A Ctrl+C that lands anywhere inside it gives up on
+    # the cleanup and exits at once.
+    try:
+        if interrupted:
+            logger.warning(
+                "Stopping adapter (Ctrl+C received; press Ctrl+C again to force quit)..."
+            )
+        else:
+            logger.info("Stopping adapter...")
+        adapter.close()
+        session.close()
+    except KeyboardInterrupt:
+        logger.warning("KeyboardInterrupt during shutdown, forcing exit.")
+        _force_exit()
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:

@@ -1,4 +1,4 @@
-"""Unit tests for the json_loads and threshold_binary value transformers."""
+"""Unit tests for the json_loads and threshold_binary value transformers and the JSON payload codec."""
 
 from __future__ import annotations
 
@@ -17,6 +17,8 @@ sys.meta_path = [f for f in sys.meta_path if "editable" not in type(f).__name__.
 from cloudrobo_r2c.core.transformers import (  # noqa: E402
     JsonLoadsTransformer,
     ThresholdBinaryTransformer,
+    json_pack,
+    json_unpack,
 )
 
 
@@ -29,6 +31,25 @@ def test_json_loads_parses_string_and_bytes():
 def test_json_loads_rejects_non_string():
     with pytest.raises(TypeError, match="json_loads"):
         JsonLoadsTransformer().transform({"a": 1})
+
+
+def test_json_pack_returns_json_text_not_bytes():
+    """json_pack 输出 JSON 文本（str）：走 WebSocket 文本帧，json_unpack 直接可解。"""
+    packed = json_pack({"q": [1, 2], "name": "左臂"})
+
+    assert isinstance(packed, str)
+    assert json_unpack(packed) == {"q": [1, 2], "name": "左臂"}
+
+
+def test_json_pack_keeps_numpy_awareness_as_text():
+    packed = json_pack({"qpos": np.array([1.5, 2.5], dtype=np.float32), "gain": np.float64(0.5)})
+
+    back = json_unpack(packed)
+    assert isinstance(back["qpos"], np.ndarray)
+    assert back["qpos"].dtype == np.float32
+    assert back["qpos"].tolist() == [1.5, 2.5]
+    assert isinstance(back["gain"], np.float64)
+    assert float(back["gain"]) == 0.5
 
 
 def test_threshold_binary_scalar():
