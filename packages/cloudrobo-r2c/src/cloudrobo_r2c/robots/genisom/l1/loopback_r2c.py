@@ -1086,7 +1086,7 @@ def run_loopback(
             session.subscribe_observations(inbox.put, decode_images=False)
             process = subprocess.Popen(
                 [
-                    sys.executable,
+                    os.path.realpath(sys.executable),
                     str(Path(__file__).resolve()),
                     "--edge",
                     endpoint,
@@ -1099,6 +1099,8 @@ def run_loopback(
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
                 start_new_session=True,
+                shell=False,
+                close_fds=True,
             )
 
             def report_exit() -> None:
