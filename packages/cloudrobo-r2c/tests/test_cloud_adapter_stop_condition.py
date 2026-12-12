@@ -80,7 +80,7 @@ def _queue_with(count: int) -> "queue.Queue":
 def test_from_cli_parses_both_keys():
     condition = StopCondition.from_cli('{"max_iter_num": 5, "max_run_time": 10}')
     assert condition.max_iter_num == 5
-    assert condition.max_run_time == 10.0
+    assert condition.max_run_time == pytest.approx(10.0)
     assert condition.describe() == "max_iter_num=5, max_run_time=10.0s"
 
 
@@ -178,4 +178,4 @@ def test_wait_timeout_is_bounded_by_remaining_time():
     started = time.monotonic() - 9.95
     condition = StopCondition(max_run_time=10)
     assert condition.wait_timeout(started) == pytest.approx(0.05, abs=0.02)
-    assert StopCondition().wait_timeout(time.monotonic()) == 1.0
+    assert StopCondition().wait_timeout(time.monotonic()) == pytest.approx(1.0)
