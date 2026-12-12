@@ -227,7 +227,7 @@ def read_status(observation: Observations, backend: str) -> dict:
     if extension is None or extension.dtype != "STRING":
         raise RuntimeError(f"Observation is missing the STRING extension {STATUS_FIELD}")
     status = json.loads(extension.to_string())
-    if not isinstance(status, dict) or type(status.get("armed")) is not bool:
+    if not isinstance(status, dict) or not isinstance(status.get("armed"), bool):
         raise RuntimeError(f"Invalid armed state in {STATUS_FIELD}")
     if status.get("backend") != backend:
         raise RuntimeError(f"Expected {backend} telemetry in {STATUS_FIELD}")
@@ -238,7 +238,7 @@ def check_vector(value, size: int, field: str) -> tuple[float, ...]:
     if (
         not isinstance(value, list)
         or len(value) != size
-        or not all(type(item) in (int, float) and math.isfinite(item) for item in value)
+        or not all(isinstance(item, (int, float)) and math.isfinite(item) for item in value)
     ):
         raise RuntimeError(f"Expected {size} finite numbers in {field}")
     return tuple(value)
@@ -451,7 +451,7 @@ def jog_status(observation: Observations, allowed_modes: set[int] | None = None)
     if status.get("connected") is not True or status.get("allow_motion") is not True:
         raise RuntimeError("Native jog requires connected and motion-enabled feedback")
     mode = status.get("control_mode")
-    if allowed_modes is not None and (type(mode) is not int or mode not in allowed_modes):
+    if allowed_modes is not None and (not isinstance(mode, int) or isinstance(mode, bool) or mode not in allowed_modes):
         label = "INIT (7)" if mode == 7 else repr(mode)
         raise RuntimeError(
             f"Control mode {label} does not permit a native jog; use the OEM controls first"
@@ -1303,7 +1303,7 @@ def main() -> None:
             confirm_standing_in_terminal()
     except KeyboardInterrupt:
         parser.exit(130, "R2C loopback interrupted; edge shutdown requested\n")
-    except (TimeoutError, RuntimeError, OSError, ValueError) as error:
+    except (RuntimeError, OSError, ValueError) as error:  # TimeoutError ⊆ OSError
         parser.exit(1, f"R2C loopback aborted: {error}\n")
 
 
