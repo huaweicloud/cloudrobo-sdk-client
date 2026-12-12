@@ -763,10 +763,12 @@ class LingLoongHardwareAdapter(IRobotHardwareAdapter):
         if not bool(depth_cfg.get("enabled", False)):
             return
         port = int(depth_cfg.get("port", 16002))
+        # 默认只接收本机深度桥（127.0.0.1）；跨机部署时用 depth.bind=0.0.0.0 显式放开。
+        bind_addr = str(depth_cfg.get("bind", "127.0.0.1") or "127.0.0.1")
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 << 20)
-            sock.bind(("0.0.0.0", port))
+            sock.bind((bind_addr, port))
             sock.settimeout(0.5)
             self._depth_sock = sock
             self._depth_stop.clear()
