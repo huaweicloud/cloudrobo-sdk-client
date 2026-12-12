@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""灵龙-H（LingLong-H）cloud adapter 示例。
+"""灵龙-H（LingLoong-H）cloud adapter 示例。
 
 充当**云端**：通过 R2C SDK 订阅机器人侧 Observations，每收到一帧就用
 **round-robin** 方式回发一条**预制安全动作** Action，用于在没有真实
@@ -32,7 +32,7 @@ chassis 模式（底盘速度演示）:
     可回读底盘实际 [vx, w, battery]。
 
 用法：
-    python examples/linglong/cloud_adapter.py [--control-mode joint] \
+    python examples/lingloong/cloud_adapter.py [--control-mode joint] \
         [--chunk-size 60] [--chassis-vx 0.0] [--chassis-w 0.0]
 """
 
@@ -58,10 +58,10 @@ except ImportError:  # pragma: no cover - 仅直接脚本运行时触发
 
 logger = logging.getLogger(__name__)
 
-ADAPTER_NAME = "LingLongCloudAdapter"
+ADAPTER_NAME = "LingLoongCloudAdapter"
 DEFAULT_PROJECT_ID = "r2c"
 DEFAULT_DEVICE_ID = "local"
-DEFAULT_CLIENT_ID = "linglong-cloud-adapter"
+DEFAULT_CLIENT_ID = "lingloong-cloud-adapter"
 
 MODE_JOINT = "joint"
 MODE_CARTESIAN = "cartesian"
@@ -92,7 +92,7 @@ N_WAIST_JOINTS = 4
 N_HEAD_JOINTS = 2
 N_JOINTS = 2 * N_ARM_JOINTS + N_WAIST_JOINTS + N_HEAD_JOINTS   # 20
 
-LINGLONG_JOINT_NAMES: List[str] = (
+LINGLOONG_JOINT_NAMES: List[str] = (
     [f"left_arm_j{i + 1}" for i in range(N_ARM_JOINTS)]
     + [f"right_arm_j{i + 1}" for i in range(N_ARM_JOINTS)]
     + [f"waist_j{i + 1}" for i in range(N_WAIST_JOINTS)]
@@ -180,7 +180,7 @@ def build_joint_action(
         "timestamp": now_ms,
         "chunk_size": chunk_size,
         "joint_states": {
-            "names": list(joint_names) or list(LINGLONG_JOINT_NAMES),
+            "names": list(joint_names) or list(LINGLOONG_JOINT_NAMES),
             "position": [arm] * chunk_size,
             "velocity": [[0.0] * N_JOINTS] * chunk_size,
             "torque": [[0.0] * N_JOINTS] * chunk_size,
@@ -350,7 +350,7 @@ def build_seq6_joint_action(
         "timestamp": now_ms,
         "chunk_size": chunk_size,
         "joint_states": {
-            "names": list(joint_names) or list(LINGLONG_JOINT_NAMES),
+            "names": list(joint_names) or list(LINGLOONG_JOINT_NAMES),
             "position": [joints] * chunk_size,
             "velocity": [[0.0] * len(joints)] * chunk_size,
             "torque": [[0.0] * len(joints)] * chunk_size,
@@ -423,7 +423,7 @@ def load_home_pose(robot_config_path: str, expect: int = N_JOINTS) -> List[float
     return values
 
 
-def run_linglong_cloud_adapter(args: argparse.Namespace) -> None:
+def run_lingloong_cloud_adapter(args: argparse.Namespace) -> None:
     """订阅观测，round-robin 回发预制动作（观测驱动，无定时器）。"""
     from cloudrobo_r2c import ClientConfig, R2CClient
 
@@ -630,7 +630,7 @@ def run_linglong_cloud_adapter(args: argparse.Namespace) -> None:
                 except Exception:
                     joint_names = []
                 if len(joint_names) != N_JOINTS:
-                    joint_names = list(LINGLONG_JOINT_NAMES)
+                    joint_names = list(LINGLOONG_JOINT_NAMES)
                 action = build_seq6_joint_action(
                     now_ms=now_ms,
                     joint_names=joint_names,
@@ -660,7 +660,7 @@ def run_linglong_cloud_adapter(args: argparse.Namespace) -> None:
             except Exception:
                 joint_names = []
             if len(joint_names) != N_JOINTS:
-                joint_names = list(LINGLONG_JOINT_NAMES)
+                joint_names = list(LINGLOONG_JOINT_NAMES)
             action = build_joint_action(
                 now_ms=now_ms,
                 joint_names=joint_names,
@@ -721,7 +721,7 @@ def run_linglong_cloud_adapter(args: argparse.Namespace) -> None:
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = build_parser(
-        description="LingLong-H cloud adapter: round-robin safe actions "
+        description="LingLoong-H cloud adapter: round-robin safe actions "
         "(joint / cartesian / chassis)",
         default_project_id=DEFAULT_PROJECT_ID,
         default_device_id=DEFAULT_DEVICE_ID,
@@ -794,7 +794,7 @@ def main() -> None:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     args = parse_args()
-    run_linglong_cloud_adapter(args)
+    run_lingloong_cloud_adapter(args)
 
 
 if __name__ == "__main__":

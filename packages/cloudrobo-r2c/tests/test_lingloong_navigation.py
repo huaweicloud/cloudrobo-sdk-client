@@ -1,4 +1,4 @@
-"""Tests for the LingLong SEER station-navigation integration."""
+"""Tests for the LingLoong SEER station-navigation integration."""
 
 from __future__ import annotations
 
@@ -9,9 +9,9 @@ from typing import Any, Dict, List, Optional
 
 import pytest
 
-LINGLONG_ROOT = Path(__file__).resolve().parents[1] / "examples" / "linglong" / "robot"
-if str(LINGLONG_ROOT) not in sys.path:
-    sys.path.insert(0, str(LINGLONG_ROOT))
+LINGLOONG_ROOT = Path(__file__).resolve().parents[1] / "examples" / "lingloong" / "robot"
+if str(LINGLOONG_ROOT) not in sys.path:
+    sys.path.insert(0, str(LINGLOONG_ROOT))
 
 import seer_nav  # noqa: E402
 from seer_nav import SeerError, SeerNavClient  # noqa: E402
@@ -226,9 +226,9 @@ def test_teleop_cancel_waits_for_stop_and_claims_owner() -> None:
 
 
 def test_adapter_forwards_nav_and_teleop_start() -> None:
-    import linglong_adapter as adapter
+    import lingloong_adapter as adapter
 
-    robot = adapter.LingLongHardwareAdapter(
+    robot = adapter.LingLoongHardwareAdapter(
         {"nav": {"enabled": True, "execute": False}}, ""
     )
 
@@ -261,9 +261,9 @@ def test_adapter_forwards_nav_and_teleop_start() -> None:
 
 
 def test_adapter_rejects_teleop_start_when_cancel_fails() -> None:
-    import linglong_adapter as adapter
+    import lingloong_adapter as adapter
 
-    robot = adapter.LingLongHardwareAdapter(
+    robot = adapter.LingLoongHardwareAdapter(
         {"nav": {"enabled": True, "execute": False}}, ""
     )
 
@@ -277,9 +277,9 @@ def test_adapter_rejects_teleop_start_when_cancel_fails() -> None:
 
 
 def test_adapter_forwards_route_and_command() -> None:
-    import linglong_adapter as adapter
+    import lingloong_adapter as adapter
 
-    robot = adapter.LingLongHardwareAdapter(
+    robot = adapter.LingLoongHardwareAdapter(
         {"nav": {"enabled": True, "execute": False}}, ""
     )
 
@@ -353,9 +353,9 @@ def test_snapshot_converts_to_navigation_state() -> None:
 
 
 def test_navigation_state_collector_accepts_tick() -> None:
-    import linglong_adapter as adapter
+    import lingloong_adapter as adapter
 
-    robot = adapter.LingLongHardwareAdapter(
+    robot = adapter.LingLoongHardwareAdapter(
         {"nav": {"enabled": True, "execute": False}}, ""
     )
 
