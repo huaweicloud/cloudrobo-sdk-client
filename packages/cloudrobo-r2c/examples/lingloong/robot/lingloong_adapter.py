@@ -764,15 +764,21 @@ class LingLoongHardwareAdapter(IRobotHardwareAdapter):
             return
         port = int(depth_cfg.get("port", 16002))
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 << 20)
-        sock.bind(("0.0.0.0", port))
-        sock.settimeout(0.5)
-        self._depth_sock = sock
-        self._depth_stop.clear()
-        self._depth_thread = threading.Thread(
-            target=self._depth_loop, name="lingloong-depth", daemon=True
-        )
-        self._depth_thread.start()
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 << 20)
+            sock.bind(("0.0.0.0", port))
+            sock.settimeout(0.5)
+            self._depth_sock = sock
+            self._depth_stop.clear()
+            self._depth_thread = threading.Thread(
+                target=self._depth_loop, name="lingloong-depth", daemon=True
+            )
+            self._depth_thread.start()
+        except Exception:
+            # 申请阶段失败：立即释放 socket，与 _stop_depth_receiver 成对
+            self._depth_sock = None
+            sock.close()
+            raise
         logger.info("lingloong depth receiver started (udp :%d)", port)
 
     def _stop_depth_receiver(self) -> None:
@@ -785,7 +791,7 @@ class LingLoongHardwareAdapter(IRobotHardwareAdapter):
             try:
                 sock.close()
             except OSError:
-                pass
+                logger.warning("lingloong depth socket close failed", exc_info=True)
         self._depth_parts.clear()
 
     def _depth_loop(self) -> None:

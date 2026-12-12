@@ -82,12 +82,12 @@ CHUNK_SIZE = 60                     # 30Hz × 2s（publish_hz × 2）
 # 关节 A → 关节 B → 关节 C → 末端 C → 末端 B → 末端 A →
 # 末端 A → 末端 B → 末端 C → 关节 C → 关节 B → 关节 A → 循环。
 # B = 观测到的当前位姿（首次观测快照）；A = B + Δ；C = B − Δ。
-SEQ6_STEPS: List[tuple] = (
+SEQ6_STEPS: List[tuple] = [
     ("joint", +1), ("joint", 0), ("joint", -1),
     ("eef", -1), ("eef", 0), ("eef", +1),
     ("eef", +1), ("eef", 0), ("eef", -1),
     ("joint", -1), ("joint", 0), ("joint", +1),
-)
+]
 SEQ6_JOINT_DELTA_RAD = 0.1          # 关节偏移 ±0.1 rad（约 5.7°）
 SEQ6_EEF_POS_DELTA_M = 0.02         # 末端位置偏移 ±2cm
 SEQ6_EEF_RPY_DELTA_RAD = 0.03       # 末端姿态偏移 ±0.03 rad
