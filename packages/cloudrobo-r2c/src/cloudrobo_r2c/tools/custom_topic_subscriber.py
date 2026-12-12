@@ -32,7 +32,7 @@ import argparse
 import json
 import logging
 import threading
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from cloudrobo_r2c import ClientConfig, R2CClient
 from cloudrobo_r2c.client.topic_resolver import TopicResolver

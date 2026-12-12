@@ -9,6 +9,7 @@ from typing import (
     Any,
     Dict,
     Mapping,
+    Optional,
     Protocol,
     Union,
     runtime_checkable,
