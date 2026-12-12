@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import select
 import subprocess
 import sys
@@ -12,6 +14,26 @@ from typing import Any
 JOINT_NAMES = [
     f"{leg}_{joint}" for leg in ("fl", "fr", "rl", "rr") for joint in ("abad", "hip", "knee")
 ]
+
+# 传给本机辅助进程的主机名/IP 只允许这些字符；不能以 '-' 开头，避免配置值被
+# 当成额外命令行选项（参数注入）。长度上限取主机名规范值。
+_HOST_PATTERN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._:-]{0,251}[A-Za-z0-9])?")
+
+
+def _checked_host(host: Any) -> str:
+    """Validate the helper host argument before it becomes a child-process argv item."""
+    value = str(host).strip()
+    if not _HOST_PATTERN.fullmatch(value):
+        raise ValueError(f"Invalid native helper host: {host!r}")
+    return value
+
+
+def _checked_port(port: Any, field: str) -> str:
+    """Validate a TCP/UDP port before it becomes a child-process argv item."""
+    value = int(port)
+    if not 1 <= value <= 65535:
+        raise ValueError(f"Invalid native helper {field}: {port!r}")
+    return str(value)
 
 
 class NativeBackend:
@@ -25,15 +47,15 @@ class NativeBackend:
         allow_full_input: bool,
     ) -> None:
         self.argv = [
-            sys.executable,
+            os.path.realpath(sys.executable),
             "-m",
             "cloudrobo_r2c.robots.genisom.l1.udp_backend",
             "--host",
-            host,
+            _checked_host(host),
             "--send-port",
-            str(send_port),
+            _checked_port(send_port, "send_port"),
             "--recv-port",
-            str(recv_port),
+            _checked_port(recv_port, "recv_port"),
         ]
         if allow_motion:
             self.argv.append("--allow-motion")
@@ -45,11 +67,16 @@ class NativeBackend:
         self.request_id = 0
 
     def start(self) -> None:
+        # 参数以列表形式传给子进程，不经 shell 解析；显式关闭 shell 复用多余 fd，
+        # 解释器路径已在 argv[0] 取 realpath，argv 其余元素均经校验/内部生成，
+        # 因此不存在命令注入面（安全扫描要求显式声明这些约束）。
         self.process = subprocess.Popen(
             self.argv,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             start_new_session=True,
+            shell=False,
+            close_fds=True,
         )
 
     def request(self, op: str, **fields: Any) -> dict[str, Any]:

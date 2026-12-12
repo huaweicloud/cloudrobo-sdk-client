@@ -7,12 +7,15 @@ FRAME_CHUNK / DONE), so the R2C adapter can pull camera frames through the
 SDK without installing rclpy inside its own virtualenv.
 
 - Subscribes: /camera/head|left|right/image_raw/compressed (CompressedImage)
-- Serves: UDP 0.0.0.0:16001; on REQUEST sends JPEG chunks for cam_id 0/1/2 + DONE
+- Serves: UDP 127.0.0.1:16001 (loopback by default; pass --bind 0.0.0.0 to serve other hosts);
+  on REQUEST sends JPEG chunks for cam_id 0/1/2 + DONE
 - Run with the system python3 (which has rclpy):
     source /opt/ros/humble/setup.bash && python3 lcam_ros2_bridge.py 16001
+    # 仅当 R2C 适配器在另一台机器上拉流时才需要：--bind 0.0.0.0
 """
 from __future__ import annotations
 
+import argparse
 import socket
 import struct
 import sys
@@ -23,6 +26,9 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CompressedImage
+
+# 默认只监听回环：相机帧不含鉴权，跨机拉流需显式 --bind 0.0.0.0。
+DEFAULT_BIND_ADDRESS = "127.0.0.1"
 
 MAGIC = b"LCAM"
 VERSION = 1
@@ -66,19 +72,19 @@ class CamNode(Node):
         return _cb
 
 
-def serve_udp(port: int) -> None:
+def serve_udp(port: int, bind: str = DEFAULT_BIND_ADDRESS) -> None:
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        _serve_udp(sock, port)
+        _serve_udp(sock, port, bind)
     finally:
         sock.close()
 
 
-def _serve_udp(sock: socket.socket, port: int) -> None:
+def _serve_udp(sock: socket.socket, port: int, bind: str = DEFAULT_BIND_ADDRESS) -> None:
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8 << 20)
-    sock.bind(("0.0.0.0", port))
-    print(f"[lcam-bridge] udp listening on :{port}", flush=True)
+    sock.bind((bind, port))
+    print(f"[lcam-bridge] udp listening on {bind}:{port}", flush=True)
     while True:
         try:
             data, addr = sock.recvfrom(2048)
@@ -109,13 +115,26 @@ def _serve_udp(sock: socket.socket, port: int) -> None:
 
 
 def main() -> int:
-    port = int(sys.argv[1]) if len(sys.argv) > 1 else 16001
+    parser = argparse.ArgumentParser(description="ROS2 CompressedImage -> LCAM UDP bridge")
+    parser.add_argument("port", nargs="?", type=int, default=16001)
+    parser.add_argument(
+        "--bind",
+        default=DEFAULT_BIND_ADDRESS,
+        help=(
+            "UDP bind address; defaults to loopback so only local clients can pull frames. "
+            "Use 0.0.0.0 only when the SDK client runs on another host."
+        ),
+    )
+    args = parser.parse_args()
+    port = args.port
     rclpy.init()
     try:
         node = CamNode()
         try:
             threading.Thread(target=rclpy.spin, args=(node,), daemon=True).start()
-            threading.Thread(target=serve_udp, args=(port,), daemon=True).start()
+            threading.Thread(
+                target=serve_udp, args=(port, args.bind), daemon=True
+            ).start()
             print("[lcam-bridge] running", flush=True)
             try:
                 while rclpy.ok():

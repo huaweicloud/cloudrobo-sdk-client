@@ -199,6 +199,10 @@ python examples/lingloong/cloud_adapter.py --control-mode nav --nav-route LM4,LM
   `lcam-bridge` 常驻；适配器 venv 无需安装 rclpy。`camera_streaming` 段的
   `camera_device_map` / `camera_source_map` 用 front/left_wrist/right_wrist，
   `camera_overrides` 按 head 960x720、left/right 960x540 配置。
+  **监听地址**：`lcam_ros2_bridge.py` 默认只绑定回环 `127.0.0.1`（相机帧无鉴权，
+  默认不外露）。若 bridge 与适配器不在同一台机器（例如 bridge 在
+  `192.168.1.12`、适配器在本体），需显式 `--bind 0.0.0.0`，并把
+  `hardware.config.cameras.host` 指到 bridge 的地址。
 - **观测图像与深度**：`get_observation` 把三路彩色帧以顶层键 `head/left/right`
   并入观测，`device_to_r2c` 的 `images.color.*` 规则经 `ndarray_to_jpeg` 编码；
   头部深度由 `tools/depth_ros2_bridge.py`（系统 python3 + rclpy）订阅
@@ -206,6 +210,8 @@ python examples/lingloong/cloud_adapter.py --control-mode nav --nav-route LM4,LM
   `hardware.config.depth.port`（默认 16002），适配器重组为 `uint16 ndarray`
   写入 `depth_head`，经 `ndarray_to_png` 编码为 16 位 PNG 写入
   `images.depth.head`。实测观测约 720KB/帧（彩色 3 路 + 深度）。
+  适配器侧深度接收默认只绑定 `127.0.0.1`（`hardware.config.depth.bind`），
+  深度桥与适配器需同机；跨机时把 `depth.bind` 设为 `0.0.0.0`。
 - **能力周期重发**：`camera_streaming.capability_republish_interval_s`（默认 30s）
   让 `device/camera_capability` 定期重发——转发链路没有 retained 语义，云端订阅
   若晚于首次上报建立，只能靠后续重发拿到相机列表（云端 cameras 为空时优先
