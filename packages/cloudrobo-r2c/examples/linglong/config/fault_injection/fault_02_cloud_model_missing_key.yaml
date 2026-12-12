@@ -8,9 +8,10 @@
 #   model_to_r2c 第一条规则的 source_tensor 由 "actions" 改为 "action"。
 #
 # 预期日志：
-#   每帧推理后（required 字段缺失，进入映射前即报出）：
+#   每帧推理后（required 字段缺失，进入映射前即报出；末尾给出模型返回当前层级的 key）：
 #   KeyError: 'R2C action incomplete. Not ready: action (action). Please check the model
-#   response (it may not carry these fields) and the model_to_r2c rules'
+#   response (it may not carry these fields) and the model_to_r2c rules. action for target
+#   'joint_states.position': the model output keys are ['actions']'
 #
 # 运行：
 #   python packages/cloudrobo-r2c/src/cloudrobo_r2c/inference/r2c_cloud_adapter.py \

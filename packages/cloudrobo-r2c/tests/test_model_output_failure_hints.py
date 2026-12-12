@@ -130,6 +130,26 @@ def test_incomplete_action_fields_ask_to_check_the_model_response():
     message = str(excinfo.value)
     assert "R2C action incomplete" in message
     assert "Please check the model response" in message
+    # 缺字段也给出模型返回当前层级（此处为顶层）的 key
+    assert (
+        "actions for target 'joint_states.position': "
+        "the model output keys are ['observation']" in message
+    )
+
+
+def test_incomplete_dotted_field_reports_keys_at_the_level_that_stops():
+    translator = _model_to_r2c(
+        [{"target": "joint_states.position", "source": "state.actions.wrong"}]
+    )
+
+    with pytest.raises(KeyError) as excinfo:
+        translator.model_output_to_r2c({"state": {"joints": [0.1]}, "info": "r06"})
+
+    message = str(excinfo.value)
+    # 当前层级 = 点路径停止的那一层（state），不只给顶层 key
+    assert "breaks at 'state'" in message
+    assert "whose keys are ['joints']" in message
+    assert "the model output keys are ['state', 'info']" in message
 
 
 def test_rule_failure_keeps_rule_reason_value_and_asks_to_check_the_model():
