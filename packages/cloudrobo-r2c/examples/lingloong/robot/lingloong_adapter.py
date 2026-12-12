@@ -500,12 +500,33 @@ class LingLoongHardwareAdapter(IRobotHardwareAdapter):
                 self._nav.start()
             self._ensure_depth_receiver()
         except Exception:
-            # 连接半途失败：释放已打开的 socket，避免泄漏
-            try:
-                robot.close()
-            except Exception:
-                pass
-            self._robot = None
+            # 连接半途失败：按 disconnect 的顺序释放已获取的资源（robot/导航/相机/深度/模式管理），
+            # 保证资源申请与释放在异常路径上同样成对。
+            robot, self._robot = self._robot, None
+            if self._nav is not None:
+                try:
+                    self._nav.stop()
+                except Exception:
+                    logger.warning(
+                        "seer navigation stop failed during connect cleanup", exc_info=True
+                    )
+            self._stop_depth_receiver()
+            self._stop_camera_client()
+            mgr, self._mode_mgr = self._mode_mgr, None
+            if mgr is not None:
+                try:
+                    mgr.close()
+                except Exception:
+                    logger.warning(
+                        "mode manager close failed during connect cleanup", exc_info=True
+                    )
+            if robot is not None:
+                try:
+                    robot.close()
+                except Exception:
+                    logger.warning(
+                        "lingloong robot close failed during connect cleanup", exc_info=True
+                    )
             raise
         self._connected = True
         logger.info("lingloong robot connected (ctrl=%s)", robot.peer())
@@ -535,7 +556,7 @@ class LingLoongHardwareAdapter(IRobotHardwareAdapter):
             try:
                 mgr.close()
             except Exception:
-                pass
+                logger.warning("mode manager close failed on disconnect", exc_info=True)
         if self._connected or self.mock_enabled:
             logger.info("lingloong adapter disconnected (mock=%s)", self.mock_enabled)
         self._connected = False
@@ -551,7 +572,7 @@ class LingLoongHardwareAdapter(IRobotHardwareAdapter):
         chassis_vel = [float(sens.base_vel[0]), float(sens.base_vel[1])]
         battery = float(sens.battery_level)
         # NaN 电量（底盘链路未回包）置 -1，避免 FLOAT32 扩展打包失败
-        if battery != battery:
+        if math.isnan(battery):
             battery = -1.0
         obs: Dict[str, Any] = {
             "joint_states": {

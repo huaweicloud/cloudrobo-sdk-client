@@ -68,6 +68,13 @@ class CamNode(Node):
 
 def serve_udp(port: int) -> None:
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        _serve_udp(sock, port)
+    finally:
+        sock.close()
+
+
+def _serve_udp(sock: socket.socket, port: int) -> None:
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8 << 20)
     sock.bind(("0.0.0.0", port))
@@ -104,23 +111,27 @@ def serve_udp(port: int) -> None:
 def main() -> int:
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 16001
     rclpy.init()
-    node = CamNode()
-    threading.Thread(target=rclpy.spin, args=(node,), daemon=True).start()
-    threading.Thread(target=serve_udp, args=(port,), daemon=True).start()
-    print("[lcam-bridge] running", flush=True)
     try:
-        while rclpy.ok():
-            time.sleep(5)
-            with LOCK:
-                print(
-                    f"[lcam-bridge] frames={STATS['frames']} requests={STATS['requests']} "
-                    f"served={STATS['served']}",
-                    flush=True,
-                )
-    except KeyboardInterrupt:
-        pass
+        node = CamNode()
+        try:
+            threading.Thread(target=rclpy.spin, args=(node,), daemon=True).start()
+            threading.Thread(target=serve_udp, args=(port,), daemon=True).start()
+            print("[lcam-bridge] running", flush=True)
+            try:
+                while rclpy.ok():
+                    time.sleep(5)
+                    with LOCK:
+                        print(
+                            f"[lcam-bridge] frames={STATS['frames']} requests={STATS['requests']} "
+                            f"served={STATS['served']}",
+                            flush=True,
+                        )
+            except KeyboardInterrupt:
+                print("[lcam-bridge] interrupted; shutting down", flush=True)
+        finally:
+            node.destroy_node()
     finally:
-        node.destroy_node()
+        # rclpy.init() 与 shutdown() 成对（异常路径同样释放）
         rclpy.shutdown()
     return 0
 
