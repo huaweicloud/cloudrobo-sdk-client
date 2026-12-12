@@ -39,22 +39,30 @@ chassis 模式（底盘速度演示）:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import logging
 import os
 import struct
-import sys
 import time
 import uuid
 from typing import Any, Dict, List, Sequence
 
-# _cloud_adapter_common 位于 examples/（本脚本上一级目录）；直接运行脚本
-# 时把上一级目录补进 sys.path，保证各种启动目录下都能导入。
+# _cloud_adapter_common 位于 examples/（本脚本上一级目录）。直接运行脚本时用
+# 文件路径显式加载，避免在运行时修改 sys.path（导入内省）。
 try:
     from _cloud_adapter_common import build_parser, normalize_for_logging
 except ImportError:  # pragma: no cover - 仅直接脚本运行时触发
-    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    from _cloud_adapter_common import build_parser, normalize_for_logging
+    _COMMON_FILE = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "_cloud_adapter_common.py"
+    )
+    _COMMON_SPEC = importlib.util.spec_from_file_location("_cloud_adapter_common", _COMMON_FILE)
+    if _COMMON_SPEC is None or _COMMON_SPEC.loader is None:  # pragma: no cover - 共享模块缺失
+        raise
+    _COMMON_MODULE = importlib.util.module_from_spec(_COMMON_SPEC)
+    _COMMON_SPEC.loader.exec_module(_COMMON_MODULE)
+    build_parser = _COMMON_MODULE.build_parser
+    normalize_for_logging = _COMMON_MODULE.normalize_for_logging
 
 logger = logging.getLogger(__name__)
 
