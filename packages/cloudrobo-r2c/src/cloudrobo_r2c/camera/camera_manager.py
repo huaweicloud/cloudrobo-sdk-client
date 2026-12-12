@@ -62,10 +62,17 @@ class CameraManager:
         session: Any,
         frame_source: Optional[ICameraFrameSource] = None,
         camera_streaming_cfg: Optional[Any] = None,
+        device_id_override: Optional[str] = None,
     ):
         self._session = session
         self._frame_source = frame_source
         self._cfg = self._normalize_cfg(camera_streaming_cfg)
+        # 能力上报里的 device_id：云端按平台 robot_id 入库，bundle 模式下
+        # 主 session 的 device_id 是本地占位（如 "local"），必须用云身份覆盖，
+        # 否则云端把能力记到未知设备、界面显示 cameras 为空。
+        self._device_id_override = (
+            str(device_id_override) if device_id_override else None
+        )
 
         self._publisher: Optional[StreamPublisher] = None
         self._captures: Dict[str, CameraCapture] = {}
@@ -102,6 +109,14 @@ class CameraManager:
         self._loop_thread: Optional[threading.Thread] = None
         self._loop_ready: Optional[threading.Event] = None
         self._initialized = False
+        # 能力周期重发：云端订阅者可能晚于首次上报建立订阅（转发链路
+        # 不带 retained 语义），周期重发保证云端最终能拿到相机列表。
+        # 配置 camera_streaming.capability_republish_interval_s（秒，<=0 关闭）。
+        self._cap_republish_interval_s = float(
+            self._cfg_get("capability_republish_interval_s", 30) or 0
+        )
+        self._cap_stop = threading.Event()
+        self._cap_thread: Optional[threading.Thread] = None
 
     # ── 配置 ────────────────────────────────────────────────────────────────
 
@@ -243,6 +258,11 @@ class CameraManager:
             return 0.0
 
     @property
+    def camera_codec(self) -> str:
+        """能力上报的视频编码（须与 LiveKit 实际推流编码一致，默认 vp8）。"""
+        return str(self._cfg_get("codec", "vp8") or "vp8")
+
+    @property
     def camera_overrides(self) -> Dict[str, Dict[str, int]]:
         """每路相机独立推流配置：{camera_id: {width, height, fps}}。"""
         raw = self._cfg_get("camera_overrides", {}) or {}
@@ -307,6 +327,7 @@ class CameraManager:
             default_fps=self.default_fps,
             camera_overrides=self.camera_overrides,
             camera_source_map=self.camera_source_map,
+            codec=self.camera_codec,
         )
         logger.info(
             "Enumerated %d cameras: %s",
@@ -325,6 +346,42 @@ class CameraManager:
 
         self._initialized = True
         logger.info("Camera streaming service initialized")
+        self._start_capability_republish(capabilities)
+
+    def _start_capability_republish(self, capabilities: List[Any]) -> None:
+        """周期重发相机能力（云端晚订阅时仍能收到；<=0 秒关闭）。"""
+        interval = self._cap_republish_interval_s
+        if interval <= 0 or not capabilities:
+            return
+        self._cap_stop.clear()
+
+        def _loop() -> None:
+            while not self._cap_stop.wait(interval):
+                try:
+                    caps = CameraCapture.enumerate_cameras(
+                        camera_device_map=self.camera_device_map,
+                        frame_source=self._frame_source,
+                        default_width=self.default_width,
+                        default_height=self.default_height,
+                        default_fps=self.default_fps,
+                        camera_overrides=self.camera_overrides,
+                        camera_source_map=self.camera_source_map,
+                        codec=self.camera_codec,
+                    )
+                    if caps:
+                        self.publish_camera_capabilities(caps)
+                except Exception:
+                    logger.warning(
+                        "camera capability re-publish failed", exc_info=True
+                    )
+
+        self._cap_thread = threading.Thread(
+            target=_loop, name="camera-capability-republish", daemon=True
+        )
+        self._cap_thread.start()
+        logger.info(
+            "camera capability re-publish started (interval=%.0fs)", interval
+        )
 
     def publish_camera_capabilities(
         self, cameras: List[CameraCapability]
@@ -337,7 +394,7 @@ class CameraManager:
             f"device/camera_capability"
         )
         report = CameraCapabilityReport(
-            device_id=self._session.device_id,
+            device_id=self._device_id_override or self._session.device_id,
             cameras=cameras,
             timestamp=self._now_ms(),
         )
@@ -774,6 +831,7 @@ class CameraManager:
             max_framerate=self.max_framerate,
             camera_overrides=self.camera_overrides,
             camera_source_map=self.camera_source_map,
+            codec=self.camera_codec,
         )
         return [c.camera_id for c in caps]
 
@@ -1584,6 +1642,7 @@ class CameraManager:
     def cleanup(self) -> None:
         """停机清理：停止推流、停止续签、释放异步循环。"""
         logger.info("CameraManager cleanup started")
+        self._cap_stop.set()
         with self._lock:
             # 停机：取消断连自愈，避免与停止流程并发重建连接
             self._cancel_recovery_locked()

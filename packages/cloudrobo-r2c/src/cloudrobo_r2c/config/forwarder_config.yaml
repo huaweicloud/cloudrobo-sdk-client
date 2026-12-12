@@ -43,6 +43,18 @@ routes:
     from_session: "main"
     to_session: "forwarder_session"
     proto: "cloudrobo_r2c.common.models.generated.data_upload_progress_pb2:DataUploadProgress"
+  # 相机能力上报 / JWT 续签请求：两者都是设备→云的上行消息
+  # （camera_manager 发布到 main session；云侧要订阅 {pid}/{did}/device/...）。
+  # 方向必须 main → forwarder_session，写反会导致云侧收不到 capability、
+  # 不下发 CAMERA_START，推流无法启动。
+  - from: "{project_id}/{device_id}/device/camera_capability"
+    to: "{project_id}/{device_id}/device/camera_capability"
+    from_session: "main"
+    to_session: "forwarder_session"
+  - from: "{project_id}/{device_id}/device/token_renew_request"
+    to: "{project_id}/{device_id}/device/token_renew_request"
+    from_session: "main"
+    to_session: "forwarder_session"
   # 下行：forwarder_session(云) → 主 session(main，本地 zenohd) → 各本地 client（action/command：不套降采样，全局默认同样适用/可覆盖）
   - from: "{project_id}/{device_id}/inference/actions"
     to: "{project_id}/{device_id}/inference/actions"
@@ -56,13 +68,5 @@ routes:
     to_session: "main"
   - from: "{project_id}/{device_id}/job/action"
     to: "{project_id}/{device_id}/job/action"
-    from_session: "forwarder_session"
-    to_session: "main"
-  - from: "{project_id}/{device_id}/device/camera_capability"
-    to: "{project_id}/{device_id}/device/camera_capability"
-    from_session: "forwarder_session"
-    to_session: "main"
-  - from: "{project_id}/{device_id}/device/token_renew_request"
-    to: "{project_id}/{device_id}/device/token_renew_request"
     from_session: "forwarder_session"
     to_session: "main"

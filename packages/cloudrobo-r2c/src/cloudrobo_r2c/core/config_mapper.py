@@ -5,15 +5,26 @@ from __future__ import annotations
 import inspect
 import logging
 from dataclasses import dataclass, field
-from typing import (Any, Callable, Dict, Iterable, List, Mapping,
-                    MutableMapping, Optional, Sequence, Tuple, Union, cast)
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    MutableMapping,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+    cast,
+)
 
 import numpy as np
 
 from cloudrobo_r2c.core.interfaces import IValueTransformer
 from cloudrobo_r2c.core.internal.helpers import assign_dotted, lookup_dotted
-from cloudrobo_r2c.core.transformers import (build_transformer_registry, index_value,
-                                       normalize_index)
+from cloudrobo_r2c.core.transformers import build_transformer_registry, index_value, normalize_index
 
 logger = logging.getLogger(__name__)
 
@@ -50,9 +61,7 @@ def _validate_dotted_path(value: str, field_name: str) -> None:
     if stripped.startswith(".") or stripped.endswith("."):
         raise ValueError(f"{field_name} must not start or end with '.': {stripped!r}")
     if ".." in stripped:
-        raise ValueError(
-            f"{field_name} must not contain consecutive dots: {stripped!r}"
-        )
+        raise ValueError(f"{field_name} must not contain consecutive dots: {stripped!r}")
     for segment in stripped.split("."):
         if not _valid_key_re().match(segment):
             raise ValueError(
@@ -142,19 +151,14 @@ class ExtensionSpec:
             )
         if not isinstance(self.shape, list):
             raise ValueError(
-                "ExtensionSpec shape must be a list, "
-                f"got {type(self.shape).__name__!r}"
+                "ExtensionSpec shape must be a list, " f"got {type(self.shape).__name__!r}"
             )
         neg_one_count = 0
         for i, dim in enumerate(self.shape):
             if not isinstance(dim, int):
-                raise ValueError(
-                    f"ExtensionSpec shape[{i}] must be an int, " f"got {dim!r}"
-                )
+                raise ValueError(f"ExtensionSpec shape[{i}] must be an int, " f"got {dim!r}")
             if dim < -1:
-                raise ValueError(
-                    f"ExtensionSpec shape[{i}] must be >= -1, " f"got {dim!r}"
-                )
+                raise ValueError(f"ExtensionSpec shape[{i}] must be >= -1, " f"got {dim!r}")
             if dim == -1:
                 neg_one_count += 1
         if neg_one_count > 1:
@@ -238,12 +242,7 @@ class MapperRule:
         target = _first_non_empty(rule, keys=("target_path", "target_key", "target"))
         default = rule.get("default")
 
-        if (
-            source is None
-            and not source_paths
-            and source_value is None
-            and default is None
-        ):
+        if source is None and not source_paths and source_value is None and default is None:
             raise ValueError(
                 "Mapper rule must include source_path/source_key/source_tensor/source "
                 "or source_paths or source_value or default"
@@ -277,9 +276,7 @@ class MapperRule:
             target_index=_to_target_index_or_none(rule.get("target_index")),
             slice_start=_to_int_or_none(rule.get("slice_start")),
             slice_end=_to_int_or_none(rule.get("slice_end")),
-            transforms=_to_transform_specs_or_none(
-                _raw_transforms_value(rule)
-            ),
+            transforms=_to_transform_specs_or_none(_raw_transforms_value(rule)),
             required=bool(rule.get("required", True)),
             default=rule.get("default"),
             use_lookup_dotted=bool(rule.get("use_lookup_dotted", True)),
@@ -417,8 +414,7 @@ class ConfigDrivenMapper:
                 seen_targets[key] = i
             else:
                 logger.debug(
-                    "Duplicate target %r (rule #%d and #%d); "
-                    "later rule will overwrite earlier.",
+                    "Duplicate target %r (rule #%d and #%d); " "later rule will overwrite earlier.",
                     rule.target,
                     seen_targets[key],
                     i,
@@ -464,13 +460,22 @@ class ConfigDrivenMapper:
         for rule in self.rules:
             try:
                 self._map_one_rule(output, payload, rule)
+            except KeyError as e:
+                # The model output has no such source: name the keys it does
+                # carry instead of dumping the whole model output (which may
+                # hold large arrays or images).
+                raise ValueError(
+                    f"{e}, the convert rule is {rule}, {_missing_source_hint(payload, rule)}"
+                ) from None
             except Exception as e:
-                raise ValueError(f"{e}, the convert rule is {rule}")
+                raise ValueError(f"{e}, the convert rule is {rule}") from None
 
         return output
 
     def _map_one_rule(
-        self, output: MutableMapping[str, Any], payload: Mapping[str, Any],
+        self,
+        output: MutableMapping[str, Any],
+        payload: Mapping[str, Any],
         rule: MapperRule,
     ) -> None:
         """Resolve, transform and assign a single mapping rule into *output*.
@@ -484,14 +489,16 @@ class ConfigDrivenMapper:
             return
         self._assign_rule_target(output, rule, value)
 
-    def _resolve_map_value(
-        self, payload: Mapping[str, Any], rule: MapperRule
-    ) -> Any:
-        """Resolve the rule's value through source/transforms/slice/extension.
+    def _resolve_map_value(self, payload: Mapping[str, Any], rule: MapperRule) -> Any:
+        """Resolve the rule's value through source/default/transforms/slice/extension.
 
         Returns the module-level ``_SKIP`` sentinel when the rule produces
         no assignment (a non-required source resolved to ``None``); the
         caller then returns early without touching the output.
+
+        A failure while transforming or slicing an already-resolved source
+        reports that source value, so the log shows what the model actually
+        returned for this rule.
         """
         if rule.source_value is not None:
             # source_value writes a constant directly to the target field
@@ -499,41 +506,55 @@ class ConfigDrivenMapper:
             # source_path / source_key / source_tensor / source).
             value = rule.source_value
         else:
-            try:
-                value = _resolve_rule_value(payload, rule)
-            except KeyError:
-                if rule.default is not None:
-                    value = rule.default
-                elif rule.required:
-                    raise KeyError(
-                        f"Missing required source field "
-                        f"'{_rule_source_repr(rule)}' for target '{rule.target}'"
-                    )
-                else:
-                    value = None
-
-            # A ``None`` value means the source field exists but carries no
-            # data (e.g. a camera frame not yet ready).  For required rules
-            # this is a hard error; for non-required rules we simply skip
-            # the assignment — we do *not* inject ``None`` into the output,
-            # because downstream consumers (protobuf, model preprocessors,
-            # tensor constructors) cannot interpret it.
-            if value is None:
-                if rule.required:
-                    raise ValueError(
-                        f"Required source field '{_rule_source_repr(rule)}' "
-                        f"resolved to None for target '{rule.target}'"
-                    )
+            value = self._resolve_source_value(payload, rule)
+            if value is _SKIP:
                 return _SKIP
-
-            value = self._apply_transforms(value, rule, payload)
-            value = _apply_slice(
-                value, start=rule.slice_start, end=rule.slice_end
-            )
+            try:
+                value = self._apply_transforms(value, rule, payload)
+                value = _apply_slice(value, start=rule.slice_start, end=rule.slice_end)
+            except Exception as e:
+                raise ValueError(
+                    f"{e}, the source value is {_brief_value(value)}"
+                ) from None
 
         # ── extension: wrap as self-describing ExtensionValue ────
         if rule.extension is not None:
             value = _wrap_extension_value(value, rule.extension)
+        return value
+
+    def _resolve_source_value(self, payload: Mapping[str, Any], rule: MapperRule) -> Any:
+        """Resolve the rule's raw source value (default and required checks).
+
+        Returns ``_SKIP`` for a non-required source that resolved to ``None``.
+        Raises ``KeyError`` when the source field is absent from *payload* and
+        nothing else supplies it.
+        """
+        try:
+            value = _resolve_rule_value(payload, rule)
+        except KeyError:
+            if rule.default is not None:
+                value = rule.default
+            elif rule.required:
+                raise KeyError(
+                    f"Missing required source field "
+                    f"'{_rule_source_repr(rule)}' for target '{rule.target}'"
+                ) from None
+            else:
+                value = None
+
+        # A ``None`` value means the source field exists but carries no
+        # data (e.g. a camera frame not yet ready).  For required rules
+        # this is a hard error; for non-required rules we simply skip
+        # the assignment — we do *not* inject ``None`` into the output,
+        # because downstream consumers (protobuf, model preprocessors,
+        # tensor constructors) cannot interpret it.
+        if value is None:
+            if rule.required:
+                raise ValueError(
+                    f"Required source field '{_rule_source_repr(rule)}' "
+                    f"resolved to None for target '{rule.target}'"
+                )
+            return _SKIP
         return value
 
     def _assign_rule_target(
@@ -549,7 +570,9 @@ class ConfigDrivenMapper:
                     f"for target {rule.target!r}"
                 )
             _apply_list_mode(
-                output, rule, value,
+                output,
+                rule,
+                value,
             )
             return
 
@@ -612,9 +635,35 @@ class ConfigDrivenMapper:
                     incomplete["optional"].append(f"{source_desc} (None)")
         return incomplete
 
-    def _apply_transforms(
-        self, value: Any, rule: MapperRule, context: Any = None
-    ) -> Any:
+    def describe_missing_sources(
+        self, source: Mapping[str, Any], *, what: str = "model output"
+    ) -> List[str]:
+        """Describe required sources absent from *source*, with the keys present.
+
+        ``check_completeness`` only names the missing field. Where a missing
+        field matters the log should also show what the payload does carry *at
+        that level*: the top-level keys for a plain key, or the keys of the
+        level where a dotted lookup stops. *what* names the payload in the
+        message (``model output`` or ``device observation``).
+        """
+        described: List[str] = []
+        for rule in self.rules:
+            if not rule.required or rule.default is not None or rule.source_value is not None:
+                continue
+            try:
+                _resolve_rule_value(source, rule)
+            except (KeyError, IndexError):
+                described.append(
+                    f"{_rule_source_repr(rule)} for target '{rule.target}': "
+                    f"{_missing_source_hint(source, rule, what=what)}"
+                )
+            except Exception:
+                # Any other failure (e.g. a bad name ref) is already reported
+                # by ``check_completeness`` with its own reason.
+                continue
+        return described
+
+    def _apply_transforms(self, value: Any, rule: MapperRule, context: Any = None) -> Any:
         if not rule.transforms:
             return value
         if value is None:
@@ -634,9 +683,7 @@ def _apply_slice(value: Any, *, start: Optional[int], end: Optional[int]) -> Any
     if start is None and end is None:
         return value
     if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
-        raise ValueError(
-            "slice_start/slice_end can only be used with list/tuple values"
-        )
+        raise ValueError("slice_start/slice_end can only be used with list/tuple values")
     return list(value[start:end])
 
 
@@ -674,14 +721,16 @@ def _assign_dotted_list_index(
 def _resolve_rule_value(payload: Mapping[str, Any], rule: MapperRule) -> Any:
     if rule.source_paths:
         if rule.use_lookup_dotted:
-            return [
-                lookup_dotted(payload, dotted_key) for dotted_key in rule.source_paths
-            ]
+            return [lookup_dotted(payload, dotted_key) for dotted_key in rule.source_paths]
         return [payload[dotted_key] for dotted_key in rule.source_paths]
     if rule.source is None:
         if rule.default is None:
             raise KeyError("source")
         else:
+            # 拷贝可变默认值：default 列表可能被后续 list_mode 规则 extend/append，
+            # 直接引用会跨 publish 累积污染（names 无限增长等）。
+            if isinstance(rule.default, list):
+                return list(rule.default)
             return rule.default
 
     if rule.use_lookup_dotted:
@@ -705,23 +754,17 @@ def _resolve_rule_value(payload: Mapping[str, Any], rule: MapperRule) -> Any:
             parts = rule.source.rsplit(".", 1)
             names_path = parts[0] + ".names" if len(parts) > 1 else "names"
         names = (
-            lookup_dotted(payload, names_path)
-            if rule.use_lookup_dotted
-            else payload[names_path]
+            lookup_dotted(payload, names_path) if rule.use_lookup_dotted else payload[names_path]
         )
         # source_name_ref 支持单个 name（字符串）或一组 name（list）。
         # 当为 list 时，按顺序提取每个 name 对应的值，并组成数组返回，
         # 便于后续配合 transforms（如 list_to_ndarray）整体转换为 numpy。
         if isinstance(rule.source_name_ref, (list, tuple)):
             return [
-                _resolve_name_ref_value(
-                    value, names, names_path, ref, rule.target
-                )
+                _resolve_name_ref_value(value, names, names_path, ref, rule.target)
                 for ref in rule.source_name_ref
             ]
-        return _resolve_name_ref_value(
-            value, names, names_path, rule.source_name_ref, rule.target
-        )
+        return _resolve_name_ref_value(value, names, names_path, rule.source_name_ref, rule.target)
 
     if rule.source_index is None:
         return value
@@ -752,14 +795,10 @@ def _resolve_name_ref_value(
         IndexError: 当解析得到下标超出 ``value`` 长度时。
     """
     if name_ref not in names:
-        raise KeyError(
-            f"Name '{name_ref}' not found in {names_path}: {names}"
-        )
+        raise KeyError(f"Name '{name_ref}' not found in {names_path}: {names}")
     idx = names.index(name_ref)
     if idx >= len(value):
-        raise IndexError(
-            f"Name ref index {idx} out of bounds for array of length {len(value)}"
-        )
+        raise IndexError(f"Name ref index {idx} out of bounds for array of length {len(value)}")
     return value[idx]
 
 
@@ -805,9 +844,7 @@ def _validate_index_parts(index: Any) -> None:
     if isinstance(index, (list, tuple)):
         for item in index:
             if item is not None and item < 0:
-                raise ValueError(
-                    f"index elements must be >= 0, got {index!r}"
-                )
+                raise ValueError(f"index elements must be >= 0, got {index!r}")
         return
     if index < 0:
         raise ValueError(f"index must be >= 0, got {index!r}")
@@ -828,6 +865,7 @@ def _validate_target_index(target_index: Any) -> None:
     """
     _validate_index_parts(target_index)
 
+
 def _is_multi_dim_full_assign(target_index: Any) -> bool:
     """True when ``target_index`` is a list containing a full-select ``None``.
 
@@ -835,9 +873,7 @@ def _is_multi_dim_full_assign(target_index: Any) -> bool:
     (e.g. ``[":", N]`` → ``[None, N]``), requiring the ndarray construction
     path rather than plain list slot assignment.
     """
-    return isinstance(target_index, (list, tuple)) and any(
-        p is None for p in target_index
-    )
+    return isinstance(target_index, (list, tuple)) and any(p is None for p in target_index)
 
 
 def _build_initial_ndarray(spec: Any, value_arr: Any) -> Any:
@@ -870,9 +906,7 @@ def _grow_and_assign(target: Any, spec: Any, value_arr: Any) -> Any:
     arr = np.asarray(value_arr)
     target = np.asarray(target)
     if arr.shape[0] != target.shape[0]:
-        raise ValueError(
-            f"target 行数与 value 不一致 ({target.shape[0]} vs {arr.shape[0]})"
-        )
+        raise ValueError(f"target 行数与 value 不一致 ({target.shape[0]} vs {arr.shape[0]})")
     if target.shape[-1] < needed:
         pad = np.full(
             (target.shape[0], needed - target.shape[-1]),
@@ -942,19 +976,14 @@ def _validate_mapper_list_mode(rule: MapperRule) -> None:
         )
 
 
-
 def _validate_mapper_extension(rule: MapperRule) -> None:
     """Validate ``extension`` compatibility with other fields."""
     if rule.extension is None:
         return
     if rule.list_mode is not None:
-        raise ValueError(
-            "extension and list_mode cannot be used together"
-        )
+        raise ValueError("extension and list_mode cannot be used together")
     if rule.target_index is not None:
-        raise ValueError(
-            "extension and target_index cannot be used together"
-        )
+        raise ValueError("extension and target_index cannot be used together")
     # Extension rules must target extensions.* — otherwise the wrapped
     # ExtensionValue dict is assigned to a non-extension field and
     # _parse_extensions() will never see it.
@@ -980,17 +1009,12 @@ def _validate_slice_bound(value: Optional[int], field_name: str) -> None:
         raise ValueError(f"{field_name} must be >= 0, got {value}")
 
 
-def _validate_slice_order(
-    slice_start: Optional[int], slice_end: Optional[int]
-) -> None:
+def _validate_slice_order(slice_start: Optional[int], slice_end: Optional[int]) -> None:
     """Validate that slice_end > slice_start when both are set."""
     if slice_start is None or slice_end is None:
         return
     if slice_end <= slice_start:
-        raise ValueError(
-            f"slice_end ({slice_end}) must be > slice_start "
-            f"({slice_start})"
-        )
+        raise ValueError(f"slice_end ({slice_end}) must be > slice_start " f"({slice_start})")
 
 
 def _rule_source_repr(rule: MapperRule) -> str:
@@ -1009,9 +1033,91 @@ def _rule_source_repr(rule: MapperRule) -> str:
     return f"[default]→{rule.target}"
 
 
-def _first_non_empty(
-    mapping: Mapping[str, Any], *, keys: Sequence[str]
-) -> Optional[Any]:
+# Maximum number of keys / characters quoted in one error message. Model
+# outputs can be large (arrays, images); error logs must stay readable.
+_MAX_KEYS_IN_MESSAGE = 30
+_MAX_VALUE_REPR = 200
+
+
+def _brief_value(value: Any) -> str:
+    """Short, shape-aware rendering of one source value for error messages."""
+    if isinstance(value, np.ndarray):
+        return f"ndarray(shape={value.shape}, dtype={value.dtype})"
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        # Encoded images / raw buffers: never quote their content.
+        return f"{type(value).__name__}(len={len(value)})"
+    if isinstance(value, (list, tuple)) and len(value) > 8:
+        return f"{type(value).__name__}[{len(value)}] {list(value[:8])}…"
+    try:
+        text = repr(value)
+    except Exception:  # pragma: no cover - exotic objects
+        return f"<{type(value).__name__}>"
+    if len(text) > _MAX_VALUE_REPR:
+        return text[: _MAX_VALUE_REPR - 1] + "…"
+    return text
+
+
+def _brief_keys(mapping: Mapping[str, Any]) -> List[str]:
+    """Top-level keys of *mapping*, truncated for error messages."""
+    keys = [str(key) for key in mapping.keys()]
+    if len(keys) > _MAX_KEYS_IN_MESSAGE:
+        keys = keys[:_MAX_KEYS_IN_MESSAGE]
+        keys.append("…")
+    return keys
+
+
+def _dotted_breakpoint(
+    payload: Mapping[str, Any], dotted_path: str
+) -> Tuple[Optional[str], Optional[List[str]]]:
+    """Locate where a dotted lookup of *dotted_path* stops.
+
+    Returns ``(prefix, keys)``: the deepest path prefix that still resolves to
+    a mapping and that mapping's keys. ``prefix`` is ``"<root>"`` when the
+    first segment is already missing, and ``(None, None)`` when the whole path
+    resolves (so the failure came from somewhere else).
+    """
+    current: Any = payload
+    walked: List[str] = []
+    for part in dotted_path.split("."):
+        if not isinstance(current, Mapping):
+            return ".".join(walked) or "<root>", None
+        if part not in current:
+            return ".".join(walked) or "<root>", _brief_keys(current)
+        current = current[part]
+        walked.append(part)
+    return None, None
+
+
+def _missing_source_hint(
+    payload: Mapping[str, Any], rule: MapperRule, *, what: str = "model output"
+) -> str:
+    """Describe the keys a payload carries instead of dumping the whole payload.
+
+    With ``use_lookup_dotted`` (the default) the source is a dotted path, so
+    the top-level keys alone cannot show where the lookup misses: the message
+    also names the keys at the deepest resolving prefix. With
+    ``use_lookup_dotted: false`` the source is a literal key and the top-level
+    keys are directly comparable. *what* names the payload in the message
+    (``model output`` or ``device observation``).
+    """
+    keys = _brief_keys(payload)
+    if rule.source and not rule.use_lookup_dotted:
+        return (
+            f"source '{rule.source}' is a literal key (use_lookup_dotted=false); "
+            f"the {what} keys are {keys}"
+        )
+    if rule.source and rule.use_lookup_dotted and "." in rule.source:
+        prefix, prefix_keys = _dotted_breakpoint(payload, rule.source)
+        if prefix is not None and prefix_keys is not None:
+            return (
+                f"source '{rule.source}' is looked up as a dotted path and breaks "
+                f"at '{prefix}', whose keys are {prefix_keys}; "
+                f"the {what} keys are {keys}"
+            )
+    return f"the {what} keys are {keys}"
+
+
+def _first_non_empty(mapping: Mapping[str, Any], *, keys: Sequence[str]) -> Optional[Any]:
     for key in keys:
         value = mapping.get(key)
         if value is not None and value != "":
@@ -1026,9 +1132,7 @@ def _to_list_mode_or_none(value: Any) -> Optional[str]:
         raise ValueError(f"list_mode must be a string, got {type(value).__name__!r}")
     mode = value.strip().lower()
     if mode not in ("extend", "append"):
-        raise ValueError(
-            f"list_mode must be 'extend' or 'append', got {mode!r}"
-        )
+        raise ValueError(f"list_mode must be 'extend' or 'append', got {mode!r}")
     return mode
 
 
@@ -1036,6 +1140,7 @@ def _to_int_or_none(value: Any) -> Optional[int]:
     if value is None:
         return None
     return int(value)
+
 
 def _to_target_index_or_none(
     value: Any,
@@ -1081,9 +1186,7 @@ def _raw_transforms_value(rule: Mapping[str, Any]) -> Any:
     has_transform = "transform" in rule
     has_transforms = "transforms" in rule
     if has_transforms and has_transform:
-        raise ValueError(
-            "Use 'transforms' or 'transform' (singular) — not both."
-        )
+        raise ValueError("Use 'transforms' or 'transform' (singular) — not both.")
     if has_transforms:
         raw = rule["transforms"]
         if raw is None:
@@ -1124,33 +1227,27 @@ def _to_transform_specs_or_none(value: Any) -> Optional[List[TransformSpec]]:
             if stripped:
                 if ":" in stripped:
                     name, config_val = stripped.split(":", 1)
-                    results.append(
-                        TransformSpec(
-                            name=name.strip(), config=config_val.strip()
-                        )
-                    )
+                    results.append(TransformSpec(name=name.strip(), config=config_val.strip()))
                 else:
                     results.append(TransformSpec(name=stripped))
             continue
         if isinstance(item, Mapping):
             if len(item) != 1:
-                raise ValueError(
-                    "Each transform mapping must include exactly one transform name"
-                )
+                raise ValueError("Each transform mapping must include exactly one transform name")
             name = next(iter(item.keys()))
             if not isinstance(name, str) or not name.strip():
                 raise ValueError("Transform name must be a non-empty string")
             results.append(TransformSpec(name=name.strip(), config=item[name]))
             continue
-        raise ValueError(
-            "Invalid transform entry: expected string or single-key mapping"
-        )
+        raise ValueError("Invalid transform entry: expected string or single-key mapping")
 
     return results or None
 
 
 def _call_transformer(
-    transformer: ValueTransformerLike, value: Any, config: Any = None,
+    transformer: ValueTransformerLike,
+    value: Any,
+    config: Any = None,
     context: Any = None,
 ) -> Any:
     if isinstance(transformer, IValueTransformer):
@@ -1168,7 +1265,9 @@ def _call_transformer(
 
 
 def _flatten_numeric(
-    value: Any, cast_fn: Any, out: List[Any],
+    value: Any,
+    cast_fn: Any,
+    out: List[Any],
 ) -> None:
     """Recursively flatten a nested list/tuple, casting each leaf element.
 
@@ -1412,9 +1511,7 @@ def _apply_list_mode(
             target.insert(idx, value)
 
 
-def _get_existing_target(
-    output: MutableMapping[str, Any], rule: MapperRule
-) -> Any:
+def _get_existing_target(output: MutableMapping[str, Any], rule: MapperRule) -> Any:
     """Return the current target value, leaving an ndarray untouched.
 
     Unlike the old helper, this does *not* clobber a non-list target (e.g. an
@@ -1530,13 +1627,16 @@ def collect_mapping_config_errors(config: Mapping[str, Any]) -> List[str]:
     - ``images.*`` 目标缺少编码 transform / 未知 transformer
     - ``default`` 值无法按 extension 的 dtype/shape 编码(严格预验)
 
+    校验段：``device_to_r2c`` / ``r2c_to_device`` / ``teleop_to_device``
+    （遥操帧 → 设备命令，与 ``r2c_to_device`` 同构的可选段，缺失合法）。
+
     Returns an empty list when the mapping sections are absent or fully
     valid.  Sections that are missing or not mappings are tolerated here
     — the CLI's pydantic layer (``RobotConfig``) enforces their presence.
     """
     errors: List[str] = []
     transformers = build_transformer_registry()
-    for section_key in ("device_to_r2c", "r2c_to_device"):
+    for section_key in ("device_to_r2c", "r2c_to_device", "teleop_to_device"):
         section = config.get(section_key)
         if not isinstance(section, Mapping):
             continue
@@ -1547,8 +1647,7 @@ def collect_mapping_config_errors(config: Mapping[str, Any]) -> List[str]:
         for i, raw in enumerate(raw_mappings):
             if not isinstance(raw, Mapping):
                 errors.append(
-                    f"{section_key}.mappings[{i}] must be a mapping, "
-                    f"got {type(raw).__name__}"
+                    f"{section_key}.mappings[{i}] must be a mapping, " f"got {type(raw).__name__}"
                 )
                 continue
             try:

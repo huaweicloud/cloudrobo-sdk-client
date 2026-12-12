@@ -1,0 +1,43 @@
+syntax = "proto3";
+
+package r2c_sdk.lingloong;
+
+import "google/protobuf/timestamp.proto";
+
+option java_package = "com.huawei.cloudrobo.r2csdk.proto";
+option java_outer_classname = "NavigationStateProto";
+option java_multiple_files = false;
+
+// Local copy of the 7-DoF pose payload used by the LingLoong adapter package.
+// Kept package-local so this proto does not depend on r2c core protos.
+message Pose7D {
+  repeated double data = 1;
+}
+
+// Navigation task state published on
+// {project_id}/{device_id}/state/navigation_states by the LingLoong r2c client.
+message NavigationState {
+  google.protobuf.Timestamp timestamp = 1;
+  string source = 2;              // "seer"
+  string goal_id = 3;             // cloud nav_goal_id
+  string task_id = 4;             // SEER native task id
+  string state = 5;               // unknown/idle/precheck/dispatching/running/paused/completed/failed/canceled/rejected
+  string target = 6;              // single target; last station for a route
+  repeated string route = 7;      // multi-point route stations
+  int32 task_status = 8;          // raw 1100 task_status
+  string current_station = 9;     // 1100 current station
+  bool arrived = 10;
+  double position_error_m = 11;
+  double yaw_error_rad = 12;
+  string error = 13;
+  Pose7D current_pose = 14;       // robot current pose in map frame
+  Pose7D target_pose = 15;        // target station pose in map frame
+  double confidence = 16;         // 1100 localization confidence
+  string map_name = 17;
+  string map_md5 = 18;
+  repeated string available_stations = 19; // current 1301 station ids
+  bool is_stop = 20;
+  double vx = 21;
+  double vy = 22;
+  double w = 23;
+}

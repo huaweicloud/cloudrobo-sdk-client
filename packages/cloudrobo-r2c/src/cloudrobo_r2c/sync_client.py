@@ -454,6 +454,7 @@ class SyncRobotClient:
         skip_initial_observations: int = 1,
         state_types: Optional[List[str]] = None,
         state_type_order: Optional[Dict[str, str]] = None,
+        teleop_enabled: bool = False,
     ) -> None:
         if target_fps <= 0:
             raise ValueError("target_fps must be > 0")
@@ -518,6 +519,20 @@ class SyncRobotClient:
 
         self._recorder = recorder
 
+        # ── Teleop session gating (plan B) ────────────────────────────────
+        # While a teleop session is active (RUNNING or PAUSED),
+        # ``inference/actions`` is not consumed; only ``teleop/actions``
+        # frames drive the device — RUNNING executes them, PAUSED holds the
+        # pose (design §3.3.1.2).  Enabled when the robot config declares a
+        # ``teleop_to_device`` section (manifest-declared capability).
+        self.teleop_enabled = bool(teleop_enabled)
+        self._teleop_lock = threading.Lock()
+        # "idle" (no teleop session) | "running" | "paused"
+        self._teleop_state = "idle"
+        self._teleop_session_id = ""
+        self._teleop_dropped_actions = 0
+        self._teleop_dropped_inference = 0
+
         self.publish_trigger_threshold = int(publish_trigger_threshold)
         self.skip_initial_observations = int(skip_initial_observations)
         self._skipped_initial_observations: int = 0
@@ -578,6 +593,13 @@ class SyncRobotClient:
             heartbeat_setter=session.set_heartbeat_mode,
         )
 
+        # Plan B capability declaration: a robot that ships a
+        # teleop_to_device mapping section accepts teleop sessions.
+        teleop_cfg = robot_config.get("teleop_to_device")
+        teleop_enabled = bool(
+            isinstance(teleop_cfg, Mapping) and teleop_cfg.get("mappings")
+        )
+
         client = cls(
             session=session,
             hardware_adapter=hardware_adapter,
@@ -599,6 +621,7 @@ class SyncRobotClient:
             skip_initial_observations=r["skip_initial_observations"],
             state_types=a["state_types"],
             state_type_order=a["state_type_order"],
+            teleop_enabled=teleop_enabled,
         )
         # 心跳自动发布（runtime.heartbeat，缺省开启 500ms/次即 2Hz）：所有经
         # from_config 构建的客户端统一启用
@@ -657,6 +680,8 @@ class SyncRobotClient:
         self._running.set()
         self._subscribe_actions()
         self._subscribe_commands()
+        if self.teleop_enabled:
+            self._subscribe_teleop_actions()
         if self.keyboard_control_enabled:
             self._keyboard_controller = KeyboardController(
                 adapter=self.hardware_adapter,
@@ -716,6 +741,117 @@ class SyncRobotClient:
 
         self.session.subscribe_actions(_on_actions)
 
+    def _teleop_session_state(self) -> str:
+        """Current teleop session state (``idle`` / ``running`` / ``paused``)."""
+        with self._teleop_lock:
+            return self._teleop_state
+
+    def _subscribe_teleop_actions(self) -> None:
+        """Subscribe ``teleop/actions`` and drive the device during teleop sessions.
+
+        会话门控（设计 §3.3.1.2）：
+        - 命令帧任何状态优先处理：start 仅 IDLE 有效（重复 start 拒绝并
+          告警，保留当前会话），pause → PAUSED，resume → RUNNING，
+          finish/quit → IDLE；非法转移忽略并告警；
+        - 动作帧仅在 RUNNING 且 ``session_id`` 匹配时执行（经
+          ``translator.teleop_to_device`` → ``send_action``），否则丢弃并计数；
+        - 会话活跃期（RUNNING/PAUSED）``inference/actions`` 不消费，
+          策略动作既不执行也不缓存。
+        """
+
+        def _on_teleop_frame(frame: Any) -> None:
+            try:
+                self._on_teleop_frame(frame)
+            except Exception:  # defensive callback boundary
+                logger.exception("Failed to handle teleop frame")
+
+        self.session.subscribe_teleop_actions(_on_teleop_frame)
+        logger.info(
+            "subscribed teleop/actions topic: %s/%s/teleop/actions",
+            self.session.project_id,
+            self.session.device_id,
+        )
+
+    def _on_teleop_frame(self, frame: Any) -> None:
+        command = getattr(frame, "command", None)
+        session_id = str(getattr(frame, "session_id", "") or "")
+
+        if command:
+            # 会话门控（设计 §3.3.1.2）：start 仅在 IDLE 有效（重复 start
+            # 拒绝并告警，保留当前会话）；非法转移（pause 非 RUNNING、
+            # resume 非 PAUSED、未会话收 finish/quit）忽略并告警。
+            with self._teleop_lock:
+                state = self._teleop_state
+                applied = True
+                if command == "start":
+                    if state == "idle":
+                        self._teleop_state = "running"
+                        self._teleop_session_id = session_id
+                    else:
+                        applied = False
+                elif command == "pause" and state == "running":
+                    self._teleop_state = "paused"
+                elif command == "resume" and state == "paused":
+                    self._teleop_state = "running"
+                elif command in ("finish", "quit") and state != "idle":
+                    self._teleop_state = "idle"
+                    self._teleop_session_id = ""
+                else:
+                    applied = False
+                new_state = self._teleop_state
+            if applied:
+                logger.info(
+                    "teleop %s frame: state %s -> %s",
+                    command,
+                    state,
+                    new_state,
+                )
+            else:
+                logger.warning(
+                    "Teleop %s frame rejected: invalid transition from "
+                    "state %r (ignored and alarmed)",
+                    command,
+                    state,
+                )
+            return
+
+        # ── Action frame ──────────────────────────────────────────────
+        with self._teleop_lock:
+            running = self._teleop_state == "running"
+            expected_session = self._teleop_session_id
+        if not running:
+            self._teleop_dropped_actions += 1
+            if self._teleop_dropped_actions % 20 == 1:
+                logger.warning(
+                    "Teleop action frame dropped: no RUNNING session "
+                    "(dropped=%d)",
+                    self._teleop_dropped_actions,
+                )
+            return
+        if not session_id or session_id != expected_session:
+            # 动作帧必须携带 session_id 且与当前会话一致（空 session_id
+            # 视为不匹配，防止未会话帧误执行）。
+            self._teleop_dropped_actions += 1
+            logger.warning(
+                "Teleop action frame dropped: session_id %r does not match "
+                "session %r (dropped=%d)",
+                session_id,
+                expected_session,
+                self._teleop_dropped_actions,
+            )
+            return
+
+        device_command = self.translator.teleop_to_device(frame)
+        if not device_command:
+            return
+        if not self.dry_run:
+            self.hardware_adapter.send_action(device_command)
+        else:
+            logger.info(
+                "[TELEOP][DRY_RUN] would send: %s",
+                sorted(device_command),
+            )
+
     def _subscribe_commands(self) -> None:
         """Subscribe the cloud ``command`` topic directly (not via topic binding).
 
@@ -747,6 +883,25 @@ class SyncRobotClient:
     def _enqueue_action_chunk(self, actions: Actions) -> None:
         if self._paused.is_set():
             logger.debug("Dropping incoming action chunk because flow is paused.")
+            return
+
+        # ── Teleop session gating (design §3.3.1.2) ─────────────────────
+        # While a teleop session is active (RUNNING or PAUSED) only
+        # teleop/actions frames drive the device: RUNNING executes them,
+        # PAUSED holds the pose, so inference/actions is not consumed in
+        # either state (not executed, not buffered) and policy streaming is
+        # left untouched.
+        teleop_state = (
+            self._teleop_session_state() if self.teleop_enabled else "idle"
+        )
+        if teleop_state in ("running", "paused"):
+            self._teleop_dropped_inference += 1
+            logger.debug(
+                "Ignoring inference/actions chunk: teleop session %s "
+                "(ignored=%d)",
+                teleop_state.upper(),
+                self._teleop_dropped_inference,
+            )
             return
 
         # ── Preemptive chunk (id == -1) ────────────────────────────────
@@ -1008,6 +1163,13 @@ class SyncRobotClient:
             if not values:
                 return []
             if isinstance(values[0], list):
+                if index < len(values):
+                    return values[index]
+                return values[-1]
+            # Handle Pose7D-like objects: select by index (per-step semantics)
+            if hasattr(values[0], "data") and isinstance(
+                getattr(values[0], "data", None), (list, tuple)
+            ):
                 if index < len(values):
                     return values[index]
                 return values[-1]

@@ -1,0 +1,46 @@
+[build-system]
+# Runtime protobuf is pinned by hw-cloudrobo-r2c (7.35.0). Keep a
+# compatible grpcio-tools range; gencode is validated at import time.
+requires = ["setuptools>=64", "grpcio-tools>=1.80,<1.83"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lingloong-robot"
+version = "0.1.0"
+description = "LingLoong-H (灵龙-H) R2C adapter package — out-of-tree example adapter"
+requires-python = ">=3.10"
+# 依赖 hw-cloudrobo-r2c（同仓开发环境已 editable 安装；此处不声明，
+# 避免从索引拉取）。真机 vendor UDP SDK（linglong_h_sdk）由
+# config.sdk_root 指向交付根目录后懒加载（纯 Python 模块，
+# 需 numpy/PyYAML，无 pip 包）。
+dependencies = []
+
+# 本包独立于 SDK 安装树（examples/lingloong/robot 即 lingloong_robot 包根），
+# 以"三方适配器"模式经 entry-points 注册（与 examples/songyi/robot 同模式）：
+#   安装：uv pip install -e examples/lingloong/robot
+[tool.setuptools]
+package-dir = { "lingloong_robot" = "." }
+packages = [
+    "lingloong_robot",
+    "lingloong_robot.models",
+    "lingloong_robot.models.generated",
+    "lingloong_robot.proto",
+]
+
+[tool.setuptools.package-data]
+"lingloong_robot.proto" = ["*.proto"]
+
+# 构建时自动编译灵龙包自有 proto（navigation_state.proto），
+# 生成 models/generated/navigation_state_pb2.py（不入库）。
+[tool.setuptools.cmdclass]
+compile_protobuf = "lingloong_robot._build_commands.CompileProtobufCommand"
+build_py = "lingloong_robot._build_commands.BuildPyWithProtobuf"
+egg_info = "lingloong_robot._build_commands.EggInfoWithProtobuf"
+build_editable = "lingloong_robot._build_commands.BuildEditableWithProtobuf"
+
+[project.entry-points."r2c_sdk.adapters"]
+lingloong = "lingloong_robot.lingloong_adapter:create_lingloong_adapter"
+lingloong_mock = "lingloong_robot.lingloong_adapter:create_lingloong_mock_adapter"
+
+[project.entry-points."r2c_sdk.protos"]
+"lingloong.navigation_state" = "lingloong_robot.navigation_state:NavigationState"
