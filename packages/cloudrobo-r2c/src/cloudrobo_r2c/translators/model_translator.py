@@ -103,12 +103,19 @@ class ConfigurableModelTranslator(IModelTranslator):
         if self._output_mapper:
             incomplete = self._output_mapper.check_completeness(mapping)
             if incomplete["required"]:
-                raise KeyError(
-                    "R2C action incomplete. Not ready: " +
-                    ", ".join(incomplete["required"]) +
-                    ". Please check the model response (it may not carry these "
-                    "fields) and the model_to_r2c rules",
+                # Name the missing fields, then show what the model output does
+                # carry at that level (root keys, or the keys of the level where
+                # a dotted lookup stops), so a wrong key is obvious at a glance.
+                present = self._output_mapper.describe_missing_sources(mapping)
+                message = (
+                    "R2C action incomplete. Not ready: "
+                    + ", ".join(incomplete["required"])
+                    + ". Please check the model response (it may not carry these "
+                    "fields) and the model_to_r2c rules"
                 )
+                if present:
+                    message += ". " + "; ".join(present)
+                raise KeyError(message)
 
         try:
             mapped = (
