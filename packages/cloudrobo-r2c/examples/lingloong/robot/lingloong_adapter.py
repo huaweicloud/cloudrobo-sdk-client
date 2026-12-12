@@ -447,10 +447,11 @@ class LingLoongHardwareAdapter(IRobotHardwareAdapter):
             self._connected = True
             return
 
-        sdk_cfg = self._cfg.get("sdk_root")
+        sdk_cfg = self._cfg.get("sdk_root") or os.environ.get("LINGLOONG_SDK_ROOT")
         if not sdk_cfg:
             raise ValueError(
-                "lingloong adapter requires hardware.config.sdk_root (linglong_h_sdk delivery root)"
+                "lingloong adapter requires hardware.config.sdk_root or the LINGLOONG_SDK_ROOT environment variable "
+                "(the delivery root that contains linglong_h_sdk/)"
             )
         sdk_root = str(sdk_cfg)
         if not os.path.isabs(sdk_root) and self._config_dir:

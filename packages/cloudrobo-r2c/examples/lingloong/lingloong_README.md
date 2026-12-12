@@ -29,7 +29,7 @@ uv pip install -e examples/lingloong/robot    # 或 pip install -e ...
 # 3. 灵龙 SDK 交付目录（纯 Python 模块，需 numpy/PyYAML）
 #    robot_config.yaml 的 config.sdk_root 指向其根目录
 #    （linglong_h_sdk/ 的上一级）。SDK 不随仓库分发，路径按
-#    「SDK 路径配置」一节在本机填写（必须是绝对路径）。
+#    「SDK 路径配置」一节在本机填写（本机路径或环境变量）。
 
 # 4. 确认本体网络可达（默认 192.168.1.28；底盘 192.168.1.204）
 ping 192.168.1.28
@@ -37,21 +37,24 @@ ping 192.168.1.28
 
 ### SDK 路径配置（绝对路径怎么填）
 
-仓库不内置厂商 SDK，也不写死任何本机路径。`sdk_root` 必须填**本机绝对路径**，
-指向解压后的 SDK 交付根目录（该目录下应有 `linglong_h_sdk/`）。三种写法：
+仓库不内置厂商 SDK，也不写死任何本机路径。`sdk_root` 填**本机路径**（绝对路径，
+或以配置文件所在目录为基准的相对路径），指向解压后的 SDK 交付根目录
+（该目录下应有 `linglong_h_sdk/`）。三种写法：
 
 1. **直接改配置**：编辑 `examples/lingloong/config/robot_config.yaml`，
    把 `hardware.config.sdk_root` 改成本机路径，例如
    Linux `/opt/linglong_h_python_sdk_20261130`、Windows
    `D:/sdk/linglong_h_python_sdk_20261130`（YAML 中用 `/`，不要用 `\`）。
-2. **环境变量**（推荐，不改仓库文件）：配置里保留
-   `sdk_root: "${LINGLOONG_SDK_ROOT}"`，运行前 `export LINGLOONG_SDK_ROOT=/opt/linglong_h_python_sdk_20261130`。
+2. **环境变量**（推荐，不改仓库文件）：`sdk_root` 留空，运行前设置
+   `LINGLOONG_SDK_ROOT`，适配器启动时会自动读取：
+   `export LINGLOONG_SDK_ROOT=/opt/linglong_h_python_sdk_20261130`
+   （`sdk_root` 非空时以配置文件为准，环境变量只在配置留空时生效）。
 3. **现场另存配置**：把 `robot_config.yaml` 复制到仓库外，改好 `sdk_root`
    后用 `--robot-config <你的副本.yaml>` 启动，仓库原文件保持不变。
 
-> 说明：`${VAR}` 环境变量展开由 YAML 加载器统一处理（见仓库根 README
-> 「配置中的环境变量」）。mock 配置（`robot_mock_config.yaml`）不需要 SDK，
-> `sdk_root` 留空即可。
+> 说明：`sdk_root` 既可填绝对路径，也可填相对路径——相对路径以
+> `--robot-config` 所在目录为基准解析。mock 配置（`robot_mock_config.yaml`）
+> 不需要 SDK，`sdk_root` 留空即可。
 
 ⚠️ **安全提醒**：双层 dry_run，真机执行前两层都必须为 `false`：
 - `runtime.dry_run`（sync_client 层）：action 不下发到硬件适配器
@@ -250,7 +253,7 @@ python examples/lingloong/cloud_adapter.py --control-mode nav --nav-route LM4,LM
 
 | 现象 | 排查 |
 |---|---|
-| `cannot import linglong_h_sdk` | 核对 `config.sdk_root` 指向交付根目录（其下有 `linglong_h_sdk/`），并安装其依赖 numpy/PyYAML |
+| `cannot import linglong_h_sdk` | 核对 `config.sdk_root` 或环境变量 `LINGLOONG_SDK_ROOT` 指向交付根目录（其下有 `linglong_h_sdk/`），并安装其依赖 numpy/PyYAML |
 | 观测全 0 / state UDP 超时告警 | 核对本体 IP 与状态口 3333 回包（灵龙 README 的 `read_state.py` 可单验） |
 | 电量为 NaN | 底盘 19204 状态链路异常；不影响其余观测 |
 | 上使能卡住数秒 | `RobotModeManager` 时序即如此（4s@50Hz + 1s）；避免在动作进行中触发 |
