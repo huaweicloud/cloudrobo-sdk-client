@@ -1,4 +1,4 @@
-# 灵龙-H（LingLong-H）真机 R2C 配置（cloudroboclient 统一入口）
+# 灵龙-H（LingLoong-H）真机 R2C 配置（cloudroboclient 统一入口）
 #
 # 接入范围（linglong_h_sdk，UDP 协议）：
 # - 关节：左臂 7 + 右臂 7 + 腰 4 + 头 2 = 20 关节（观测 q/dq/tau；动作为关节目标）
@@ -43,12 +43,14 @@ runtime:
       t: "robot_retract_mode"   # 收拢模式
 
 hardware:
-  type: "linglong"                  # entry point（r2c_sdk.adapters）
+  type: "lingloong"                  # entry point（r2c_sdk.adapters）
   config:
     # ── 灵龙 SDK 交付根目录（其下有 linglong_h_sdk/；懒加载）──────────
-    # 示例：D:/CloudRobo/cloudrobo-sdk-client/linglong_h_python_sdk_20261130
-    # 现场按实际解压路径填写；SDK 依赖 numpy/PyYAML（纯 Python 模块交付）
-    sdk_root: "D:/CloudRobo/cloudrobo-sdk-client/linglong_h_python_sdk_20261130"
+    # 本仓库不带厂商 SDK：现场把 linglong_h_python_sdk_<date> 解压到任意目录
+    # （仓库外或本机任意路径），并把下面的 sdk_root 改成该目录的绝对路径；
+    # 详见 examples/lingloong/lingloong_README.md「SDK 路径配置」。
+    # SDK 依赖 numpy/PyYAML（纯 Python 模块交付）
+    sdk_root: ""                      # 必填：本机 SDK 交付根目录的绝对路径
 
     # ── 本体 UDP（控制 3336 / 状态 3333）────────────────────────────
     ip: "192.168.1.28"
@@ -139,7 +141,7 @@ hardware:
     # 说明：runtime.current_state（会话级周期上报）已废止，状态统一走本绑定。
     # 导航状态：SEER 站点导航任务（灵龙包自有 NavigationState proto）。
     "{project_id}/{device_id}/state/navigation_states":
-      proto: "linglong.navigation_state"
+      proto: "lingloong.navigation_state"
       direction: "publish"
       rate_hz: 2
       collector: "get_navigation_state"
@@ -149,7 +151,7 @@ translator:
 
 # ── 上行：adapter.get_observation() → R2C Observations ────────────────
 device_to_r2c:
-  task: "linglong task"
+  task: "lingloong task"
   mappings:
     - target_key: "joint_states.names"
       source_path: "joint_states.names"
@@ -178,7 +180,7 @@ device_to_r2c:
     # extension 子项；数值用 FLOAT64/INT32 数组，文本用 STRING），云端再组装成
     # r06 的 calibrations：cam_high（头部，960x720，inverse_brown_conrady）、
     # 左右腕（960x540，opencv rational polynomial，按 brown_conrady 8 系数传）。
-    # 来源：linglong camera_intrinsics 归档（设备读取 2026-10-26）。
+    # 来源：lingloong camera_intrinsics 归档（设备读取 2026-10-26）。
     - target_key: "extensions.intrinsics_cam_high_K"
       source_value: [[581.1247100830078, 0.0, 475.2826614379883], [0.0, 580.4024362564087, 367.768271446228], [0.0, 0.0, 1.0]]
       extension: { dtype: FLOAT64, shape: [3, 3] }
@@ -196,7 +198,7 @@ device_to_r2c:
       extension: { dtype: FLOAT64, shape: [5] }
       required: false
     - target_key: "extensions.intrinsics_cam_high_provenance"
-      source_value: 'linglong camera_intrinsics archive 2026-10-26 head_rgb 260922302136'
+      source_value: 'lingloong camera_intrinsics archive 2026-10-26 head_rgb 260922302136'
       extension: { dtype: STRING, shape: [] }
       required: false
     - target_key: "extensions.intrinsics_cam_left_wrist_K"
@@ -216,7 +218,7 @@ device_to_r2c:
       extension: { dtype: FLOAT64, shape: [8] }
       required: false
     - target_key: "extensions.intrinsics_cam_left_wrist_provenance"
-      source_value: 'linglong camera_intrinsics archive 2026-10-26 wrist_left H120UA-I04246106'
+      source_value: 'lingloong camera_intrinsics archive 2026-10-26 wrist_left H120UA-I04246106'
       extension: { dtype: STRING, shape: [] }
       required: false
     - target_key: "extensions.intrinsics_cam_right_wrist_K"
@@ -236,7 +238,7 @@ device_to_r2c:
       extension: { dtype: FLOAT64, shape: [8] }
       required: false
     - target_key: "extensions.intrinsics_cam_right_wrist_provenance"
-      source_value: 'linglong camera_intrinsics archive 2026-10-26 wrist_right H120UA-I04246138'
+      source_value: 'lingloong camera_intrinsics archive 2026-10-26 wrist_right H120UA-I04246138'
       extension: { dtype: STRING, shape: [] }
       required: false
 

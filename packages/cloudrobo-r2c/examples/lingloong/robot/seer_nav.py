@@ -1,4 +1,4 @@
-"""SEER native station-navigation client for the LingLong R2C adapter.
+"""SEER native station-navigation client for the LingLoong R2C adapter.
 
 Implements the device-side half of the R2C navigation contract:
 
@@ -9,7 +9,7 @@ Implements the device-side half of the R2C navigation contract:
 - Teleop start cancels navigation and waits for a confirmed stop.
 
 This module only speaks the SEER TCP task/status protocol; it does not touch
-the LingLong arm SDK.  Navigation state is exposed as a dict for the
+the LingLoong arm SDK.  Navigation state is exposed as a dict for the
 package-local ``NavigationState`` protobuf (see ``navigation_state.py``).
 """
 
@@ -168,7 +168,7 @@ class SeerNavClient:
                 return
             self._stop_event.clear()
             self._thread = threading.Thread(
-                target=self._run, name="linglong-seer-nav", daemon=True
+                target=self._run, name="lingloong-seer-nav", daemon=True
             )
             self._thread.start()
         logger.info("seer navigation client started (host=%s execute=%s)", self.host, self.execute)

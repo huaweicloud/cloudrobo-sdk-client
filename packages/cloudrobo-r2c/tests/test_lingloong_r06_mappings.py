@@ -1,4 +1,4 @@
-"""LingLong r06 cloud/robot config: gripper range handling and intrinsics.
+"""LingLoong r06 cloud/robot config: gripper range handling and intrinsics.
 
 - Observations and the model reply keep grippers in 0..1 (the running r06
   service validates state grippers in 0..1 and already returns 0..1 actions);
@@ -32,8 +32,8 @@ from cloudrobo_r2c.inference.r2c_config_normalizer import normalize_config  # no
 from cloudrobo_r2c.translators.device_translator import ConfigurableDeviceTranslator  # noqa: E402
 from cloudrobo_r2c.translators.model_translator import ConfigurableModelTranslator  # noqa: E402
 
-CONFIG = _PKG_ROOT / "examples" / "linglong" / "config" / "r2c_config_wam_linglong_r06.yaml"
-ROBOT_CONFIG = _PKG_ROOT / "examples" / "linglong" / "config" / "robot_config.yaml"
+CONFIG = _PKG_ROOT / "examples" / "lingloong" / "config" / "r2c_config_wam_lingloong_r06.yaml"
+ROBOT_CONFIG = _PKG_ROOT / "examples" / "lingloong" / "config" / "robot_config.yaml"
 INSTRUCTION = "pick the NONGFU SPRING with your left hand"
 
 INTRINSICS = {

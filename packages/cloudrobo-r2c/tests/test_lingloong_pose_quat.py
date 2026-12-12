@@ -1,4 +1,4 @@
-"""LingLong adapter: xyz+quaternion end-effector poses (observation and action)."""
+"""LingLoong adapter: xyz+quaternion end-effector poses (observation and action)."""
 
 from __future__ import annotations
 
@@ -10,13 +10,13 @@ import pytest
 
 _PKG_ROOT = Path(__file__).resolve().parents[1]
 _SRC = _PKG_ROOT / "src"
-_ADAPTER_DIR = _PKG_ROOT / "examples" / "linglong" / "robot"
+_ADAPTER_DIR = _PKG_ROOT / "examples" / "lingloong" / "robot"
 for path in (_SRC, _ADAPTER_DIR):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 sys.meta_path = [f for f in sys.meta_path if "editable" not in type(f).__name__.lower()]
 
-import linglong_adapter as la  # noqa: E402
+import lingloong_adapter as la  # noqa: E402
 
 
 @pytest.mark.parametrize(
@@ -35,7 +35,7 @@ def test_xyzrpy_quaternion_roundtrip(xyzrpy):
 
 
 def test_observation_contains_quaternion_poses():
-    adapter = la.LingLongMockAdapter({"chassis": {"enabled": True}})
+    adapter = la.LingLoongMockAdapter({"chassis": {"enabled": True}})
     adapter.connect()
     observation = adapter.get_observation()
     poses = observation["end_effector_poses"]
@@ -48,7 +48,7 @@ def test_observation_contains_quaternion_poses():
 
 
 def test_send_action_accepts_quaternion_pose():
-    adapter = la.LingLongMockAdapter({"chassis": {"enabled": True}})
+    adapter = la.LingLoongMockAdapter({"chassis": {"enabled": True}})
     adapter.connect()
     target = [0.4, -0.1, 0.3, 0.0, 0.0, math.sin(0.6), math.cos(0.6)]  # ~72 deg yaw
     normalised = la._eef_pose7(target, "left_eef_quat")
@@ -60,7 +60,7 @@ def test_send_action_accepts_quaternion_pose():
 
 
 def test_send_action_rejects_mixed_pose_representations():
-    adapter = la.LingLongMockAdapter({"chassis": {"enabled": True}})
+    adapter = la.LingLoongMockAdapter({"chassis": {"enabled": True}})
     adapter.connect()
     with pytest.raises(ValueError, match="6-DoF xyzrpy and 7-DoF"):
         adapter.send_action(

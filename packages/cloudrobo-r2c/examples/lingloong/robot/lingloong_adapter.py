@@ -1,6 +1,6 @@
-"""LingLong (灵龙-H) R2C hardware adapter — UDP 控制/状态 SDK 接入。
+"""LingLoong (灵龙-H) R2C hardware adapter — UDP 控制/状态 SDK 接入。
 
-真机链路（LingLongHardwareAdapter，entry point ``linglong``）：
+真机链路（LingLoongHardwareAdapter，entry point ``lingloong``）：
 
 - 连接：懒加载 ``linglong_h_sdk``（UDP SDK，以 Python 源码模块交付，
   ``config.sdk_root`` 指向交付根目录，运行时注入 sys.path 后
@@ -29,7 +29,7 @@
   底盘停车）、``chassis_stop``、``robot_enable_up`` / ``robot_enable_down``、
   ``robot_normal_mode`` / ``robot_retract_mode``。
 
-软件仿真链路（LingLongMockAdapter，entry point ``linglong_mock``）：
+软件仿真链路（LingLoongMockAdapter，entry point ``lingloong_mock``）：
 
 - 无 socket、无 SDK：内部维护 mock 控制帧/状态帧（maniSdkCtrl/Sens
   DataClass 同构字段，纯 list），动作目标按 ``max_joint_speed_rad_s`` /
@@ -70,16 +70,16 @@ N_EEF_POSE = 6  # 末端位姿 xyzrpy（原样直发，不做四元数转换）
 N_EEF_POSE7 = 7  # 末端位姿 xyz + 四元数（x,y,z,qx,qy,qz,qw）
 
 # 关节名（joint_states.names；与 SDK 状态帧拼接顺序一致）
-LINGLONG_JOINT_NAMES: List[str] = (
+LINGLOONG_JOINT_NAMES: List[str] = (
     [f"left_arm_j{i + 1}" for i in range(N_ARM_JOINTS)]
     + [f"right_arm_j{i + 1}" for i in range(N_ARM_JOINTS)]
     + [f"waist_j{i + 1}" for i in range(N_WAIST_JOINTS)]
     + [f"head_j{i + 1}" for i in range(N_HEAD_JOINTS)]
 )
-LEFT_ARM_JOINT_NAMES = LINGLONG_JOINT_NAMES[:N_ARM_JOINTS]
-RIGHT_ARM_JOINT_NAMES = LINGLONG_JOINT_NAMES[N_ARM_JOINTS : 2 * N_ARM_JOINTS]
-WAIST_JOINT_NAMES = LINGLONG_JOINT_NAMES[2 * N_ARM_JOINTS : 2 * N_ARM_JOINTS + N_WAIST_JOINTS]
-HEAD_JOINT_NAMES = LINGLONG_JOINT_NAMES[2 * N_ARM_JOINTS + N_WAIST_JOINTS :]
+LEFT_ARM_JOINT_NAMES = LINGLOONG_JOINT_NAMES[:N_ARM_JOINTS]
+RIGHT_ARM_JOINT_NAMES = LINGLOONG_JOINT_NAMES[N_ARM_JOINTS : 2 * N_ARM_JOINTS]
+WAIST_JOINT_NAMES = LINGLOONG_JOINT_NAMES[2 * N_ARM_JOINTS : 2 * N_ARM_JOINTS + N_WAIST_JOINTS]
+HEAD_JOINT_NAMES = LINGLOONG_JOINT_NAMES[2 * N_ARM_JOINTS + N_WAIST_JOINTS :]
 GRIPPER_NAMES = ["left_gripper", "right_gripper"]
 EEF_POSE_NAMES = ["left_ee", "right_ee", "waist_ee"]  # 观测 end_effector_poses 顺序
 # 左右臂的 xyz+四元数（7 维）位姿，与上面的 6 维 xyzrpy 并存；动作可分时控制。
@@ -200,7 +200,7 @@ def _eef_pose7(values: Any, key: str) -> List[float]:
     return pose[:3] + [v / norm for v in pose[3:7]]
 
 
-def _load_linglong_sdk(sdk_root: str) -> Any:
+def _load_lingloong_sdk(sdk_root: str) -> Any:
     """懒加载灵龙 SDK（sys.path 注入 sdk_root 后 import linglong_h_sdk）。"""
     import sys
 
@@ -285,8 +285,8 @@ class _MockState:
         self.battery_level = 0.87
 
 
-class LingLongHardwareAdapter(IRobotHardwareAdapter):
-    """灵龙-H 真机适配器（entry point ``linglong``）。
+class LingLoongHardwareAdapter(IRobotHardwareAdapter):
+    """灵龙-H 真机适配器（entry point ``lingloong``）。
 
     config（hardware.config）字段::
 
@@ -310,10 +310,10 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
         relative: false        # true 时动作组按叠加（增量）解析
         home_pose: [...]       # go_home 目标（20 关节，弧度）
         home_send_s: 2.0       # go_home 保持帧时长
-        mock:                  # 仅 mock 变体读取（见 LingLongMockAdapter）
+        mock:                  # 仅 mock 变体读取（见 LingLoongMockAdapter）
     """
 
-    # 仿真面开关（类属性）：真机 False；LingLongMockAdapter 置 True。
+    # 仿真面开关（类属性）：真机 False；LingLoongMockAdapter 置 True。
     mock_enabled = False
 
     def __init__(
@@ -424,38 +424,38 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
         if not bool(mode_cfg.get("enable_on_connect", True)):
             return
         mode = str(mode_cfg.get("mode", "autonomous") or "autonomous").lower()
-        logger.info("linglong mode manager: enable_up + %s mode ...", mode)
+        logger.info("lingloong mode manager: enable_up + %s mode ...", mode)
         self._mode_mgr.robot_enable_up()
         if mode == "operation":
             self._mode_mgr.robot_operation_mode()
         else:
             self._mode_mgr.robot_autonomous_mode()
-        logger.info("linglong mode manager: enabled (%s mode)", mode)
+        logger.info("lingloong mode manager: enabled (%s mode)", mode)
 
     # ── lifecycle ────────────────────────────────────────────────────
 
     def connect(self) -> None:
         if self._connected:
-            logger.debug("linglong adapter already connected")
+            logger.debug("lingloong adapter already connected")
             return
         if self._dry_run:
             logger.warning(
                 "hardware dry_run is ENABLED: actions will be logged, never sent to the robot"
             )
         if self.mock_enabled:
-            logger.info("linglong MOCK adapter: in-process simulation (no SDK/socket)")
+            logger.info("lingloong MOCK adapter: in-process simulation (no SDK/socket)")
             self._connected = True
             return
 
         sdk_cfg = self._cfg.get("sdk_root")
         if not sdk_cfg:
             raise ValueError(
-                "linglong adapter requires hardware.config.sdk_root (linglong_h_sdk delivery root)"
+                "lingloong adapter requires hardware.config.sdk_root (linglong_h_sdk delivery root)"
             )
         sdk_root = str(sdk_cfg)
         if not os.path.isabs(sdk_root) and self._config_dir:
             sdk_root = os.path.join(self._config_dir, sdk_root)
-        self._sdk = _load_linglong_sdk(sdk_root)
+        self._sdk = _load_lingloong_sdk(sdk_root)
         chassis_cfg = dict(self._cfg.get("chassis", {}) or {})
         robot = self._sdk.LinglongHSdkClass(
             ip=str(self._cfg.get("ip", self._sdk.DEFAULT_ROBOT_IP)),
@@ -488,7 +488,7 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
             )
             if not ok:
                 logger.warning(
-                    "linglong state UDP not received within timeout; "
+                    "lingloong state UDP not received within timeout; "
                     "observations may be zeros until the robot replies"
                 )
             self._robot = robot
@@ -507,7 +507,7 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
             self._robot = None
             raise
         self._connected = True
-        logger.info("linglong robot connected (ctrl=%s)", robot.peer())
+        logger.info("lingloong robot connected (ctrl=%s)", robot.peer())
 
     def disconnect(self) -> None:
         if self._nav is not None:
@@ -524,11 +524,11 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
                 robot.set_base_vel(0.0, 0.0)
                 robot.send()
             except Exception:
-                logger.warning("linglong chassis stop on disconnect failed", exc_info=True)
+                logger.warning("lingloong chassis stop on disconnect failed", exc_info=True)
             try:
                 robot.close()
             except Exception:
-                logger.warning("linglong robot close failed", exc_info=True)
+                logger.warning("lingloong robot close failed", exc_info=True)
         mgr, self._mode_mgr = self._mode_mgr, None
         if mgr is not None:
             try:
@@ -536,7 +536,7 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
             except Exception:
                 pass
         if self._connected or self.mock_enabled:
-            logger.info("linglong adapter disconnected (mock=%s)", self.mock_enabled)
+            logger.info("lingloong adapter disconnected (mock=%s)", self.mock_enabled)
         self._connected = False
 
     # ── 观测 ─────────────────────────────────────────────────────────
@@ -554,7 +554,7 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
             battery = -1.0
         obs: Dict[str, Any] = {
             "joint_states": {
-                "names": list(LINGLONG_JOINT_NAMES),
+                "names": list(LINGLOONG_JOINT_NAMES),
                 "position": [
                     float(v)
                     for v in (
@@ -621,7 +621,7 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
         else:
             robot = self._robot
             if robot is None:
-                raise RuntimeError("linglong adapter is not connected")
+                raise RuntimeError("lingloong adapter is not connected")
             robot.fetch_robot_state()
             sens = robot.sens
         obs = self._build_observation(sens, images=self._collect_camera_images())
@@ -650,7 +650,7 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
         joint = obs.get("joint_states") or {}
         ee_poses = obs.get("end_effector_poses") or {}
         ee_states = obs.get("end_effector_states") or {}
-        joint_names = list(joint.get("names") or LINGLONG_JOINT_NAMES)
+        joint_names = list(joint.get("names") or LINGLOONG_JOINT_NAMES)
         pose_names = list(ee_poses.get("names") or [])
         state_names = list(ee_states.get("names") or [])
         return {
@@ -715,7 +715,7 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
             poll_hz=float(cam_cfg.get("poll_hz", 30.0)),
         )
         logger.info(
-            "linglong camera UDP pull started (host=%s port=%s ids=%s)",
+            "lingloong camera UDP pull started (host=%s port=%s ids=%s)",
             host,
             port,
             self._camera_id_map,
@@ -727,7 +727,7 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
             try:
                 client.stop()
             except Exception:
-                logger.warning("linglong camera client stop failed", exc_info=True)
+                logger.warning("lingloong camera client stop failed", exc_info=True)
 
     # ── 深度接收（ROS2 深度桥 → 本地 UDP）──────────────────────────
     # 协议：magic "DPTH" + seq(u32) + idx(u16) + cnt(u16) + h(u16) + w(u16)
@@ -748,10 +748,10 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
         self._depth_sock = sock
         self._depth_stop.clear()
         self._depth_thread = threading.Thread(
-            target=self._depth_loop, name="linglong-depth", daemon=True
+            target=self._depth_loop, name="lingloong-depth", daemon=True
         )
         self._depth_thread.start()
-        logger.info("linglong depth receiver started (udp :%d)", port)
+        logger.info("lingloong depth receiver started (udp :%d)", port)
 
     def _stop_depth_receiver(self) -> None:
         self._depth_stop.set()
@@ -817,7 +817,7 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
             import cv2
             import numpy as np
         except ImportError:  # pragma: no cover - 环境缺 opencv
-            logger.warning("linglong camera needs opencv-python-headless")
+            logger.warning("lingloong camera needs opencv-python-headless")
             return None
         arr = cv2.imdecode(np.frombuffer(frame.jpg_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
         if arr is None:
@@ -884,13 +884,13 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
         has_eef_quat = any(k in command for k in ACTION_EEF_QUAT_KEYS)
         if has_eef and has_eef_quat:
             raise ValueError(
-                "linglong action cannot mix 6-DoF xyzrpy and 7-DoF "
+                "lingloong action cannot mix 6-DoF xyzrpy and 7-DoF "
                 "xyz+quaternion end-effector targets: send one representation "
                 "per action"
             )
         if has_joint and (has_eef or has_eef_quat):
             raise ValueError(
-                "linglong action cannot mix joint and end-effector targets: "
+                "lingloong action cannot mix joint and end-effector targets: "
                 "control frame mode=0/1 is exclusive"
             )
         if has_eef or has_eef_quat:
@@ -924,11 +924,11 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
         has_eef_quat = any(k in command for k in ACTION_EEF_QUAT_KEYS)
         if has_eef and has_eef_quat:
             raise ValueError(
-                "linglong action cannot mix 6-DoF xyzrpy and 7-DoF "
+                "lingloong action cannot mix 6-DoF xyzrpy and 7-DoF "
                 "xyz+quaternion end-effector targets"
             )
         if has_joint and (has_eef or has_eef_quat):
-            raise ValueError("linglong action cannot mix joint and end-effector targets")
+            raise ValueError("lingloong action cannot mix joint and end-effector targets")
         if has_eef or has_eef_quat:
             ctrl.mode = _MODE_EEF
         elif has_joint:
@@ -1008,7 +1008,7 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
         """
         unknown = sorted(k for k in command if k not in ACTION_KNOWN_KEYS)
         if unknown:
-            raise ValueError(f"unknown linglong action key(s): {unknown}")
+            raise ValueError(f"unknown lingloong action key(s): {unknown}")
 
         # 遥操会话开始 = 运动权切换：先取消导航并确认停稳，失败则拒绝遥操。
         teleop_cmd = command.get(ACTION_TELEOP_COMMAND_KEY)
@@ -1080,7 +1080,7 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
 
         robot = self._robot
         if robot is None:
-            raise RuntimeError("linglong adapter is not connected")
+            raise RuntimeError("lingloong adapter is not connected")
         with self._send_lock:
             self._apply_action_to_ctrl(motion)
             robot.send()
@@ -1119,7 +1119,7 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
                 robot.send()
                 time.sleep(period)
                 frames += 1
-        logger.info("linglong go_home done (%d keep-alive frames)", frames)
+        logger.info("lingloong go_home done (%d keep-alive frames)", frames)
 
     def send_robot_mode_command(self, action: str) -> None:
         """灵龙模式包命令：enable_up / enable_down / normal / retract。"""
@@ -1127,7 +1127,7 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
             logger.info("[DRY_RUN] robot_mode_command: %s", action)
             return
         if self.mock_enabled:
-            logger.info("[MOCK] linglong robot_mode_command: %s", action)
+            logger.info("[MOCK] lingloong robot_mode_command: %s", action)
             return
         self._ensure_mode_manager()
         if self._mode_mgr is None:
@@ -1147,12 +1147,12 @@ class LingLongHardwareAdapter(IRobotHardwareAdapter):
             elif action == "retract":
                 self._mode_mgr.robot_retract_mode()
             else:
-                raise ValueError(f"unknown linglong robot mode action: {action!r}")
-        logger.info("linglong robot mode command done: %s", action)
+                raise ValueError(f"unknown lingloong robot mode action: {action!r}")
+        logger.info("lingloong robot mode command done: %s", action)
 
 
-class LingLongMockAdapter(LingLongHardwareAdapter):
-    """软件仿真适配器（entry point ``linglong_mock``）。
+class LingLoongMockAdapter(LingLoongHardwareAdapter):
+    """软件仿真适配器（entry point ``lingloong_mock``）。
 
     无 socket、无 SDK：mock 控制帧/状态帧在进程内闭环，动作目标限速
     平滑逼近，观测/动作与真机面同一上层逻辑，用于无硬件 dry-run 联调
@@ -1174,28 +1174,28 @@ class LingLongMockAdapter(LingLongHardwareAdapter):
             return
         self._mock_last_step = time.monotonic()
         self._connected = True
-        logger.info("linglong MOCK adapter connected (in-process simulation)")
+        logger.info("lingloong MOCK adapter connected (in-process simulation)")
 
     def disconnect(self) -> None:
         self._connected = False
-        logger.info("linglong MOCK adapter disconnected")
+        logger.info("lingloong MOCK adapter disconnected")
 
 
-def create_linglong_adapter(
+def create_lingloong_adapter(
     config: Mapping[str, Any], **extra_kwargs: Any
-) -> LingLongHardwareAdapter:
+) -> LingLoongHardwareAdapter:
     """Entry-point factory for the real-robot adapter (r2c_sdk.adapters).
 
     ``raw_sdk_robot_factory`` 等仅 SDK 内部其它类型使用的注入参数在此
     剥除，``_config_dir``（相对 sdk_root 解析基准）正常透传。
     """
     extra_kwargs.pop("raw_sdk_robot_factory", None)
-    return LingLongHardwareAdapter(config=dict(config or {}), **extra_kwargs)
+    return LingLoongHardwareAdapter(config=dict(config or {}), **extra_kwargs)
 
 
-def create_linglong_mock_adapter(
+def create_lingloong_mock_adapter(
     config: Mapping[str, Any], **extra_kwargs: Any
-) -> LingLongMockAdapter:
+) -> LingLoongMockAdapter:
     """Entry-point factory for the software-simulation adapter."""
     extra_kwargs.pop("raw_sdk_robot_factory", None)
-    return LingLongMockAdapter(config=dict(config or {}), **extra_kwargs)
+    return LingLoongMockAdapter(config=dict(config or {}), **extra_kwargs)

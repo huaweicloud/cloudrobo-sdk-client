@@ -5,9 +5,9 @@ requires = ["setuptools>=64", "grpcio-tools>=1.80,<1.83"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "linglong-robot"
+name = "lingloong-robot"
 version = "0.1.0"
-description = "LingLong-H (灵龙-H) R2C adapter package — out-of-tree example adapter"
+description = "LingLoong-H (灵龙-H) R2C adapter package — out-of-tree example adapter"
 requires-python = ">=3.10"
 # 依赖 hw-cloudrobo-r2c（同仓开发环境已 editable 安装；此处不声明，
 # 避免从索引拉取）。真机 vendor UDP SDK（linglong_h_sdk）由
@@ -15,32 +15,32 @@ requires-python = ">=3.10"
 # 需 numpy/PyYAML，无 pip 包）。
 dependencies = []
 
-# 本包独立于 SDK 安装树（examples/linglong/robot 即 linglong_robot 包根），
+# 本包独立于 SDK 安装树（examples/lingloong/robot 即 lingloong_robot 包根），
 # 以"三方适配器"模式经 entry-points 注册（与 examples/songyi/robot 同模式）：
-#   安装：uv pip install -e examples/linglong/robot
+#   安装：uv pip install -e examples/lingloong/robot
 [tool.setuptools]
-package-dir = { "linglong_robot" = "." }
+package-dir = { "lingloong_robot" = "." }
 packages = [
-    "linglong_robot",
-    "linglong_robot.models",
-    "linglong_robot.models.generated",
-    "linglong_robot.proto",
+    "lingloong_robot",
+    "lingloong_robot.models",
+    "lingloong_robot.models.generated",
+    "lingloong_robot.proto",
 ]
 
 [tool.setuptools.package-data]
-"linglong_robot.proto" = ["*.proto"]
+"lingloong_robot.proto" = ["*.proto"]
 
 # 构建时自动编译灵龙包自有 proto（navigation_state.proto），
 # 生成 models/generated/navigation_state_pb2.py（不入库）。
 [tool.setuptools.cmdclass]
-compile_protobuf = "linglong_robot._build_commands.CompileProtobufCommand"
-build_py = "linglong_robot._build_commands.BuildPyWithProtobuf"
-egg_info = "linglong_robot._build_commands.EggInfoWithProtobuf"
-build_editable = "linglong_robot._build_commands.BuildEditableWithProtobuf"
+compile_protobuf = "lingloong_robot._build_commands.CompileProtobufCommand"
+build_py = "lingloong_robot._build_commands.BuildPyWithProtobuf"
+egg_info = "lingloong_robot._build_commands.EggInfoWithProtobuf"
+build_editable = "lingloong_robot._build_commands.BuildEditableWithProtobuf"
 
 [project.entry-points."r2c_sdk.adapters"]
-linglong = "linglong_robot.linglong_adapter:create_linglong_adapter"
-linglong_mock = "linglong_robot.linglong_adapter:create_linglong_mock_adapter"
+lingloong = "lingloong_robot.lingloong_adapter:create_lingloong_adapter"
+lingloong_mock = "lingloong_robot.lingloong_adapter:create_lingloong_mock_adapter"
 
 [project.entry-points."r2c_sdk.protos"]
-"linglong.navigation_state" = "linglong_robot.navigation_state:NavigationState"
+"lingloong.navigation_state" = "lingloong_robot.navigation_state:NavigationState"

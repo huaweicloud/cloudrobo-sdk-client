@@ -1,4 +1,4 @@
-"""NavigationState wrapper for the LingLong adapter package.
+"""NavigationState wrapper for the LingLoong adapter package.
 
 The proto lives in this package (``proto/navigation_state.proto``) and is
 compiled to ``models/generated/navigation_state_pb2.py`` at build time; it is
