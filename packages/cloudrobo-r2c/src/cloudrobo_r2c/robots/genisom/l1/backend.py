@@ -56,7 +56,8 @@ class NativeBackend:
         process = self.process
         if process is None or process.poll() is not None:
             raise RuntimeError("Native L1 helper is not running")
-        assert process.stdin is not None and process.stdout is not None
+        if process.stdin is None or process.stdout is None:
+            raise RuntimeError("Native L1 helper pipes are not available")
         self.request_id += 1
         command = {"id": self.request_id, "op": op, **fields}
         try:
@@ -78,7 +79,8 @@ class NativeBackend:
         process, self.process = self.process, None
         if process is None:
             return
-        assert process.stdin is not None and process.stdout is not None
+        if process.stdin is None or process.stdout is None:
+            raise RuntimeError("Native L1 helper pipes are not available")
         try:
             process.stdin.close()  # EOF lets the helper neutralize motion before exiting.
         except BrokenPipeError:

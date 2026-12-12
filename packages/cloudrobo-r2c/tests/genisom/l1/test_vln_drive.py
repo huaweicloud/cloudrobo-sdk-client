@@ -59,7 +59,9 @@ class VLNDriveTests(unittest.TestCase):
         adapter.connect()
         self.addCleanup(adapter.disconnect)
 
-    def send(self, obs_id, value=PATH):
+    def send(self, obs_id, value=None):
+        if value is None:
+            value = PATH
         field = (
             ("genisom_l1_primitive", ExtensionValue.from_string(value))
             if isinstance(value, str)

@@ -80,24 +80,31 @@ def main() -> int:
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 16002
     fps = float(sys.argv[2]) if len(sys.argv) > 2 else 5.0
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8 << 20)
-    rclpy.init()
-    node = DepthNode(sock, port, fps)
-    threading.Thread(target=rclpy.spin, args=(node,), daemon=True).start()
-    print(f"[depth-bridge] running -> 127.0.0.1:{port} @{fps}fps", flush=True)
     try:
-        while rclpy.ok():
-            time.sleep(5)
-            with LOCK:
-                print(
-                    f"[depth-bridge] frames={STATE['frames']} packets={STATE['sent']}",
-                    flush=True,
-                )
-    except KeyboardInterrupt:
-        pass
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8 << 20)
+        rclpy.init()
+        try:
+            node = DepthNode(sock, port, fps)
+            try:
+                threading.Thread(target=rclpy.spin, args=(node,), daemon=True).start()
+                print(f"[depth-bridge] running -> 127.0.0.1:{port} @{fps}fps", flush=True)
+                try:
+                    while rclpy.ok():
+                        time.sleep(5)
+                        with LOCK:
+                            print(
+                                f"[depth-bridge] frames={STATE['frames']} packets={STATE['sent']}",
+                                flush=True,
+                            )
+                except KeyboardInterrupt:
+                    print("[depth-bridge] interrupted; shutting down", flush=True)
+            finally:
+                node.destroy_node()
+        finally:
+            # rclpy.init() 与 shutdown() 成对（异常路径同样释放）
+            rclpy.shutdown()
     finally:
-        node.destroy_node()
-        rclpy.shutdown()
+        sock.close()
     return 0
 
 
