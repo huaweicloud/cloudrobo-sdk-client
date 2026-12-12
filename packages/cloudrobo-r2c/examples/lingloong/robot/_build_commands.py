@@ -1,4 +1,4 @@
-"""Setuptools build commands for the LingLong adapter package.
+"""Setuptools build commands for the LingLoong adapter package.
 
 Compiles the package-local proto tree at build time (same pattern as the
 official SDK's ``src/cloudrobo_r2c/_build_commands.py``):
@@ -51,7 +51,7 @@ def compile_protobuf_files() -> None:
 
 
 class CompileProtobufCommand(Command):
-    description = "Compile LingLong navigation_state protobuf"
+    description = "Compile LingLoong navigation_state protobuf"
     user_options: list[tuple[str, str | None, str]] = []
 
     def initialize_options(self) -> None:

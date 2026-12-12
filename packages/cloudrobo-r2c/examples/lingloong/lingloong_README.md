@@ -1,4 +1,4 @@
-# 灵龙-H（LingLong-H）R2C 接入启动指南
+# 灵龙-H（LingLoong-H）R2C 接入启动指南
 
 灵龙-H 全身（双臂 7+7 / 腰 4 / 头 2 / 双夹爪 / 末端位姿 / 底盘）经官方
 `linglong_h_sdk`（UDP：控制 3336、状态 3333、模式 4141、底盘 TCP
@@ -7,8 +7,8 @@ entry-points 注册（与 `examples/songyi/robot` 同模式）：
 
 | entry point | 说明 |
 |---|---|
-| `linglong` | 真机（`hardware.type: "linglong"`） |
-| `linglong_mock` | 软件仿真，无 SDK/无 socket（`hardware.type: "linglong_mock"`） |
+| `lingloong` | 真机（`hardware.type: "lingloong"`） |
+| `lingloong_mock` | 软件仿真，无 SDK/无 socket（`hardware.type: "lingloong_mock"`） |
 
 ## 0. 前置准备
 
@@ -24,16 +24,34 @@ pip install -e ".[client,cloud-adapter]"      # 源码改动即时生效
 # 运行时使用仓库源码，改代码无需重新安装。
 
 # 2. 安装本适配器包（注册 entry points）
-uv pip install -e examples/linglong/robot    # 或 pip install -e ...
+uv pip install -e examples/lingloong/robot    # 或 pip install -e ...
 
 # 3. 灵龙 SDK 交付目录（纯 Python 模块，需 numpy/PyYAML）
 #    robot_config.yaml 的 config.sdk_root 指向其根目录
-#    （linglong_h_sdk/ 的上一级），例如：
-#    D:/CloudRobo/cloudrobo-sdk-client/linglong_h_python_sdk_20261130
+#    （linglong_h_sdk/ 的上一级）。SDK 不随仓库分发，路径按
+#    「SDK 路径配置」一节在本机填写（必须是绝对路径）。
 
 # 4. 确认本体网络可达（默认 192.168.1.28；底盘 192.168.1.204）
 ping 192.168.1.28
 ```
+
+### SDK 路径配置（绝对路径怎么填）
+
+仓库不内置厂商 SDK，也不写死任何本机路径。`sdk_root` 必须填**本机绝对路径**，
+指向解压后的 SDK 交付根目录（该目录下应有 `linglong_h_sdk/`）。三种写法：
+
+1. **直接改配置**：编辑 `examples/lingloong/config/robot_config.yaml`，
+   把 `hardware.config.sdk_root` 改成本机路径，例如
+   Linux `/opt/linglong_h_python_sdk_20261130`、Windows
+   `D:/sdk/linglong_h_python_sdk_20261130`（YAML 中用 `/`，不要用 `\`）。
+2. **环境变量**（推荐，不改仓库文件）：配置里保留
+   `sdk_root: "${LINGLOONG_SDK_ROOT}"`，运行前 `export LINGLOONG_SDK_ROOT=/opt/linglong_h_python_sdk_20261130`。
+3. **现场另存配置**：把 `robot_config.yaml` 复制到仓库外，改好 `sdk_root`
+   后用 `--robot-config <你的副本.yaml>` 启动，仓库原文件保持不变。
+
+> 说明：`${VAR}` 环境变量展开由 YAML 加载器统一处理（见仓库根 README
+> 「配置中的环境变量」）。mock 配置（`robot_mock_config.yaml`）不需要 SDK，
+> `sdk_root` 留空即可。
 
 ⚠️ **安全提醒**：双层 dry_run，真机执行前两层都必须为 `false`：
 - `runtime.dry_run`（sync_client 层）：action 不下发到硬件适配器
@@ -52,7 +70,7 @@ ping 192.168.1.28
 
 ```bash
 python -m cloudrobo_r2c.cloudroboclient \
-    --robot-config examples/linglong/config/robot_config.yaml \
+    --robot-config examples/lingloong/config/robot_config.yaml \
     --bundle       config/cert_xxx.zip
 ```
 
@@ -60,12 +78,12 @@ python -m cloudrobo_r2c.cloudroboclient \
 
 ```bash
 python -m cloudrobo_r2c.cloudroboclient \
-    --robot-config examples/linglong/config/robot_config.yaml
+    --robot-config examples/lingloong/config/robot_config.yaml
 ```
 
 **Mock 仿真（无硬件）**：把 `--robot-config` 换成
-`examples/linglong/config/robot_mock_config.yaml`（entry point
-`linglong_mock`；观测/动作进程内闭环，关节/末端按限速平滑逼近）。
+`examples/lingloong/config/robot_mock_config.yaml`（entry point
+`lingloong_mock`；观测/动作进程内闭环，关节/末端按限速平滑逼近）。
 
 | 参数 | 说明 |
 |---|---|
@@ -99,11 +117,11 @@ python -m cloudrobo_r2c.tools.custom_topic_listener \
     --topic-name '{project_id}/{device_id}/device/camera_capability' --timeout 60
 
 # 终端 3：云适配器（订阅观测 → round-robin 回发 ≥3 个安全动作）
-python examples/linglong/cloud_adapter.py --control-mode seq6        # 6 组往返序列（默认）
-python examples/linglong/cloud_adapter.py --control-mode joint      # 关节+夹爪
-python examples/linglong/cloud_adapter.py --control-mode cartesian  # 末端位姿（观测基准 ±2cm 微动）
-python examples/linglong/cloud_adapter.py --control-mode chassis    # 底盘扩展通道（默认只发停车帧）
-python examples/linglong/cloud_adapter.py --control-mode chassis --chassis-vx 0.1  # 现场确认后匀速
+python examples/lingloong/cloud_adapter.py --control-mode seq6        # 6 组往返序列（默认）
+python examples/lingloong/cloud_adapter.py --control-mode joint      # 关节+夹爪
+python examples/lingloong/cloud_adapter.py --control-mode cartesian  # 末端位姿（观测基准 ±2cm 微动）
+python examples/lingloong/cloud_adapter.py --control-mode chassis    # 底盘扩展通道（默认只发停车帧）
+python examples/lingloong/cloud_adapter.py --control-mode chassis --chassis-vx 0.1  # 现场确认后匀速
 ```
 
 推荐顺序：
@@ -133,10 +151,10 @@ python examples/linglong/cloud_adapter.py --control-mode chassis --chassis-vx 0.
 
 ```bash
 # 单站（LM1）；goal_id 由云端生成，不使用 action timestamp
-python examples/linglong/cloud_adapter.py --control-mode nav --nav-station LM1
+python examples/lingloong/cloud_adapter.py --control-mode nav --nav-station LM1
 
 # 多点固定路径（第一站必须是当前站）
-python examples/linglong/cloud_adapter.py --control-mode nav --nav-route LM4,LM7,LM1
+python examples/lingloong/cloud_adapter.py --control-mode nav --nav-route LM4,LM7,LM1
 ```
 
 - 下行仍走 `action.extensions`：`nav_goal` / `nav_route` / `nav_goal_id` /

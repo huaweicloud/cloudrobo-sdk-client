@@ -1,6 +1,6 @@
 syntax = "proto3";
 
-package r2c_sdk.linglong;
+package r2c_sdk.lingloong;
 
 import "google/protobuf/timestamp.proto";
 
@@ -8,14 +8,14 @@ option java_package = "com.huawei.cloudrobo.r2csdk.proto";
 option java_outer_classname = "NavigationStateProto";
 option java_multiple_files = false;
 
-// Local copy of the 7-DoF pose payload used by the LingLong adapter package.
+// Local copy of the 7-DoF pose payload used by the LingLoong adapter package.
 // Kept package-local so this proto does not depend on r2c core protos.
 message Pose7D {
   repeated double data = 1;
 }
 
 // Navigation task state published on
-// {project_id}/{device_id}/state/navigation_states by the LingLong r2c client.
+// {project_id}/{device_id}/state/navigation_states by the LingLoong r2c client.
 message NavigationState {
   google.protobuf.Timestamp timestamp = 1;
   string source = 2;              // "seer"

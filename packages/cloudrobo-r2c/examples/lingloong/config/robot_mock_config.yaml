@@ -1,7 +1,7 @@
 # 灵龙-H Mock 全链路配置（无 SDK / 无 socket / 无真机）
 #
-# 与 robot_config.yaml 同构，核心差异：hardware.type=linglong_mock——
-# LingLongMockAdapter 进程内仿真（mock 控制帧/状态帧同构字段，纯 list）：
+# 与 robot_config.yaml 同构，核心差异：hardware.type=lingloong_mock——
+# LingLoongMockAdapter 进程内仿真（mock 控制帧/状态帧同构字段，纯 list）：
 # - 观测：joint_states（20 关节）/ end_effector_poses（左/右臂+腰末端）/
 #   end_effector_states（夹爪）/ extensions.chassis（底盘速度+电量）全组可读，
 #   数值由仿真线程按动作目标限速平滑逼近（get_observation 每帧推进）
@@ -9,7 +9,7 @@
 #   max_joint_speed_rad_s（1.5 rad/s）/ max_tcp_speed_m_s（0.25 m/s）
 #   限速逼近；关节组与末端组互斥与真机一致
 # - mock 不连任何硬件，用于 dry-run 链路联调与 CI 冒烟；真机接入用
-#   robot_config.yaml（entry point linglong）
+#   robot_config.yaml（entry point lingloong）
 #
 # 安全提示：mock 模式不会驱动任何真实硬件；切回真机务必还原
 # robot_config.yaml 并确认双层 dry_run 与急停值守。
@@ -36,7 +36,7 @@ runtime:
       b: "chassis_stop"
 
 hardware:
-  type: "linglong_mock"             # entry point（r2c_sdk.adapters）
+  type: "lingloong_mock"             # entry point（r2c_sdk.adapters）
   config:
     dry_run: false
     relative: false
@@ -65,7 +65,7 @@ translator:
   type: "configurable"
 
 device_to_r2c:
-  task: "linglong mock task"
+  task: "lingloong mock task"
   mappings:
     - target_key: "joint_states.names"
       source_path: "joint_states.names"

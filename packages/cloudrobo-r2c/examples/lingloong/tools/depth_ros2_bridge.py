@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ROS2 深度图 → 本地 UDP 深度桥（供 linglong adapter 组装观测）。
+"""ROS2 深度图 → 本地 UDP 深度桥（供 lingloong adapter 组装观测）。
 
 订阅 ``/camera/head/depth/image_raw``（16UC1），按 fps 把 zlib 压缩的原始
 uint16 深度图分片发到本地 UDP 端口（默认 127.0.0.1:16002）。adapter 侧接收
