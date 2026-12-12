@@ -115,6 +115,17 @@ def _expand_by_name(
     values = list(group.get(field) or [])
     if not names:
         return
+    if values and len(values) != len(names):
+        # Pairing silently stops at the shorter side; a mismatch between the
+        # names and values channels is a device/config problem worth a warning.
+        logger.warning(
+            "%s.%s: %d names but %d values; pairing the common prefix only. Names: %s",
+            section,
+            field,
+            len(names),
+            len(values),
+            names,
+        )
     nested: Dict[str, Any] = {}
     for name, value in zip(names, values):
         key = _side_of(name) if section != "joint_states" else str(name)
@@ -150,13 +161,24 @@ def _drop_empty_targets(command: Mapping[str, Any]) -> Dict[str, Any]:
     return {key: value for key, value in command.items() if not _is_empty_value(value)}
 
 
-def _apply_mapper(mapper: ConfigDrivenMapper | None, payload: Mapping[str, Any]) -> Any:
+def _apply_mapper(
+    mapper: ConfigDrivenMapper | None, payload: Mapping[str, Any], *, section: str
+) -> Any:
     """Map *payload* through *mapper*, or pass it through when no mapper exists.
 
     Shared by ``device_to_r2c`` / ``r2c_to_device`` / ``teleop_to_device`` so all
     three follow the same "configured rules, otherwise raw payload" contract.
+
+    *section* names the direction in the failure message: the three directions
+    share one rule engine, so the bare "the convert rule is ..." text alone
+    cannot tell which of them failed.
     """
-    return mapper.map(payload) if mapper is not None else dict(payload)
+    if mapper is None:
+        return dict(payload)
+    try:
+        return mapper.map(payload)
+    except Exception as e:
+        raise ValueError(f"Failed to map the payload ({section}): {e}") from None
 
 
 class ConfigurableDeviceTranslator(IDeviceTranslator):
@@ -185,14 +207,19 @@ class ConfigurableDeviceTranslator(IDeviceTranslator):
         if self._obs_mapper:
             incomplete = self._obs_mapper.check_completeness(mapping)
             if incomplete.get("required"):
-                not_ready: list[str] = []
-                if incomplete.get("required"):
-                    not_ready.extend(incomplete["required"])
-                if incomplete.get("optional"):
-                    not_ready.extend(incomplete["optional"])
+                not_ready: list[str] = list(incomplete["required"])
+                # Optional sources are listed too, but flagged as optional: only
+                # the required ones cause the skip.
+                not_ready.extend(f"{item} (optional)" for item in incomplete.get("optional", []))
+                # Same hint as the cloud side: for each missing required source,
+                # the keys the observation carries at that level.
+                missing = self._obs_mapper.describe_missing_sources(
+                    mapping, what="device observation"
+                )
                 logger.warning(
-                    "Observation incomplete - skipping tick. Not ready: %s",
+                    "Observation incomplete - skipping tick. Not ready: %s%s",
                     ", ".join(not_ready),
+                    f". Missing required sources: {'; '.join(missing)}" if missing else "",
                 )
                 return None  # sentinel: skip this tick
 
@@ -201,7 +228,7 @@ class ConfigurableDeviceTranslator(IDeviceTranslator):
             "task": self._default_task,
             "id": next_global_observation_id(),
         }
-        mapped = _apply_mapper(self._obs_mapper, mapping)
+        mapped = _apply_mapper(self._obs_mapper, mapping, section="device_to_r2c")
 
         observation_dict.update(mapped)
         # No fallback here: a failure to build the Observation model is a
@@ -209,12 +236,25 @@ class ConfigurableDeviceTranslator(IDeviceTranslator):
         # mapped dict instead used to mask the root cause - the dict lacks
         # timestamp/task and would later fail in publish_observations with
         # a misleading "Missing required field(s): timestamp, task".
-        return Observations.from_dict(observation_dict)
+        try:
+            return Observations.from_dict(observation_dict)
+        except Exception as e:
+            hint = (
+                ""
+                if self._obs_mapper
+                else " (no device_to_r2c mappings configured; the raw device "
+                "observation was passed through)"
+            )
+            raise ValueError(
+                f"Failed to build the R2C observation from the mapped device data: {e}{hint}"
+            ) from None
 
     def r2c_to_device(self, action_step: Mapping[str, Any]) -> Any:
         return _drop_empty_targets(
             _apply_mapper(
-                self._r2c_to_device_mapper, _payload_to_mapping(action_step, action_step)
+                self._r2c_to_device_mapper,
+                _payload_to_mapping(action_step, action_step),
+                section="r2c_to_device",
             )
         )
 
@@ -229,7 +269,9 @@ class ConfigurableDeviceTranslator(IDeviceTranslator):
         field, so the adapter holds that side at its current device value.
         """
         mapped = _apply_mapper(
-            self._teleop_to_device_mapper, _payload_to_mapping(frame, frame)
+            self._teleop_to_device_mapper,
+            _payload_to_mapping(frame, frame),
+            section="teleop_to_device",
         )
         return _drop_empty_targets(mapped)
 
