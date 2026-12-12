@@ -635,13 +635,16 @@ class ConfigDrivenMapper:
                     incomplete["optional"].append(f"{source_desc} (None)")
         return incomplete
 
-    def describe_missing_sources(self, source: Mapping[str, Any]) -> List[str]:
+    def describe_missing_sources(
+        self, source: Mapping[str, Any], *, what: str = "model output"
+    ) -> List[str]:
         """Describe required sources absent from *source*, with the keys present.
 
         ``check_completeness`` only names the missing field. Where a missing
-        field is a hard failure (model output → R2C) the log should also show
-        what the payload does carry *at that level*: the top-level keys for a
-        plain key, or the keys of the level where a dotted lookup stops.
+        field matters the log should also show what the payload does carry *at
+        that level*: the top-level keys for a plain key, or the keys of the
+        level where a dotted lookup stops. *what* names the payload in the
+        message (``model output`` or ``device observation``).
         """
         described: List[str] = []
         for rule in self.rules:
@@ -652,7 +655,7 @@ class ConfigDrivenMapper:
             except (KeyError, IndexError):
                 described.append(
                     f"{_rule_source_repr(rule)} for target '{rule.target}': "
-                    f"{_missing_source_hint(source, rule)}"
+                    f"{_missing_source_hint(source, rule, what=what)}"
                 )
             except Exception:
                 # Any other failure (e.g. a bad name ref) is already reported
@@ -1085,20 +1088,23 @@ def _dotted_breakpoint(
     return None, None
 
 
-def _missing_source_hint(payload: Mapping[str, Any], rule: MapperRule) -> str:
-    """Describe the model-output keys instead of dumping the whole output.
+def _missing_source_hint(
+    payload: Mapping[str, Any], rule: MapperRule, *, what: str = "model output"
+) -> str:
+    """Describe the keys a payload carries instead of dumping the whole payload.
 
     With ``use_lookup_dotted`` (the default) the source is a dotted path, so
     the top-level keys alone cannot show where the lookup misses: the message
     also names the keys at the deepest resolving prefix. With
     ``use_lookup_dotted: false`` the source is a literal key and the top-level
-    keys are directly comparable.
+    keys are directly comparable. *what* names the payload in the message
+    (``model output`` or ``device observation``).
     """
     keys = _brief_keys(payload)
     if rule.source and not rule.use_lookup_dotted:
         return (
             f"source '{rule.source}' is a literal key (use_lookup_dotted=false); "
-            f"the model output keys are {keys}"
+            f"the {what} keys are {keys}"
         )
     if rule.source and rule.use_lookup_dotted and "." in rule.source:
         prefix, prefix_keys = _dotted_breakpoint(payload, rule.source)
@@ -1106,9 +1112,9 @@ def _missing_source_hint(payload: Mapping[str, Any], rule: MapperRule) -> str:
             return (
                 f"source '{rule.source}' is looked up as a dotted path and breaks "
                 f"at '{prefix}', whose keys are {prefix_keys}; "
-                f"the model output keys are {keys}"
+                f"the {what} keys are {keys}"
             )
-    return f"the model output keys are {keys}"
+    return f"the {what} keys are {keys}"
 
 
 def _first_non_empty(mapping: Mapping[str, Any], *, keys: Sequence[str]) -> Optional[Any]:
