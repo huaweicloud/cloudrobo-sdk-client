@@ -635,6 +635,31 @@ class ConfigDrivenMapper:
                     incomplete["optional"].append(f"{source_desc} (None)")
         return incomplete
 
+    def describe_missing_sources(self, source: Mapping[str, Any]) -> List[str]:
+        """Describe required sources absent from *source*, with the keys present.
+
+        ``check_completeness`` only names the missing field. Where a missing
+        field is a hard failure (model output → R2C) the log should also show
+        what the payload does carry *at that level*: the top-level keys for a
+        plain key, or the keys of the level where a dotted lookup stops.
+        """
+        described: List[str] = []
+        for rule in self.rules:
+            if not rule.required or rule.default is not None or rule.source_value is not None:
+                continue
+            try:
+                _resolve_rule_value(source, rule)
+            except (KeyError, IndexError):
+                described.append(
+                    f"{_rule_source_repr(rule)} for target '{rule.target}': "
+                    f"{_missing_source_hint(source, rule)}"
+                )
+            except Exception:
+                # Any other failure (e.g. a bad name ref) is already reported
+                # by ``check_completeness`` with its own reason.
+                continue
+        return described
+
     def _apply_transforms(self, value: Any, rule: MapperRule, context: Any = None) -> Any:
         if not rule.transforms:
             return value
