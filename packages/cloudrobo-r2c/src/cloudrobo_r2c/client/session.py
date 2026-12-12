@@ -24,8 +24,8 @@ from cloudrobo_r2c.common.models import (
     ObservationsH264,
 )
 from cloudrobo_r2c.common.utils.h264_decoder import H264Decoder
-from cloudrobo_r2c.common.utils.logging_sanitizer import fmt_size
 from cloudrobo_r2c.common.utils.h264_encoder import H264ImageEncoder
+from cloudrobo_r2c.common.utils.logging_sanitizer import fmt_size
 
 from ._heartbeat_loop import HeartbeatLoop, HeartbeatReportStats
 from ._time_utils import _now_ms, _safe_error
@@ -44,7 +44,7 @@ try:
 except Exception:
     observation_pb2 = None
 
-from cloudrobo_r2c.transport import ITransport, ZenohTransport
+from cloudrobo_r2c.transport import ITransport
 
 
 @dataclass
@@ -279,6 +279,35 @@ class R2CSession:
             except Exception as e:
                 logger.error(
                     "Error parsing action: %s. Payload size: %d bytes",
+                    e,
+                    len(payload),
+                )
+
+        self.transport.subscribe(topic, _wrapper)
+
+    # ── teleop 帧（teleop.proto → TeleopFrame，teleop/actions 话题）──────
+
+    def subscribe_teleop_actions(
+        self,
+        callback: Callable[[Any], None],
+        target_device_id: Optional[str] = None,
+    ) -> None:
+        """Subscribe ``{project}/{device}/teleop/actions`` and decode TeleopFrame.
+
+        回调收到 ``TeleopFrame``；解码失败只记录错误日志，不中断订阅。
+        """
+        from cloudrobo_r2c.common.models import TeleopFrame
+
+        dev_id = target_device_id if target_device_id else self.device_id
+        topic = f"{self.project_id}/{dev_id}/teleop/actions"
+
+        def _wrapper(payload: bytes):
+            try:
+                frame = TeleopFrame.from_protobuf(payload)
+                callback(frame)
+            except Exception as e:
+                logger.error(
+                    "Error parsing teleop frame: %s. Payload size: %d bytes",
                     e,
                     len(payload),
                 )
@@ -697,6 +726,7 @@ class R2CSession:
         self,
         adapter: Any = None,
         camera_streaming_cfg: Any = None,
+        device_id_override: Optional[str] = None,
     ) -> Any:
         """启动相机推流服务（注入帧槽、订阅命令、上报能力）。
 
@@ -711,6 +741,8 @@ class R2CSession:
         Args:
             adapter: 硬件适配器（可选，需实现 ICameraFrameSource）。
             camera_streaming_cfg: 相机推流配置（CameraStreamingConfig 或 dict）。
+            device_id_override: 能力上报使用的 cloud device_id（bundle 模式下
+               取平台 robot_id；缺省用本会话 device_id）。
         """
         from cloudrobo_r2c.core.interfaces import ICameraFrameSource
 
@@ -720,6 +752,8 @@ class R2CSession:
         self._set_frame_source(frame_source)
 
         mgr = self.camera_manager
+        if device_id_override:
+            mgr._device_id_override = str(device_id_override)
         if camera_streaming_cfg is not None and hasattr(mgr, "_cfg"):
             mgr._cfg = mgr._normalize_cfg(camera_streaming_cfg)
         mgr.initialize()

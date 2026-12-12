@@ -31,3 +31,6 @@ packages/cloudrobo-r2c/src/cloudrobo_r2c/common/models/generated/
 # ---- OS ----
 .DS_Store
 Thumbs.db
+
+# LingLong package-local generated protobuf
+packages/cloudrobo-r2c/examples/*/robot/models/generated/

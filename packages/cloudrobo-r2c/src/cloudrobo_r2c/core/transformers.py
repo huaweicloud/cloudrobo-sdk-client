@@ -2,19 +2,20 @@
 
 from __future__ import annotations
 
+import array
 import base64
 import logging
 import math
-import array
+from collections.abc import Iterable
 from dataclasses import dataclass
 from importlib import import_module
-from typing import Any, Callable, Dict, Mapping, Sequence
-from collections.abc import Iterable
+from typing import Any, Callable, Dict, Mapping, Sequence, Union
+
 import numpy as np
 
-logger = logging.getLogger(__name__)
-
 from cloudrobo_r2c.core.interfaces import IValueTransformer
+
+logger = logging.getLogger(__name__)
 
 
 def _encode_ndarray_png(value: Any) -> bytes:
@@ -68,20 +69,14 @@ def _decode_bytes_to_ndarray(value: Any, config: Any) -> "np.ndarray":
     if not isinstance(value, (bytes, bytearray)):
         raise TypeError("bytes_to_ndarray expects bytes or bytearray input")
     if not isinstance(config, Mapping):
-        raise ValueError(
-            "bytes_to_ndarray requires a config mapping with at least 'dtype'"
-        )
+        raise ValueError("bytes_to_ndarray requires a config mapping with at least 'dtype'")
     dtype_str = config.get("dtype")
     if not isinstance(dtype_str, str):
-        raise ValueError(
-            "bytes_to_ndarray config: 'dtype' must be a string, e.g. 'float32'"
-        )
+        raise ValueError("bytes_to_ndarray config: 'dtype' must be a string, e.g. 'float32'")
     try:
         dtype = np.dtype(dtype_str)
     except TypeError as exc:
-        raise ValueError(
-            f"bytes_to_ndarray config: invalid dtype {dtype_str!r}: {exc}"
-        ) from exc
+        raise ValueError(f"bytes_to_ndarray config: invalid dtype {dtype_str!r}: {exc}") from exc
 
     arr = np.frombuffer(value, dtype=dtype)
 
@@ -133,8 +128,7 @@ def _validate_image_codec_config(config: Any, *, name: str = "") -> None:
         quality = config.get("quality")
         if quality is not None and not isinstance(quality, (int, float)):
             raise ValueError(
-                f"{name} config: 'quality' must be an integer (0-100), "
-                f"got {type(quality).__name__}"
+                f"{name} config: 'quality' must be an integer (0-100), got {type(quality).__name__}"
             )
     else:
         raise ValueError(
@@ -144,18 +138,14 @@ def _validate_image_codec_config(config: Any, *, name: str = "") -> None:
     if quality is not None:
         q = int(quality)
         if q < 0 or q > 100:
-            raise ValueError(
-                f"{name} config: quality must be 0-100, got {q}"
-            )
+            raise ValueError(f"{name} config: quality must be 0-100, got {q}")
 
 
 def _ros_image_to_ndarray(value: Any) -> Any:
 
     for required in ("height", "width", "encoding", "data"):
         if not hasattr(value, required):
-            raise TypeError(
-                "ros_image_to_ndarray expects a sensor_msgs.msg.Image-like input"
-            )
+            raise TypeError("ros_image_to_ndarray expects a sensor_msgs.msg.Image-like input")
 
     height = int(value.height)
     width = int(value.width)
@@ -183,9 +173,7 @@ def _ros_image_to_ndarray(value: Any) -> Any:
     raw = np.frombuffer(bytes(value.data), dtype=dtype)
     expected = height * width * channels
     if raw.size < expected:
-        raise ValueError(
-            "sensor_msgs.msg.Image data is too small for the declared image shape"
-        )
+        raise ValueError("sensor_msgs.msg.Image data is too small for the declared image shape")
     raw = raw[:expected]
     if channels == 1:
         return raw.reshape((height, width))
@@ -212,8 +200,7 @@ def _ros_compressed_image_to_ndarray(value: Any) -> Any:
 
     if not hasattr(value, "data"):
         raise TypeError(
-            "ros_compressed_image_to_ndarray expects "
-            "a sensor_msgs.msg.CompressedImage-like input"
+            "ros_compressed_image_to_ndarray expects a sensor_msgs.msg.CompressedImage-like input"
         )
     encoded = np.frombuffer(bytes(value.data), dtype=np.uint8)
     decoded = cv2.imdecode(encoded, cv2.IMREAD_UNCHANGED)
@@ -231,9 +218,7 @@ def _list_to_ros_float64_multi_array(value: Any) -> Any:
         ) from e
 
     if isinstance(value, (str, bytes, bytearray)):
-        raise TypeError(
-            "list_to_ros_float64_multi_array expects a sequence of numeric values"
-        )
+        raise TypeError("list_to_ros_float64_multi_array expects a sequence of numeric values")
 
     sequence = list(value)
     message = Float64MultiArray()
@@ -245,9 +230,7 @@ def _list_to_ros_joint_state(value: Any, config: Any = None) -> Any:
     try:
         from sensor_msgs.msg import JointState
     except ImportError as e:  # pragma: no cover - depends on ROS runtime
-        raise ImportError(
-            "list_to_ros_joint_state requires sensor_msgs.msg.JointState"
-        ) from e
+        raise ImportError("list_to_ros_joint_state requires sensor_msgs.msg.JointState") from e
 
     if isinstance(value, (str, bytes, bytearray)):
         raise TypeError("list_to_ros_joint_state expects a sequence of joint values")
@@ -354,8 +337,7 @@ def _select_joints_by_name(value, config=None):
     source_names = [str(n) for n in raw_names]
     if not source_names:
         logger.warning(
-            "select_joints_by_name: input 'name'/'names' list is empty; "
-            "passing through unchanged"
+            "select_joints_by_name: input 'name'/'names' list is empty; passing through unchanged"
         )
         return value
 
@@ -370,17 +352,14 @@ def _select_joints_by_name(value, config=None):
 def _warn_select_config_not_mapping(config):
     """Guard log: non-Mapping select_joints_by_name config. (Bug fix.)"""
     logger.warning(
-        "select_joints_by_name: config is not a mapping (%s); "
-        "passing through unchanged",
+        "select_joints_by_name: config is not a mapping (%s); passing through unchanged",
         type(config).__name__ if config is not None else "NoneType",
     )
 
 
 def _select_target_names(config):
     """Return the configured ordered joint names to keep (stripped/truthy)."""
-    return [
-        str(n).strip() for n in config.get("names", []) if str(n).strip()
-    ]
+    return [str(n).strip() for n in config.get("names", []) if str(n).strip()]
 
 
 def _select_raw_names(value):
@@ -400,9 +379,7 @@ def _select_raw_names(value):
 
 def _select_build_index_map(source_names, target_names):
     """Map target names to source indices; missing targets get -1, listed."""
-    name_to_source_idx = {
-        name: idx for idx, name in enumerate(source_names)
-    }
+    name_to_source_idx = {name: idx for idx, name in enumerate(source_names)}
     indices = []
     missing = []
     for target in target_names:
@@ -443,14 +420,14 @@ def _select_filter_fields(value, source_names, target_names, indices):
                     "select_joints_by_name: joint-data field %r has "
                     "length %d but source_names has %d elements; "
                     "passing through unchanged (input may be malformed)",
-                    key, len(val), len(source_names),
+                    key,
+                    len(val),
+                    len(source_names),
                 )
             result[key] = val
             continue
 
-        result[key] = _select_filter_one_field(
-            val, source_names, target_names, indices, key
-        )
+        result[key] = _select_filter_one_field(val, source_names, target_names, indices, key)
     return result
 
 
@@ -467,13 +444,13 @@ def _select_filter_one_field(val, source_names, target_names, indices, key):
         else:
             filtered.append(0.0)
     return filtered
+
+
 def _scalar_to_step_motor_gripper(value: Any, config: Any = None) -> Any:
     try:
         from step_motor.msg import Motor
     except ImportError as e:  # pragma: no cover - depends on ROS runtime
-        raise ImportError(
-            "scalar_to_step_motor_gripper requires step_motor.msg.Motor"
-        ) from e
+        raise ImportError("scalar_to_step_motor_gripper requires step_motor.msg.Motor") from e
 
     numeric = float(value)
     if config is None:
@@ -567,16 +544,12 @@ def _normalize_index_part(item: Any) -> Any:
     if isinstance(item, str) and item.strip() == ":":
         return None
     if item is None or isinstance(item, bool):
-        raise ValueError(
-            f"invalid index component {item!r}: expected int, or ':'"
-        )
+        raise ValueError(f"invalid index component {item!r}: expected int, or ':'")
     if isinstance(item, int):
         if item < 0:
             raise ValueError(f"index component must be >= 0, got {item!r}")
         return item
-    raise ValueError(
-        f"invalid index component {item!r}: expected int, or ':'"
-    )
+    raise ValueError(f"invalid index component {item!r}: expected int, or ':'")
 
 
 def normalize_index(index: Any) -> Any:
@@ -600,9 +573,7 @@ def normalize_index(index: Any) -> Any:
         if index < 0:
             raise ValueError(f"index must be >= 0, got {index!r}")
         return index
-    raise ValueError(
-        f"index must be an int or a list, got {type(index).__name__!r}"
-    )
+    raise ValueError(f"index must be an int or a list, got {type(index).__name__!r}")
 
 
 def _index_nested_list(value: Any, parts: list) -> Any:
@@ -646,9 +617,7 @@ def _index_spec(index: Any) -> Any:
         if p is None or (isinstance(p, str) and p.strip() == ":"):
             out.append(None)
         elif isinstance(p, str):
-            raise ValueError(
-                f"invalid index component {p!r}: expected int, or ':'"
-            )
+            raise ValueError(f"invalid index component {p!r}: expected int, or ':'")
         else:
             out.append(p)
     return out
@@ -687,11 +656,81 @@ def _index_sequence(value: Any, config: Any = None) -> Any:
 
 
 @dataclass(frozen=True)
+class JsonLoadsTransformer(IValueTransformer):
+    """Parse a JSON string (or UTF-8 bytes) into a Python object.
+
+    Useful for structured values carried inside a STRING extension (e.g. the
+    three-camera intrinsics JSON in ``extensions.intrinsics``).
+    """
+
+    def transform(self, value: Any, config: Any = None, context: Any = None) -> Any:
+        import json
+
+        if isinstance(value, (bytes, bytearray)):
+            value = bytes(value).decode("utf-8")
+        if not isinstance(value, str):
+            raise TypeError(
+                f"json_loads expects a JSON string or bytes input, got {type(value).__name__}"
+            )
+        return json.loads(value)
+
+
+@dataclass(frozen=True)
+class ThresholdBinaryTransformer(IValueTransformer):
+    """Binarise values with a threshold: ``value >= threshold -> high`` else ``low``.
+
+    Works on scalars, lists/tuples and numpy arrays. Config::
+
+        {"threshold": 0.5, "high": 1.0, "low": 0.0}
+    """
+
+    def transform(self, value: Any, config: Any = None, context: Any = None) -> Any:
+        config = config or {}
+        threshold = float(config.get("threshold", 0.5))
+        high = float(config.get("high", 1.0))
+        low = float(config.get("low", 0.0))
+        if isinstance(value, np.ndarray):
+            return np.where(value >= threshold, high, low).astype(np.float64)
+        if isinstance(value, (list, tuple)):
+            result = [high if float(item) >= threshold else low for item in value]
+            return tuple(result) if isinstance(value, tuple) else result
+        return high if float(value) >= threshold else low
+
+    @staticmethod
+    def validate_config(config: Any) -> None:
+        if config is None:
+            return
+        if not isinstance(config, dict):
+            raise ValueError("threshold_binary config must be a mapping")
+        for key in ("threshold", "high", "low"):
+            if key in config:
+                float(config[key])
+
+
+@dataclass(frozen=True)
 class ToFloatTransformer(IValueTransformer):
     """Convert a scalar value to float."""
 
     def transform(self, value: Any, config: Any = None, context: Any = None) -> Any:
         return float(value)
+
+
+@dataclass(frozen=True)
+class OneMinusTransformer(IValueTransformer):
+    """``1 - value``（标量或逐元素）：0↔1 触发值/夹爪等归一化量反转。
+
+    典型用途：操作端 grip 按住=0、松开=1，而设备夹爪 0=张开、1=闭合时，
+    配置一条 ``transforms: one_minus`` 即完成方向对齐。
+    """
+
+    def transform(self, value: Any, config: Any = None, context: Any = None) -> Any:
+        if isinstance(value, bool):
+            return 1.0 - float(value)
+        if isinstance(value, (list, tuple)):
+            return [1.0 - float(v) for v in value]
+        if isinstance(value, np.ndarray):
+            return 1.0 - value.astype(np.float64)
+        return 1.0 - float(value)
 
 
 @dataclass(frozen=True)
@@ -762,9 +801,7 @@ class SliceTransformer(IValueTransformer):
         for k in keys:
             v = config[k]
             if not isinstance(v, int) or v < 0:
-                raise ValueError(
-                    f"slice config '{k}' must be a non-negative integer, got {v!r}"
-                )
+                raise ValueError(f"slice config '{k}' must be a non-negative integer, got {v!r}")
 
 
 @dataclass(frozen=True)
@@ -780,9 +817,7 @@ class IndexTransformer(IValueTransformer):
             raise ValueError("index config must be a mapping with 'index' key")
         idx = config["index"]
         if not isinstance(idx, int) or idx < 0:
-            raise ValueError(
-                f"index config 'index' must be a non-negative integer, got {idx!r}"
-            )
+            raise ValueError(f"index config 'index' must be a non-negative integer, got {idx!r}")
 
 
 @dataclass(frozen=True)
@@ -846,14 +881,10 @@ class ListToRosJointStateTransformer(IValueTransformer):
         if config is None:
             return
         if not isinstance(config, dict):
-            raise ValueError(
-                "list_to_ros_joint_state config must be a mapping or None"
-            )
+            raise ValueError("list_to_ros_joint_state config must be a mapping or None")
         for key in ("names", "velocity", "effort"):
             if key in config and not isinstance(config[key], list):
-                raise ValueError(
-                    f"list_to_ros_joint_state config '{key}' must be a list"
-                )
+                raise ValueError(f"list_to_ros_joint_state config '{key}' must be a list")
 
 
 @dataclass(frozen=True)
@@ -880,19 +911,13 @@ class SelectJointsByNameTransformer(IValueTransformer):
     def validate_config(config: Any) -> None:
         if config is None:
             raise ValueError(
-                "select_joints_by_name config is required (e.g. "
-                "{names: [joint_1, joint_2]})"
+                "select_joints_by_name config is required (e.g. {names: [joint_1, joint_2]})"
             )
         if not isinstance(config, dict):
-            raise ValueError(
-                "select_joints_by_name config must be a mapping"
-            )
+            raise ValueError("select_joints_by_name config must be a mapping")
         names = config.get("names")
         if not isinstance(names, list) or not names:
-            raise ValueError(
-                "select_joints_by_name config must contain a non-empty "
-                "'names' list"
-            )
+            raise ValueError("select_joints_by_name config must contain a non-empty 'names' list")
         for i, name in enumerate(names):
             if not isinstance(name, str) or not name.strip():
                 raise ValueError(
@@ -913,14 +938,10 @@ class ListToRosMoveRequestTransformer(IValueTransformer):
         if config is None:
             return
         if not isinstance(config, dict):
-            raise ValueError(
-                "list_to_ros_move_request config must be a mapping or None"
-            )
+            raise ValueError("list_to_ros_move_request config must be a mapping or None")
         for num_key in ("speed", "acc", "mvtime", "mvradii"):
             if num_key in config and not isinstance(config[num_key], (int, float)):
-                raise ValueError(
-                    f"list_to_ros_move_request config '{num_key}' must be numeric"
-                )
+                raise ValueError(f"list_to_ros_move_request config '{num_key}' must be numeric")
 
 
 class ScalarToStepMotorGripperTransformer(IValueTransformer):
@@ -932,9 +953,7 @@ class ScalarToStepMotorGripperTransformer(IValueTransformer):
     @staticmethod
     def validate_config(config: Any) -> None:
         if config is not None and not isinstance(config, dict):
-            raise ValueError(
-                "scalar_to_step_motor_gripper config must be a mapping"
-            )
+            raise ValueError("scalar_to_step_motor_gripper config must be a mapping")
 
 
 class ScalarToStepMotorGripperDebounceTransformer(IValueTransformer):
@@ -951,9 +970,7 @@ class ScalarToStepMotorGripperDebounceTransformer(IValueTransformer):
         elif isinstance(config, Mapping):
             cfg = config
         else:
-            raise TypeError(
-                "scalar_to_step_motor_gripper_debounce config must be a mapping"
-            )
+            raise TypeError("scalar_to_step_motor_gripper_debounce config must be a mapping")
 
         open_threshold = float(cfg.get("open_threshold", 80.0))
         close_threshold = float(cfg.get("close_threshold", 20.0))
@@ -988,9 +1005,7 @@ class ScalarToStepMotorGripperDebounceTransformer(IValueTransformer):
         if config is None:
             return
         if not isinstance(config, dict):
-            raise ValueError(
-                "scalar_to_step_motor_gripper_debounce config must be a mapping"
-            )
+            raise ValueError("scalar_to_step_motor_gripper_debounce config must be a mapping")
         open_threshold = float(config.get("open_threshold", 80.0))
         close_threshold = float(config.get("close_threshold", 20.0))
         consecutive_required = int(config.get("consecutive_required", 10))
@@ -1015,9 +1030,7 @@ class NdarrayToJpegTransformer(IValueTransformer):
     quality: int = 95
 
     def transform(self, value: Any, config: Any = None, context: Any = None) -> Any:
-        return _encode_ndarray_jpeg(
-            value, quality=_quality_from_config(config, self.quality)
-        )
+        return _encode_ndarray_jpeg(value, quality=_quality_from_config(config, self.quality))
 
     @staticmethod
     def validate_config(config: Any) -> None:
@@ -1119,9 +1132,7 @@ class NdarrayToWebpTransformer(IValueTransformer):
     quality: int = 80
 
     def transform(self, value: Any, config: Any = None, context: Any = None) -> Any:
-        return _encode_ndarray_webp(
-            value, quality=_quality_from_config(config, self.quality)
-        )
+        return _encode_ndarray_webp(value, quality=_quality_from_config(config, self.quality))
 
     @staticmethod
     def validate_config(config: Any) -> None:
@@ -1163,13 +1174,10 @@ class BytesToNdarrayTransformer(IValueTransformer):
             )
         if not isinstance(config, Mapping):
             raise ValueError(
-                f"bytes_to_ndarray config must be a mapping, "
-                f"got {type(config).__name__}"
+                f"bytes_to_ndarray config must be a mapping, got {type(config).__name__}"
             )
         if "dtype" not in config:
-            raise ValueError(
-                "bytes_to_ndarray config missing required key 'dtype'"
-            )
+            raise ValueError("bytes_to_ndarray config missing required key 'dtype'")
         if not isinstance(config["dtype"], str):
             raise ValueError(
                 "bytes_to_ndarray config: 'dtype' must be a string, "
@@ -1180,8 +1188,7 @@ class BytesToNdarrayTransformer(IValueTransformer):
             np.dtype(config["dtype"])
         except TypeError as exc:
             raise ValueError(
-                f"bytes_to_ndarray config: invalid dtype "
-                f"{config['dtype']!r}: {exc}"
+                f"bytes_to_ndarray config: invalid dtype {config['dtype']!r}: {exc}"
             ) from exc
         if "shape" in config:
             shape = config["shape"]
@@ -1193,13 +1200,11 @@ class BytesToNdarrayTransformer(IValueTransformer):
             for i, dim in enumerate(shape):
                 if not isinstance(dim, int):
                     raise ValueError(
-                        f"bytes_to_ndarray config: shape[{i}] must be an "
-                        f"integer, got {dim!r}"
+                        f"bytes_to_ndarray config: shape[{i}] must be an integer, got {dim!r}"
                     )
                 if dim < -1:
                     raise ValueError(
-                        f"bytes_to_ndarray config: shape[{i}] must be >= -1, "
-                        f"got {dim!r}"
+                        f"bytes_to_ndarray config: shape[{i}] must be >= -1, got {dim!r}"
                     )
 
 
@@ -1334,9 +1339,7 @@ class DecodeImageTransformer(IValueTransformer):
     def validate_config(config: Any) -> None:
         target = str(config or "bgr").strip().lower()
         if target not in {"bgr", "rgb", "gray"}:
-            raise ValueError(
-                f"decode_image config must be 'bgr', 'rgb', or 'gray', got {config!r}"
-            )
+            raise ValueError(f"decode_image config must be 'bgr', 'rgb', or 'gray', got {config!r}")
 
 
 @dataclass(frozen=True)
@@ -1372,14 +1375,10 @@ class ResizeTransformer(IValueTransformer):
 
         if not isinstance(value, np.ndarray):
             raise TypeError("resize expects numpy.ndarray input")
-        if not isinstance(config, Sequence) or isinstance(
-            config, (str, bytes, bytearray)
-        ):
+        if not isinstance(config, Sequence) or isinstance(config, (str, bytes, bytearray)):
             raise TypeError("resize config must be [height, width]")
         if len(config) != 2:
-            raise ValueError(
-                "resize config must contain exactly two items: [height, width]"
-            )
+            raise ValueError("resize config must contain exactly two items: [height, width]")
         height, width = int(config[0]), int(config[1])
         if height <= 0 or width <= 0:
             raise ValueError("resize dimensions must be > 0")
@@ -1387,9 +1386,7 @@ class ResizeTransformer(IValueTransformer):
 
     @staticmethod
     def validate_config(config: Any) -> None:
-        if not isinstance(config, (list, tuple)) or isinstance(
-            config, (str, bytes, bytearray)
-        ):
+        if not isinstance(config, (list, tuple)) or isinstance(config, (str, bytes, bytearray)):
             raise ValueError("resize config must be [height, width]")
         if len(config) != 2:
             raise ValueError("resize config must be [height, width]")
@@ -1404,15 +1401,15 @@ class ResizeTransformer(IValueTransformer):
 
 
 _REGION_PRESETS: Dict[str, tuple] = {
-    "top_left":      (0.0, 0.5, 0.0, 0.5),
-    "top_right":     (0.0, 0.5, 0.5, 1.0),
-    "bottom_left":   (0.5, 1.0, 0.0, 0.5),
-    "bottom_right":  (0.5, 1.0, 0.5, 1.0),
-    "left_half":     (0.0, 1.0, 0.0, 0.5),
-    "right_half":    (0.0, 1.0, 0.5, 1.0),
-    "top_half":      (0.0, 0.5, 0.0, 1.0),
-    "bottom_half":   (0.5, 1.0, 0.0, 1.0),
-    "center":        (0.25, 0.75, 0.25, 0.75),
+    "top_left": (0.0, 0.5, 0.0, 0.5),
+    "top_right": (0.0, 0.5, 0.5, 1.0),
+    "bottom_left": (0.5, 1.0, 0.0, 0.5),
+    "bottom_right": (0.5, 1.0, 0.5, 1.0),
+    "left_half": (0.0, 1.0, 0.0, 0.5),
+    "right_half": (0.0, 1.0, 0.5, 1.0),
+    "top_half": (0.0, 0.5, 0.0, 1.0),
+    "bottom_half": (0.5, 1.0, 0.0, 1.0),
+    "center": (0.25, 0.75, 0.25, 0.75),
 }
 
 
@@ -1434,17 +1431,14 @@ def _parse_crop_config(config: Any) -> tuple:
             return None, config["box"]
         return None, None
 
-    raise TypeError(
-        "crop config must be a string (region name) or mapping with 'region' or 'box'"
-    )
+    raise TypeError("crop config must be a string (region name) or mapping with 'region' or 'box'")
 
 
 def _resolve_crop_region(region_name: str, h: int, w: int) -> tuple:
     """Resolve a named region preset to pixel coordinates ``(y1, y2, x1, x2)``."""
     if region_name not in _REGION_PRESETS:
         raise ValueError(
-            f"crop: unknown region '{region_name}', "
-            f"supported: {', '.join(sorted(_REGION_PRESETS))}"
+            f"crop: unknown region '{region_name}', supported: {', '.join(sorted(_REGION_PRESETS))}"
         )
     y1_r, y2_r, x1_r, x2_r = _REGION_PRESETS[region_name]
     return (int(y1_r * h), int(y2_r * h), int(x1_r * w), int(x2_r * w))
@@ -1517,30 +1511,21 @@ class CropTransformer(IValueTransformer):
             return
         if isinstance(config, dict):
             if "region" in config and "box" in config:
-                raise ValueError(
-                    "crop config: 'region' and 'box' are mutually exclusive"
-                )
+                raise ValueError("crop config: 'region' and 'box' are mutually exclusive")
             if "region" in config:
                 region = str(config["region"]).strip().lower()
                 if region not in _REGION_PRESETS:
-                    raise ValueError(
-                        f"crop: unknown region {region!r}"
-                    )
+                    raise ValueError(f"crop: unknown region {region!r}")
             if "box" in config:
                 box = config["box"]
                 if not isinstance(box, (list, tuple)) or len(box) != 4:
-                    raise ValueError(
-                        "crop config: 'box' must be [y1, y2, x1, x2]"
-                    )
+                    raise ValueError("crop config: 'box' must be [y1, y2, x1, x2]")
                 for v in box:
                     if not isinstance(v, (int, float)):
-                        raise ValueError(
-                            f"crop config: box values must be numbers, got {v!r}"
-                        )
+                        raise ValueError(f"crop config: box values must be numbers, got {v!r}")
             return
         raise ValueError(
-            "crop config must be a region name string or "
-            "a mapping with 'region' or 'box'"
+            "crop config must be a region name string or a mapping with 'region' or 'box'"
         )
 
 
@@ -1566,9 +1551,8 @@ class FormatTransformer(IValueTransformer):
     def validate_config(config: Any) -> None:
         target = str(config or "").strip().upper()
         if target not in {"HWC", "CHW"}:
-            raise ValueError(
-                f"format config must be 'HWC' or 'CHW', got {config!r}"
-            )
+            raise ValueError(f"format config must be 'HWC' or 'CHW', got {config!r}")
+
 
 @dataclass(frozen=True)
 class TransposeTransformer(IValueTransformer):
@@ -1583,14 +1567,11 @@ class TransposeTransformer(IValueTransformer):
     @staticmethod
     def validate_config(config: Any) -> None:
         if not isinstance(config, (list, tuple)):
-            raise ValueError(
-                f"transpose config must be List[int], got {config!r}"
-            )
+            raise ValueError(f"transpose config must be List[int], got {config!r}")
         for x in config:
             if not isinstance(x, int):
-                raise ValueError(
-                    f"transpose config must be List[int], got {config!r}"
-                )
+                raise ValueError(f"transpose config must be List[int], got {config!r}")
+
 
 @dataclass(frozen=True)
 class NormalizeTransformer(IValueTransformer):
@@ -1629,17 +1610,13 @@ class NormalizeTransformer(IValueTransformer):
             raise ValueError("normalize config must be a mapping")
         norm_type = str(config.get("type", "scale")).strip().lower()
         if norm_type != "scale":
-            raise ValueError(
-                f"normalize.type must be 'scale', got {norm_type!r}"
-            )
+            raise ValueError(f"normalize.type must be 'scale', got {norm_type!r}")
         target_range = config.get("range", [0.0, 1.0])
         if not isinstance(target_range, (list, tuple)) or len(target_range) != 2:
             raise ValueError("normalize.range must be [min, max]")
         t_min, t_max = float(target_range[0]), float(target_range[1])
         if t_min >= t_max:
-            raise ValueError(
-                f"normalize.range max must be > min, got [{t_min}, {t_max}]"
-            )
+            raise ValueError(f"normalize.range max must be > min, got [{t_min}, {t_max}]")
         s_min = float(config.get("source_min", 0.0))
         s_max = float(config.get("source_max", 255.0))
         if s_min >= s_max:
@@ -1677,7 +1654,7 @@ class R1GripperValueToJointTransformer(IValueTransformer):
         gripper_value = float(value)
 
         # 根据原始代码逻辑，模型输出值需要除以2000
-        gripper_value = gripper_value / 2000.
+        gripper_value = gripper_value / 2000.0
         return [gripper_value, gripper_value]
 
 
@@ -1708,7 +1685,7 @@ class R1GripperJointToValueTransformer(IValueTransformer):
         # 确保输入是列表或数组
         if isinstance(value, (list, tuple)):
             joint_positions = list(value)
-        elif hasattr(value, 'tolist'):
+        elif hasattr(value, "tolist"):
             joint_positions = value.tolist()
         else:
             raise TypeError("moz1_extract_gripper_states expects list or array input")
@@ -1718,14 +1695,26 @@ class R1GripperJointToValueTransformer(IValueTransformer):
         left_gripper_idx = cfg.get("left_gripper_idx", None)  # 默认左夹爪wide1_joint索引
         right_gripper_idx = cfg.get("right_gripper_idx", None)  # 默认右夹爪wide1_joint索引
 
-        if left_gripper_idx is None or left_gripper_idx < 0 or left_gripper_idx + 1 >= len(joint_positions):
+        if (
+            left_gripper_idx is None
+            or left_gripper_idx < 0
+            or left_gripper_idx + 1 >= len(joint_positions)
+        ):
             raise ValueError("Invalid left_gripper_idx configuration")
-        if right_gripper_idx is None or right_gripper_idx < 0 or right_gripper_idx + 1 >= len(joint_positions):
+        if (
+            right_gripper_idx is None
+            or right_gripper_idx < 0
+            or right_gripper_idx + 1 >= len(joint_positions)
+        ):
             raise ValueError("Invalid right_gripper_idx configuration")
 
         # 转换为二值化状态
-        left_gripper_state = (joint_positions[left_gripper_idx] + joint_positions[left_gripper_idx+1]) * 1000
-        right_gripper_state = (joint_positions[right_gripper_idx] + joint_positions[right_gripper_idx+1]) * 1000
+        left_gripper_state = (
+            joint_positions[left_gripper_idx] + joint_positions[left_gripper_idx + 1]
+        ) * 1000
+        right_gripper_state = (
+            joint_positions[right_gripper_idx] + joint_positions[right_gripper_idx + 1]
+        ) * 1000
 
         return [left_gripper_state, right_gripper_state]
 
@@ -1827,7 +1816,7 @@ class QinglongExtractGripperStatesTransformer(IValueTransformer):
         # 确保输入是列表或数组
         if isinstance(value, (list, tuple)):
             joint_positions = list(value)
-        elif hasattr(value, 'tolist'):
+        elif hasattr(value, "tolist"):
             joint_positions = value.tolist()
         else:
             raise TypeError("extract_gripper_states expects list or array input")
@@ -2023,7 +2012,7 @@ class Moz1ExtractGripperStatesTransformer(IValueTransformer):
         # 确保输入是列表或数组
         if isinstance(value, (list, tuple)):
             joint_positions = list(value)
-        elif hasattr(value, 'tolist'):
+        elif hasattr(value, "tolist"):
             joint_positions = value.tolist()
         else:
             raise TypeError("moz1_extract_gripper_states expects list or array input")
@@ -2032,12 +2021,8 @@ class Moz1ExtractGripperStatesTransformer(IValueTransformer):
         # left_hand_wide1_joint, right_hand_wide1_joint
         # 这些索引需要根据实际的joint_states中的顺序确定
         cfg = config if isinstance(config, Mapping) else {}
-        left_gripper_idx = cfg.get(
-            "left_gripper_wide1_idx", 20
-        )  # 默认左夹爪wide1_joint索引
-        right_gripper_idx = cfg.get(
-            "right_gripper_wide1_idx", 28
-        )  # 默认右夹爪wide1_joint索引
+        left_gripper_idx = cfg.get("left_gripper_wide1_idx", 20)  # 默认左夹爪wide1_joint索引
+        right_gripper_idx = cfg.get("right_gripper_wide1_idx", 28)  # 默认右夹爪wide1_joint索引
 
         # 提取夹爪关节位置
         left_gripper_pos = (
@@ -2096,8 +2081,8 @@ class JakaGripperValueToJointsTransformer(IValueTransformer):
         # 根据 jaka_gripper_controller.cpp 的逻辑转换
         # 输出2维数组: [5.76*(x-0.1), -5.76*(x-0.1)]
         return [
-            5.76 * (gripper_value - 0.1),   # left_finger_joint
-            -5.76 * (gripper_value - 0.1)   # right_finger_joint
+            5.76 * (gripper_value - 0.1),  # left_finger_joint
+            -5.76 * (gripper_value - 0.1),  # right_finger_joint
         ]
 
 
@@ -2130,7 +2115,7 @@ class JakaExtractGripperStateTransformer(IValueTransformer):
         # 确保输入是列表或数组
         if isinstance(value, (list, tuple)):
             joint_positions = list(value)
-        elif hasattr(value, 'tolist'):
+        elif hasattr(value, "tolist"):
             joint_positions = value.tolist()
         else:
             raise TypeError("jaka_extract_gripper_state expects list or array input")
@@ -2171,15 +2156,13 @@ class ParallelGripperFingersToStrokeTransformer(IValueTransformer):
     def transform(self, value: Any, config: Any = None, context: Any = None) -> Any:
         if isinstance(value, (str, bytes, bytearray, Mapping)):
             raise TypeError(
-                "parallel_gripper_fingers_to_stroke expects a 2-element "
-                "sequence [left, right]"
+                "parallel_gripper_fingers_to_stroke expects a 2-element sequence [left, right]"
             )
         try:
             left, right = value
         except (TypeError, ValueError) as exc:
             raise ValueError(
-                "parallel_gripper_fingers_to_stroke expects a 2-element "
-                "sequence [left, right]"
+                "parallel_gripper_fingers_to_stroke expects a 2-element sequence [left, right]"
             ) from exc
         return float(left) + float(right)
 
@@ -2197,22 +2180,18 @@ class ParallelGripperStrokeToFingersTransformer(IValueTransformer):
     def transform(self, value: Any, config: Any = None, context: Any = None) -> Any:
         if isinstance(value, (str, bytes, bytearray)):
             raise TypeError(
-                "parallel_gripper_stroke_to_fingers expects a numeric "
-                "stroke value in meters"
+                "parallel_gripper_stroke_to_fingers expects a numeric stroke value in meters"
             )
         try:
             stroke = float(value)
         except (TypeError, ValueError) as exc:
             raise TypeError(
-                "parallel_gripper_stroke_to_fingers expects a numeric "
-                "stroke value in meters"
+                "parallel_gripper_stroke_to_fingers expects a numeric stroke value in meters"
             ) from exc
         return [stroke / 2.0, stroke / 2.0]
 
 
-def _validate_targeted_config(
-    config: dict, *, name: str, expect_values: bool = True
-) -> None:
+def _validate_targeted_config(config: dict, *, name: str, expect_values: bool = True) -> None:
     """Validate the common ``{indices|names}`` config structure.
 
     Shared by :class:`SubtractTransformer` and :class:`EulerModuloTransformer`.
@@ -2221,34 +2200,24 @@ def _validate_targeted_config(
         if "values" not in config:
             raise ValueError(f"{name} dict config requires 'values'")
         values = config["values"]
-        if not isinstance(values, list) or not all(
-            isinstance(v, (int, float)) for v in values
-        ):
+        if not isinstance(values, list) or not all(isinstance(v, (int, float)) for v in values):
             raise ValueError(f"{name} 'values' must be a list of numbers")
 
     has_indices = "indices" in config
     has_names = "names" in config
     if has_indices and has_names:
-        raise ValueError(
-            f"{name} config: 'indices' and 'names' are mutually exclusive"
-        )
+        raise ValueError(f"{name} config: 'indices' and 'names' are mutually exclusive")
     if not has_indices and not has_names:
         raise ValueError(f"{name} config requires 'indices' or 'names'")
 
     if has_indices:
         indices = config["indices"]
-        if not isinstance(indices, list) or not all(
-            isinstance(i, int) and i >= 0 for i in indices
-        ):
-            raise ValueError(
-                f"{name} 'indices' must be a list of non-negative ints"
-            )
+        if not isinstance(indices, list) or not all(isinstance(i, int) and i >= 0 for i in indices):
+            raise ValueError(f"{name} 'indices' must be a list of non-negative ints")
 
     if has_names:
         names = config["names"]
-        if not isinstance(names, list) or not all(
-            isinstance(n, str) for n in names
-        ):
+        if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
             raise ValueError(f"{name} 'names' must be a list of strings")
         if "names_path" not in config:
             raise ValueError(f"{name} 'names' requires 'names_path'")
@@ -2282,9 +2251,7 @@ class SubtractTransformer(IValueTransformer):
         if isinstance(config, list):
             for v in config:
                 if not isinstance(v, (int, float)):
-                    raise ValueError(
-                        f"subtract config list must contain only numbers, got {v!r}"
-                    )
+                    raise ValueError(f"subtract config list must contain only numbers, got {v!r}")
             return
         if isinstance(config, dict):
             _validate_targeted_config(config, name="subtract")
@@ -2294,9 +2261,7 @@ class SubtractTransformer(IValueTransformer):
             f"got {type(config).__name__}"
         )
 
-    def transform(
-        self, value: Any, config: Any = None, context: Any = None
-    ) -> Any:
+    def transform(self, value: Any, config: Any = None, context: Any = None) -> Any:
         if config is None:
             return value
         if value is None:
@@ -2306,16 +2271,12 @@ class SubtractTransformer(IValueTransformer):
         if isinstance(config, dict):
             if not isinstance(value, list):
                 raise TypeError(
-                    "subtract dict config requires a list value, "
-                    f"got {type(value).__name__}"
+                    f"subtract dict config requires a list value, got {type(value).__name__}"
                 )
             indices = self._resolve_indices(config, context, len(value))
             values = config["values"]
             if len(indices) != len(values):
-                raise ValueError(
-                    f"subtract: got {len(indices)} targets but "
-                    f"{len(values)} values"
-                )
+                raise ValueError(f"subtract: got {len(indices)} targets but {len(values)} values")
             result = list(value)
             for idx, val in zip(indices, values):
                 if val != 0:
@@ -2325,52 +2286,37 @@ class SubtractTransformer(IValueTransformer):
         # Legacy list-vs-list
         if isinstance(value, list):
             if not isinstance(config, list):
-                raise TypeError(
-                    "subtract expects config to be a list when value is a list"
-                )
+                raise TypeError("subtract expects config to be a list when value is a list")
             if len(value) != len(config):
                 raise ValueError(
                     f"subtract length mismatch: "
                     f"value has {len(value)} elements, "
                     f"config has {len(config)} elements"
                 )
-            return [
-                v - c if c != 0 else v
-                for v, c in zip(value, config)
-            ]
+            return [v - c if c != 0 else v for v, c in zip(value, config)]
 
         # Legacy scalar
         if isinstance(value, (int, float)):
             if not isinstance(config, (int, float)):
-                raise TypeError(
-                    "subtract expects config to be numeric when value is scalar"
-                )
+                raise TypeError("subtract expects config to be numeric when value is scalar")
             return value - config
 
-        raise TypeError(
-            f"subtract expects a list or numeric value, got {type(value).__name__}"
-        )
+        raise TypeError(f"subtract expects a list or numeric value, got {type(value).__name__}")
 
     @staticmethod
-    def _resolve_indices(
-        config: dict, context: Any, value_len: int
-    ) -> list[int]:
+    def _resolve_indices(config: dict, context: Any, value_len: int) -> list[int]:
         if "indices" in config:
             indices = [int(i) for i in config["indices"]]
             for i in indices:
                 if i >= value_len:
-                    raise ValueError(
-                        f"subtract index {i} out of range "
-                        f"(value length={value_len})"
-                    )
+                    raise ValueError(f"subtract index {i} out of range (value length={value_len})")
             return indices
         target_names = set(config["names"])
         names_path = config["names_path"]
         if context is None:
-            raise ValueError(
-                "subtract with 'names' requires context (source payload)"
-            )
+            raise ValueError("subtract with 'names' requires context (source payload)")
         from cloudrobo_r2c.core.internal.helpers import lookup_dotted
+
         all_names = lookup_dotted(context, names_path)
         if not isinstance(all_names, list):
             raise TypeError(
@@ -2399,29 +2345,22 @@ class EulerModuloTransformer(IValueTransformer):
     def validate_config(config: Any) -> None:
         if not isinstance(config, dict):
             raise ValueError(
-                "euler_modulo config must be a mapping with 'modulus' "
-                "and 'indices' or 'names'"
+                "euler_modulo config must be a mapping with 'modulus' and 'indices' or 'names'"
             )
         if "modulus" not in config:
             raise ValueError("euler_modulo config requires 'modulus'")
         modulus = config["modulus"]
         if not isinstance(modulus, (int, float)) or modulus <= 0:
-            raise ValueError(
-                f"euler_modulo 'modulus' must be a positive number, got {modulus!r}"
-            )
+            raise ValueError(f"euler_modulo 'modulus' must be a positive number, got {modulus!r}")
         _validate_targeted_config(config, name="euler_modulo", expect_values=False)
 
-    def transform(
-        self, value: Any, config: Any = None, context: Any = None
-    ) -> Any:
+    def transform(self, value: Any, config: Any = None, context: Any = None) -> Any:
         if config is None:
             return value
         if value is None:
             return value
         if not isinstance(value, list):
-            raise TypeError(
-                f"euler_modulo expects a list value, got {type(value).__name__}"
-            )
+            raise TypeError(f"euler_modulo expects a list value, got {type(value).__name__}")
 
         indices = self._resolve_indices(config, context, len(value))
         modulus = float(config["modulus"])
@@ -2431,17 +2370,14 @@ class EulerModuloTransformer(IValueTransformer):
         return result
 
     @staticmethod
-    def _resolve_indices(
-        config: dict, context: Any, value_len: int
-    ) -> list[int]:
+    def _resolve_indices(config: dict, context: Any, value_len: int) -> list[int]:
         """Resolve which positions to modulo from config."""
         if "indices" in config:
             indices = [int(i) for i in config["indices"]]
             for i in indices:
                 if i >= value_len:
                     raise ValueError(
-                        f"euler_modulo index {i} out of range "
-                        f"(value length={value_len})"
+                        f"euler_modulo index {i} out of range (value length={value_len})"
                     )
             return indices
 
@@ -2449,10 +2385,9 @@ class EulerModuloTransformer(IValueTransformer):
         target_names = set(config["names"])
         names_path = config["names_path"]
         if context is None:
-            raise ValueError(
-                "euler_modulo with 'names' requires context (source payload)"
-            )
+            raise ValueError("euler_modulo with 'names' requires context (source payload)")
         from cloudrobo_r2c.core.internal.helpers import lookup_dotted
+
         all_names = lookup_dotted(context, names_path)
         if not isinstance(all_names, list):
             raise TypeError(
@@ -2476,9 +2411,7 @@ class JpegToBase64Transformer(IValueTransformer):
         elif isinstance(value, (bytes, bytearray)):
             raw = bytes(value)
         else:
-            raise ValueError(
-                f"jpeg_to_base64 expects bytes or ndarray, got {type(value)!r}"
-            )
+            raise ValueError(f"jpeg_to_base64 expects bytes or ndarray, got {type(value)!r}")
         return base64.b64encode(raw).decode("ascii")
 
 
@@ -2490,9 +2423,7 @@ class ScalarToRosFloat64Transformer(IValueTransformer):
         try:
             from std_msgs.msg import Float64
         except ImportError as e:
-            raise ImportError(
-                "scalar_to_ros_float64 requires std_msgs.msg.Float64"
-            ) from e
+            raise ImportError("scalar_to_ros_float64 requires std_msgs.msg.Float64") from e
         msg = Float64()
         msg.data = float(value)
         return msg
@@ -2501,6 +2432,9 @@ class ScalarToRosFloat64Transformer(IValueTransformer):
 DEFAULT_TRANSFORMERS: Dict[str, IValueTransformer] = {
     "identity": IdentityTransformer(),
     "to_float": ToFloatTransformer(),
+    "json_loads": JsonLoadsTransformer(),
+    "threshold_binary": ThresholdBinaryTransformer(),
+    "one_minus": OneMinusTransformer(),
     "to_int": ToIntTransformer(),
     "to_str": ToStrTransformer(),
     "to_bool": ToBoolTransformer(),
@@ -2517,9 +2451,7 @@ DEFAULT_TRANSFORMERS: Dict[str, IValueTransformer] = {
     "select_joints_by_name": SelectJointsByNameTransformer(),
     "list_to_ros_move_request": ListToRosMoveRequestTransformer(),
     "scalar_to_step_motor_gripper": ScalarToStepMotorGripperTransformer(),
-    "scalar_to_step_motor_gripper_debounce": (
-        ScalarToStepMotorGripperDebounceTransformer()
-    ),
+    "scalar_to_step_motor_gripper_debounce": (ScalarToStepMotorGripperDebounceTransformer()),
     "ndarray_to_png": NdarrayToPngTransformer(),
     "ndarray_to_jpeg": NdarrayToJpegTransformer(),
     "jpeg_passthrough": JpegPassthroughTransformer(),
@@ -2620,8 +2552,7 @@ class TransformerRegistry:
             transformer_cls, IValueTransformer
         ):
             logger.warning(
-                "Transformer entry_point %r is not a subclass of "
-                "IValueTransformer; skipping.",
+                "Transformer entry_point %r is not a subclass of IValueTransformer; skipping.",
                 name,
             )
             return None
@@ -2694,8 +2625,8 @@ def build_transformer_registry(
 # ---------------------------------------------------------------------------
 
 
-def json_pack(payload: Any, config: Any = None) -> bytes:
-    """Serialize payload to JSON bytes (with numpy-aware encoding).
+def json_pack(payload: Any, config: Any = None) -> str:
+    """Serialize payload to a JSON string (with numpy-aware encoding).
 
     numpy arrays/generics are encoded into tagged markers via
     ``_json_safe_numpy`` (recursively, so nested dict/list values are captured)
@@ -2703,20 +2634,23 @@ def json_pack(payload: Any, config: Any = None) -> bytes:
     while staying JSON-compatible. ``ensure_ascii=False`` preserves non-ASCII
     text such as Chinese.
 
+    The result is JSON text (``str``), not UTF-8 bytes: sent over WebSocket it
+    becomes a text frame, which is what inference services that read JSON text
+    expect. ``json_unpack`` accepts it unchanged.
+
     Raises:
         ValueError: If a numpy object has an unsupported dtype
             (void/object/complex128).
     """
     import json
 
-    return json.dumps(
-        _json_safe_numpy(payload), ensure_ascii=False
-    ).encode("utf-8")
+    return json.dumps(_json_safe_numpy(payload), ensure_ascii=False)
 
 
-def json_unpack(data: bytes, config: Any = None) -> Any:
-    """Deserialize JSON bytes to payload (with numpy-aware decoding).
+def json_unpack(data: Union[bytes, bytearray, str], config: Any = None) -> Any:
+    """Deserialize JSON text or bytes to payload (with numpy-aware decoding).
 
+    Accepts the ``str`` returned by ``json_pack`` as well as UTF-8 bytes.
     numpy markers are restored back to numpy arrays/generics via
     ``unpack_json_array``, registered as the ``object_hook``.
     """
@@ -2761,9 +2695,7 @@ def pack_array(obj: Any) -> Any:
 def unpack_array(obj: Any) -> Any:
     """Restore msgpack-unpacked numpy markers back to numpy arrays/generics."""
     if b"__ndarray__" in obj:
-        return np.ndarray(
-            buffer=obj[b"data"], dtype=np.dtype(obj[b"dtype"]), shape=obj[b"shape"]
-        )
+        return np.ndarray(buffer=obj[b"data"], dtype=np.dtype(obj[b"dtype"]), shape=obj[b"shape"])
 
     if b"__npgeneric__" in obj:
         return np.dtype(obj[b"dtype"]).type(obj[b"data"])
@@ -2877,8 +2809,7 @@ def msgpack_pack(payload: Any, config: Any = None) -> bytes:
         import msgpack
     except ImportError as e:
         raise ImportError(
-            "msgpack is required for msgpack_pack transform. "
-            "Install with: pip install msgpack"
+            "msgpack is required for msgpack_pack transform. Install with: pip install msgpack"
         ) from e
     return msgpack.packb(payload, use_bin_type=True, default=pack_array)
 
@@ -2893,8 +2824,7 @@ def msgpack_unpack(data: bytes, config: Any = None) -> Any:
         import msgpack
     except ImportError as e:
         raise ImportError(
-            "msgpack is required for msgpack_unpack transform. "
-            "Install with: pip install msgpack"
+            "msgpack is required for msgpack_unpack transform. Install with: pip install msgpack"
         ) from e
     if isinstance(data, str):
         data = data.encode("utf-8")

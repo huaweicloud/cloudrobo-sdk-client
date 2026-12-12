@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import os
 import getpass
@@ -304,9 +304,7 @@ def build_session(args: argparse.Namespace, forwarder_active: bool = False):
             mode=args.mode,
             endpoint_role=args.endpoint_role
         )
-        # 回退：未显式指定 --mode / --endpoint-role 时（采用 YAML/默认的
-        # connect 语义），若 connect 连接失败则降级为 peer 模式重试一次。
-        if args.mode is None and args.endpoint_role is None:
+        # 鍥為€€锛氭湭鏄惧紡鎸囧畾 --mode / --endpoint-role 鏃讹紙閲囩敤 YAML/榛樿鐨?        # connect 璇箟锛夛紝鑻?connect 杩炴帴澶辫触鍒欓檷绾т负 peer 妯″紡閲嶈瘯涓€娆°€?        if args.mode is None and args.endpoint_role is None:
             try:
                 session = R2CClient.connect(
                     client_config,
@@ -390,6 +388,14 @@ def _log_translator_summary(translator: Any, current_logger: Any) -> None:
                 transforms = _fmt_transforms(rule.transforms)
                 lines.append(f"    {rule.source}{idx} ---- {rule.target}{transforms}")
 
+        t2d = getattr(translator, "_teleop_to_device_mapper", None)
+        if t2d and getattr(t2d, "rules", None):
+            lines.append("  teleop_to_device mappings:")
+            for rule in t2d.rules:
+                idx = f"[{rule.source_index}]" if rule.source_index is not None else ""
+                transforms = _fmt_transforms(rule.transforms)
+                lines.append(f"    {rule.source}{idx} ---- {rule.target}{transforms}")
+
         lines.append("---------------------------------------------------------------------------------------")
         for line in lines:
             current_logger.info(line)
@@ -439,9 +445,7 @@ def start_inprocess_forwarder(*, config, main_session, bundle, connect=None,
     try:
         return start_forwarder(config, sessions, name=name)
     except Exception:
-        # start_forwarder 失败（如 proto 类名错误）时清理已打开的
-        # forwarder_session（main 由调用方管理，不在此关闭），避免云连接泄漏
-        logger.error(
+        # start_forwarder 澶辫触锛堝 proto 绫诲悕閿欒锛夋椂娓呯悊宸叉墦寮€鐨?        # forwarder_session锛坢ain 鐢辫皟鐢ㄦ柟绠＄悊锛屼笉鍦ㄦ鍏抽棴锛夛紝閬垮厤浜戣繛鎺ユ硠婕?        logger.error(
             "in-process forwarder start failed, cleaning up sessions"
         )
         for sname, fs_session in sessions.items():
@@ -457,7 +461,7 @@ def start_inprocess_forwarder(*, config, main_session, bundle, connect=None,
 
 
 def _log_keyboard_control(runtime_cfg: Any) -> None:
-    """记录 runtime.keyboard_control.enabled 状态（存在且开启时提示）。"""
+    """璁板綍 runtime.keyboard_control.enabled 鐘舵€侊紙瀛樺湪涓斿紑鍚椂鎻愮ず锛夈€?""
     if not isinstance(runtime_cfg, Mapping):
         return
     keyboard_cfg = runtime_cfg.get("keyboard_control", {})
@@ -467,7 +471,7 @@ def _log_keyboard_control(runtime_cfg: Any) -> None:
 
 def _setup_forwarder(args: argparse.Namespace, session: Any, forwarder_active: bool,
                      private_key_password: Optional[Union[str, bytes]] = None):
-    """按需启动 in-process forwarder，返回 (inprocess_forwarder, forwarder_config)。"""
+    """鎸夐渶鍚姩 in-process forwarder锛岃繑鍥?(inprocess_forwarder, forwarder_config)銆?""
     if not forwarder_active:
         return None, None
     forwarder_config = build_forwarder_config(args)
@@ -485,7 +489,7 @@ def _setup_forwarder(args: argparse.Namespace, session: Any, forwarder_active: b
 
 
 def _build_recorder(args: argparse.Namespace) -> Optional[ObservationRecorder]:
-    """按 --record 构建观察记录器；未指定时返回 None。"""
+    """鎸?--record 鏋勫缓瑙傚療璁板綍鍣紱鏈寚瀹氭椂杩斿洖 None銆?""
     if not args.record:
         return None
     recorder = ObservationRecorder(args.record)
@@ -494,7 +498,7 @@ def _build_recorder(args: argparse.Namespace) -> Optional[ObservationRecorder]:
 
 
 def _start_topic_runtime(topics_cfg: Any, session: Any, robot_client: Any):
-    """按 hardware.topics 配置启动 TopicRuntime（无配置则不启动）。"""
+    """鎸?hardware.topics 閰嶇疆鍚姩 TopicRuntime锛堟棤閰嶇疆鍒欎笉鍚姩锛夈€?""
     if not topics_cfg:
         return None
     return start_topic_runtime(
@@ -506,13 +510,14 @@ def _start_topic_runtime(topics_cfg: Any, session: Any, robot_client: Any):
 
 
 def _start_camera_streaming(
-    session: Any, robot_client: Any, camera_streaming_cfg: Any
+    session: Any,
+    robot_client: Any,
+    camera_streaming_cfg: Any,
+    device_id_override: Optional[str] = None,
 ) -> bool:
-    """按 camera_streaming 配置段启动 LiveKit 相机推流。
-
-    依赖硬件适配器实现 ICameraFrameSource（共享帧槽），未实现则推流不可用。
-    返回是否已启动推流服务（用于关闭流程清理）。
-    """
+    """鎸?camera_streaming 閰嶇疆娈靛惎鍔?LiveKit 鐩告満鎺ㄦ祦銆?
+    渚濊禆纭欢閫傞厤鍣ㄥ疄鐜?ICameraFrameSource锛堝叡浜抚妲斤級锛屾湭瀹炵幇鍒欐帹娴佷笉鍙敤銆?    ``device_id_override`` 鐢ㄤ簬鑳藉姏涓婃姤鐨?device_id锛坆undle 妯″紡涓嬪彇骞冲彴
+    robot_id锛屼簯绔寜璇?id 鍏ュ簱锛夈€?    杩斿洖鏄惁宸插惎鍔ㄦ帹娴佹湇鍔★紙鐢ㄤ簬鍏抽棴娴佺▼娓呯悊锛夈€?    """
     if camera_streaming_cfg is None:
         return False
     if not (isinstance(camera_streaming_cfg, Mapping) and bool(
@@ -524,6 +529,7 @@ def _start_camera_streaming(
         session.start_camera_streaming(
             adapter=robot_client.hardware_adapter,
             camera_streaming_cfg=camera_streaming_cfg,
+            device_id_override=device_id_override,
         )
         return True
     except Exception:
@@ -533,8 +539,31 @@ def _start_camera_streaming(
         return False
 
 
+def _resolve_bundle_device_id(bundle_path: Optional[str]) -> Optional[str]:
+    """璇诲彇 bundle 鐨勫钩鍙?device_id锛坮obot_id锛夛紱闈?bundle 妯″紡杩斿洖 None銆?""
+    if not bundle_path:
+        return None
+    try:
+        from cloudrobo_r2c.common.credential_bundle import CredentialBundleLoader
+
+        bundle, ctx = CredentialBundleLoader.load(bundle_path)
+        try:
+            identity = bundle.identity
+            # DeviceIdentity 瀛楁涓?robot_id锛堝钩鍙?robot 鏍囪瘑锛夛紱鍏煎鏃у懡鍚?            for attr in ("robot_id", "device_id"):
+                value = getattr(identity, attr, None)
+                if value:
+                    return str(value)
+            return None
+        finally:
+            if ctx is not None:
+                ctx.cleanup()
+    except Exception:
+        logger.debug("resolve bundle device_id failed", exc_info=True)
+        return None
+
+
 def _run_main_loop(robot_client: Any, stop_event: threading.Event, args: Any) -> None:
-    """按 duration 等待主循环结束（有限时长或直至 running 停止）。"""
+    """鎸?duration 绛夊緟涓诲惊鐜粨鏉燂紙鏈夐檺鏃堕暱鎴栫洿鑷?running 鍋滄锛夈€?""
     if args.duration and args.duration > 0:
         stop_event.wait(timeout=float(args.duration))
         return
@@ -543,7 +572,7 @@ def _run_main_loop(robot_client: Any, stop_event: threading.Event, args: Any) ->
 
 
 def _stop_topic_runtime(topic_runtime: Any) -> None:
-    """停止 TopicRuntime（未启动则忽略）。"""
+    """鍋滄 TopicRuntime锛堟湭鍚姩鍒欏拷鐣ワ級銆?""
     if topic_runtime is None:
         return
     try:
@@ -553,7 +582,7 @@ def _stop_topic_runtime(topic_runtime: Any) -> None:
 
 
 def _stop_camera_streaming(session: Any, camera_streaming_active: bool) -> None:
-    """停止相机推流服务（未启动则忽略）。"""
+    """鍋滄鐩告満鎺ㄦ祦鏈嶅姟锛堟湭鍚姩鍒欏拷鐣ワ級銆?""
     if not camera_streaming_active:
         return
     try:
@@ -563,7 +592,7 @@ def _stop_camera_streaming(session: Any, camera_streaming_active: bool) -> None:
 
 
 def _close_forwarder_sessions(inprocess_forwarder: Any) -> None:
-    """关闭 in-process forwarder 的全部子会话（未启动则忽略）。"""
+    """鍏抽棴 in-process forwarder 鐨勫叏閮ㄥ瓙浼氳瘽锛堟湭鍚姩鍒欏拷鐣ワ級銆?""
     if inprocess_forwarder is None:
         return
     try:
@@ -580,23 +609,20 @@ def _shutdown(
     camera_streaming_active: bool,
     inprocess_forwarder: Any,
 ) -> None:
-    """停机清理：停止 topic runtime、机器人、相机推流与各会话。"""
+    """鍋滄満娓呯悊锛氬仠姝?topic runtime銆佹満鍣ㄤ汉銆佺浉鏈烘帹娴佷笌鍚勪細璇濄€?""
     _stop_topic_runtime(topic_runtime)
     robot_client.stop()
     try:
         robot_client.hardware_adapter.disconnect()
     finally:
-        # 相机推流清理（停止取帧/断开 Room/停止续签；不释放相机设备——
-        # 设备已在 adapter.disconnect() 释放）
-        _stop_camera_streaming(session, camera_streaming_active)
-        # EventManager.close 丢弃未发缓存并打汇总日志（先于 session.close）
-        event_manager.close()
+        # 鐩告満鎺ㄦ祦娓呯悊锛堝仠姝㈠彇甯?鏂紑 Room/鍋滄缁锛涗笉閲婃斁鐩告満璁惧鈥斺€?        # 璁惧宸插湪 adapter.disconnect() 閲婃斁锛?        _stop_camera_streaming(session, camera_streaming_active)
+        # EventManager.close 涓㈠純鏈彂缂撳瓨骞舵墦姹囨€绘棩蹇楋紙鍏堜簬 session.close锛?        event_manager.close()
         session.close()
         _close_forwarder_sessions(inprocess_forwarder)
 
 
 def run_edge_client(args: argparse.Namespace) -> None:
-    # 解析配置文件路径：当前目录找不到时回退到 cloudrobo_r2c 包安装目录下查找
+    # 瑙ｆ瀽閰嶇疆鏂囦欢璺緞锛氬綋鍓嶇洰褰曟壘涓嶅埌鏃跺洖閫€鍒?cloudrobo_r2c 鍖呭畨瑁呯洰褰曚笅鏌ユ壘
     args.robot_config = resolve_config_path(args.robot_config)
     args.bundle = resolve_config_path(args.bundle)
     args.client_config = resolve_config_path(args.client_config)
@@ -617,8 +643,7 @@ def run_edge_client(args: argparse.Namespace) -> None:
             private_key_password=forwarder_password,
         )
     except Exception:
-        # forwarder 启动失败时关闭已建立的 session，避免泄漏
-        logger.error("forwarder setup failed, closing session")
+        # forwarder 鍚姩澶辫触鏃跺叧闂凡寤虹珛鐨?session锛岄伩鍏嶆硠婕?        logger.error("forwarder setup failed, closing session")
         try:
             session.close()
         except Exception:
@@ -647,18 +672,18 @@ def run_edge_client(args: argparse.Namespace) -> None:
 
     stop_event = threading.Event()
     topics_cfg = (robot_config.get("hardware") or {}).get("topics") or {}
-    # 相机推流配置（可选能力；未配置 camera_streaming 段则跳过启动）
-    camera_streaming_cfg = robot_config.get("camera_streaming") or None
+    # 鐩告満鎺ㄦ祦閰嶇疆锛堝彲閫夎兘鍔涳紱鏈厤缃?camera_streaming 娈靛垯璺宠繃鍚姩锛?    camera_streaming_cfg = robot_config.get("camera_streaming") or None
     topic_runtime = None
     camera_streaming_active=None
     try:
         robot_client.hardware_adapter.connect()
-        # adapter.connect() 先初始化模块单例（状态缓存/采集器/告警等），
-        # TopicRuntime 发布线程才能拿到有效 collector（robot_app 时代
-        # 同序约束）；零配置零启动——官方既有机型路径不受影响
-        topic_runtime = _start_topic_runtime(topics_cfg, session, robot_client)
+        # adapter.connect() 鍏堝垵濮嬪寲妯″潡鍗曚緥锛堢姸鎬佺紦瀛?閲囬泦鍣?鍛婅绛夛級锛?        # TopicRuntime 鍙戝竷绾跨▼鎵嶈兘鎷垮埌鏈夋晥 collector锛坮obot_app 鏃朵唬
+        # 鍚屽簭绾︽潫锛夛紱闆堕厤缃浂鍚姩鈥斺€斿畼鏂规棦鏈夋満鍨嬭矾寰勪笉鍙楀奖鍝?        topic_runtime = _start_topic_runtime(topics_cfg, session, robot_client)
         camera_streaming_active = _start_camera_streaming(
-            session, robot_client, camera_streaming_cfg
+            session,
+            robot_client,
+            camera_streaming_cfg,
+            device_id_override=_resolve_bundle_device_id(args.bundle),
         )
         robot_client.start()
         _run_main_loop(robot_client, stop_event, args)
@@ -691,7 +716,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         level=log_level,
         format=log_format,
         handlers=handlers,
-        force=True,
+        force=True,  # CLI entry may already have root handlers; explicit handlers must win
     )
 
     try:

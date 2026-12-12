@@ -1,0 +1,166 @@
+# 灵龙-H Mock 全链路配置（无 SDK / 无 socket / 无真机）
+#
+# 与 robot_config.yaml 同构，核心差异：hardware.type=linglong_mock——
+# LingLongMockAdapter 进程内仿真（mock 控制帧/状态帧同构字段，纯 list）：
+# - 观测：joint_states（20 关节）/ end_effector_poses（左/右臂+腰末端）/
+#   end_effector_states（夹爪）/ extensions.chassis（底盘速度+电量）全组可读，
+#   数值由仿真线程按动作目标限速平滑逼近（get_observation 每帧推进）
+# - 动作：关节/末端/夹爪/底盘速度写入 mock 控制帧后按
+#   max_joint_speed_rad_s（1.5 rad/s）/ max_tcp_speed_m_s（0.25 m/s）
+#   限速逼近；关节组与末端组互斥与真机一致
+# - mock 不连任何硬件，用于 dry-run 链路联调与 CI 冒烟；真机接入用
+#   robot_config.yaml（entry point linglong）
+#
+# 安全提示：mock 模式不会驱动任何真实硬件；切回真机务必还原
+# robot_config.yaml 并确认双层 dry_run 与急停值守。
+
+schema_version: "v2.1"
+
+runtime:
+  publish_hz: 30.0
+  max_duration_s: 0.0
+  dry_run: false                    # mock 需要动作推进仿真状态，保持 false
+  heartbeat: { enabled: true, interval_ms: 600, jitter_ms: 50,
+               status: ONLINE, mode: AUTO }
+  action_response_timeout_s: 3.0
+  action_response_timeout_initial_s: 3.0
+  action_response_timeout_backoff: 3.0
+  max_enqueue_actions_per_chunk: 60
+  enable_action_chunk_alignment: false
+  skip_initial_observations: 1
+
+  keyboard_control:
+    enabled: true
+    keymap:
+      h: "go_home"          # mock 下仅推进仿真状态（无硬件）
+      b: "chassis_stop"
+
+hardware:
+  type: "linglong_mock"             # entry point（r2c_sdk.adapters）
+  config:
+    dry_run: false
+    relative: false
+    chassis: { enabled: true }
+    nav: { enabled: false }
+    # mock 仿真参数（可选）：
+    mock:
+      max_joint_speed_rad_s: 1.5    # 关节最大角速度（rad/s）
+      max_tcp_speed_m_s: 0.25       # 末端/底盘最大速度（混合单位，联调用）
+    # go_home 复位（与真机配置同构：SDK 控制帧默认安全位）
+    home_send_s: 2.0
+    home_pose: [0.0, 0.35, 0.0, 0.0, 0.0, 0.0, 0.0,
+                0.0, -0.35, 0.0, 0.0, 0.0, 0.0, 0.0,
+                -0.2, 0.4, -0.2, 0.0,
+                0.0, 0.1745]
+
+  # ── state/current 本地高频发布（30Hz），上云由 forwarder 降频 ─────────
+  topics:
+    "{project_id}/{device_id}/state/current":
+      proto: "cloudrobo_r2c.common.models:RunTimeMessage"
+      direction: "publish"
+      rate_hz: 30                    # 本地发布频率（Hz）
+      collector: "get_runtime"       # adapter.get_runtime → 观测同源组帧
+
+translator:
+  type: "configurable"
+
+device_to_r2c:
+  task: "linglong mock task"
+  mappings:
+    - target_key: "joint_states.names"
+      source_path: "joint_states.names"
+    - target_key: "joint_states.position"
+      source_path: "joint_states.position"
+    - target_key: "joint_states.velocity"
+      source_path: "joint_states.velocity"
+      required: false
+    - target_key: "joint_states.torque"
+      source_path: "joint_states.torque"
+      required: false
+    - target_key: "end_effector_poses.names"
+      source_path: "end_effector_poses.names"
+    - target_key: "end_effector_poses.pose"
+      source_path: "end_effector_poses.pose"
+    - target_key: "end_effector_states.names"
+      source_path: "end_effector_states.names"
+    - target_key: "end_effector_states.position"
+      source_path: "end_effector_states.position"
+    - target_key: "extensions.chassis"
+      source_path: "extensions.chassis"
+      extension: { dtype: FLOAT32, shape: [3] }
+
+# 下行与真机配置同构（关节按 names 匹配；末端 6 维 xyzrpy；夹爪 0~1）
+r2c_to_device:
+  mappings:
+    - target: "left_joints"
+      source: "joint_states.position"
+      source_name_ref: ["left_arm_j1", "left_arm_j2", "left_arm_j3", "left_arm_j4",
+                        "left_arm_j5", "left_arm_j6", "left_arm_j7"]
+      required: false
+    - target: "right_joints"
+      source: "joint_states.position"
+      source_name_ref: ["right_arm_j1", "right_arm_j2", "right_arm_j3", "right_arm_j4",
+                        "right_arm_j5", "right_arm_j6", "right_arm_j7"]
+      required: false
+    - target: "waist_joints"
+      source: "joint_states.position"
+      source_name_ref: ["waist_j1", "waist_j2", "waist_j3", "waist_j4"]
+      required: false
+    - target: "head_joints"
+      source: "joint_states.position"
+      source_name_ref: ["head_j1", "head_j2"]
+      required: false
+    - target: "left_eef"
+      source: "end_effector_poses.left_ee.pose"
+      required: false
+    - target: "right_eef"
+      source: "end_effector_poses.right_ee.pose"
+      required: false
+    - target: "waist_eef"
+      source: "end_effector_poses.waist_ee.pose"
+      required: false
+    - target: "left_gripper"
+      source: "end_effector_states.position"
+      source_name_ref: "left_gripper"
+      required: false
+    - target: "right_gripper"
+      source: "end_effector_states.position"
+      source_name_ref: "right_gripper"
+      required: false
+    # 底盘期望速度 [vx, w]：与真机配置同构，走 extensions.chassis_vel
+    # （FLOAT32 × 2，translator ext_decode 后映射）
+    - target: "base_vel"
+      source: "extensions.chassis_vel"
+      required: false
+
+
+# ── 遥操（VR）→ 灵龙设备命令（方案 B：复用 adapter.send_action）──────────
+# 源为 TeleopFrame 展开字段（teleop.proto 2026-11-16 版）：
+#   end_effector_poses.<left|right>.pose      每手位姿 [x,y,z,qx,qy,qz,qw]
+#   end_effector_states.<left|right>.position  每手扳机 0..1（0 闭合、1 张开）
+# 位姿 7 维四元数由适配器转换为灵龙控制帧需要的 xyzrpy 6 维；只出现一手时
+# 另一手保持不动（required: false 自动跳过缺失侧）。遥操只下发末端组
+# （mode=1），与关节动作互斥——与灵龙控制帧语义一致。
+# 会话命令帧（start/pause/resume/finish）只输出 teleop_command，不驱动设备。
+teleop_to_device:
+  mappings:
+    - target: "teleop_command"
+      source: "command"
+      use_assign_dotted: false
+      required: false
+    - target: "left_eef"
+      source: "end_effector_poses.left.pose"
+      use_assign_dotted: false
+      required: false
+    - target: "right_eef"
+      source: "end_effector_poses.right.pose"
+      use_assign_dotted: false
+      required: false
+    - target: "left_gripper"
+      source: "end_effector_states.left.position"
+      use_assign_dotted: false
+      required: false
+    - target: "right_gripper"
+      source: "end_effector_states.right.position"
+      use_assign_dotted: false
+      required: false
