@@ -211,9 +211,15 @@ class ConfigurableDeviceTranslator(IDeviceTranslator):
                 # Optional sources are listed too, but flagged as optional: only
                 # the required ones cause the skip.
                 not_ready.extend(f"{item} (optional)" for item in incomplete.get("optional", []))
+                # Same hint as the cloud side: for each missing required source,
+                # the keys the observation carries at that level.
+                missing = self._obs_mapper.describe_missing_sources(
+                    mapping, what="device observation"
+                )
                 logger.warning(
-                    "Observation incomplete - skipping tick. Not ready: %s",
+                    "Observation incomplete - skipping tick. Not ready: %s%s",
                     ", ".join(not_ready),
+                    f". Missing required sources: {'; '.join(missing)}" if missing else "",
                 )
                 return None  # sentinel: skip this tick
 

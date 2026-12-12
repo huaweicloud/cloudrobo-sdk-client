@@ -160,3 +160,31 @@ def test_incomplete_observation_marks_optional_sources(caplog):
     )
     assert "missing_names" in warning
     assert "maybe (None) (optional)" in warning
+    # 缺失的 required source 给出观测当前层级（此处为顶层）的 key
+    assert (
+        "missing_names for target 'joint_states.names': "
+        "the device observation keys are ['maybe']" in warning
+    )
+
+
+def test_incomplete_observation_reports_keys_at_the_level_that_stops(caplog):
+    translator = _translator(
+        **_rules(
+            "device_to_r2c",
+            [{"target_key": "joint_states.position", "source_path": "joint_states.sub.position"}],
+        )
+    )
+
+    with caplog.at_level(logging.WARNING):
+        result = translator.device_to_r2c({"joint_states": {"sub": {"other": 1}}})
+
+    assert result is None
+    warning = next(
+        record.getMessage()
+        for record in caplog.records
+        if "Observation incomplete" in record.getMessage()
+    )
+    # 当前层级 = 点路径停止的那一层（joint_states.sub），不只给顶层 key
+    assert "breaks at 'joint_states.sub'" in warning
+    assert "whose keys are ['other']" in warning
+    assert "the device observation keys are ['joint_states']" in warning
