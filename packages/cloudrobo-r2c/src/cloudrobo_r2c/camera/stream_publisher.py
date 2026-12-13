@@ -100,6 +100,7 @@ class StreamPublisher:
         self,
         max_framerate: int = 20,
         max_bitrate: int = 300_000,
+        connect_timeout: float = 5.0,
         on_kicked=None,
         on_disconnected=None,
         on_reconnected=None,
@@ -116,6 +117,7 @@ class StreamPublisher:
         self._publications: Dict[str, rtc.LocalTrackPublication] = {}
         self._max_framerate = max_framerate
         self._max_bitrate = max_bitrate
+        self._connect_timeout = max(float(connect_timeout), 0.1)
         self._on_kicked = on_kicked
         self._on_disconnected_cb = on_disconnected
         self._on_reconnected_cb = on_reconnected
@@ -160,7 +162,7 @@ class StreamPublisher:
                 rtc.RoomOptions(
                     auto_subscribe=False,  # 推流端不需要订阅
                     dynacast=True,  # 无订阅者时自动降码率
-                    connect_timeout=5.0,
+                    connect_timeout=self._connect_timeout,
                 ),
             )
         except Exception:

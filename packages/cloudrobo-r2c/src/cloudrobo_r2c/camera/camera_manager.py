@@ -48,6 +48,10 @@ except Exception:  # pragma: no cover
     event_manager = None
 
 
+class _StartSuperseded(Exception):
+    """Raised when a newer START/STOP generation replaced this START."""
+
+
 class CameraManager:
     """相机推流生命周期管理。
 
@@ -86,6 +90,13 @@ class CameraManager:
         # 最新凭据的 JWT 有效期 / 续签窗口（RTC_TOKEN_RENEW 会刷新）
         self._current_expires_in: int = 0
         self._current_renewal_before: int = 0
+        # 云端命令生命周期代次：每次 START/STOP 都递增。异步 START/STOP
+        # 在每次可能改变共享状态的 await 后校验代次，确保晚执行的旧命令
+        # 不会覆盖后到达的新命令。
+        self._control_generation: int = 0
+        self._desired_state: str = "stopped"
+        self._desired_identity: Optional[tuple] = None
+        self._current_command_id: str = ""
         # 凭据版本号：RTC_TOKEN_RENEW 更新 url/token 时递增。断连自愈
         # 协程据此判断是否已收到服务端轮换后的新接入信息。
         self._credential_seq: int = 0
@@ -97,6 +108,9 @@ class CameraManager:
         # 启动/停止进行中的相机（TOCTOU 竞态防护：STOP 到达时相机可能
         # 尚未进入 _active_cameras 但已在启动中，不能直接判定 NOT_ACTIVE）
         self._pending_cameras: set = set()
+        # 每个 pending 相机所属的启动代次。旧启动协程退出时只能清理
+        # 自己登记的 pending，不能清掉新 START 已经接管的相机。
+        self._pending_generations: Dict[str, int] = {}
         # 已收到 STOP 但相机仍处于启动中的集合：异步启动协程启动每个
         # 相机前检查该集合，命中则放弃启动——保证"启动期间到达的 STOP"
         # 不会被 START 协程后启动的相机漏掉（无论两协程谁先获锁）。
@@ -205,6 +219,41 @@ class CameraManager:
     @property
     def max_framerate(self) -> int:
         return int(self._cfg_get("max_framerate", 20))
+
+    @property
+    def connect_timeout(self) -> float:
+        try:
+            return max(float(self._cfg_get("connect_timeout", 5.0)), 0.1)
+        except (TypeError, ValueError):
+            return 5.0
+
+    @property
+    def first_frame_timeout_s(self) -> float:
+        try:
+            return max(float(self._cfg_get("first_frame_timeout_s", 5.0)), 0.0)
+        except (TypeError, ValueError):
+            return 5.0
+
+    @property
+    def start_connect_attempts(self) -> int:
+        try:
+            return max(int(self._cfg_get("start_connect_attempts", 2)), 1)
+        except (TypeError, ValueError):
+            return 2
+
+    @property
+    def start_retry_backoff_s(self) -> float:
+        try:
+            return max(float(self._cfg_get("start_retry_backoff_s", 1.0)), 0.0)
+        except (TypeError, ValueError):
+            return 1.0
+
+    @property
+    def start_total_timeout_s(self) -> float:
+        try:
+            return max(float(self._cfg_get("start_total_timeout_s", 20.0)), 0.1)
+        except (TypeError, ValueError):
+            return 20.0
 
     # ── 断连自愈配置 ────────────────────────────────────────────────────────
 
@@ -426,13 +475,25 @@ class CameraManager:
         self._recovery_generation += 1
         self._recovery_cancel.set()
 
-    def _cache_credentials_locked(self, payload: CameraCommand) -> None:
+    def _cache_credentials_locked(
+        self,
+        payload: CameraCommand,
+        *,
+        replace: bool = False,
+    ) -> None:
         """缓存 CAMERA_START 携带的最新接入凭据（调用方需持有 ``_lock``）。
 
         服务端可能在任意 CAMERA_START 中轮换 wss URL/token，因此即使本次
         指令最终按幂等返回 ALREADY_ACTIVE，也必须更新缓存，保证后续断连
         自愈使用最新 URL。
         """
+        if replace:
+            self._current_jwt = payload.token or None
+            self._current_url = payload.url or None
+            self._current_room = payload.room or None
+            self._current_expires_in = int(payload.expires_in or 0)
+            self._current_renewal_before = int(payload.renewal_before or 0)
+            return
         if payload.token:
             self._current_jwt = payload.token
         if payload.url:
@@ -444,7 +505,37 @@ class CameraManager:
         if payload.renewal_before:
             self._current_renewal_before = int(payload.renewal_before)
 
+    def _is_control_current_locked(self, generation: int) -> bool:
+        """Return whether *generation* is still the latest cloud intent."""
+        return generation == self._control_generation
+
+    def _is_control_current(self, generation: Optional[int]) -> bool:
+        if generation is None:
+            return True
+        with self._lock:
+            return self._is_control_current_locked(generation)
+
+    def _mark_pending_locked(self, camera_ids: List[str], generation: int) -> None:
+        for camera_id in camera_ids:
+            self._pending_cameras.add(camera_id)
+            self._pending_generations[camera_id] = generation
+
+    def _clear_pending_locked(self, camera_id: str, generation: int) -> None:
+        if self._pending_generations.get(camera_id) != generation:
+            return
+        self._pending_cameras.discard(camera_id)
+        self._pending_generations.pop(camera_id, None)
+
     # ── CAMERA_START ────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _command_identity(payload: CameraCommand) -> tuple:
+        """Identify the requested stream session without exposing credentials."""
+        return (
+            payload.camera_id,
+            endpoint_key(payload.url) if payload.url else "",
+            payload.room,
+        )
 
     def start_streaming(self, payload: CameraCommand) -> None:
         """处理 CAMERA_START 命令。
@@ -465,11 +556,16 @@ class CameraManager:
         with self._lock:
             # 每次 CAMERA_START 都可能携带轮换后的 url/token：先更新缓存，
             # 即使本次按幂等返回 ALREADY_ACTIVE，后续断连自愈也能用最新凭据。
-            self._cache_credentials_locked(payload)
+            self._cache_credentials_locked(payload, replace=True)
             # publisher 真实存活才算“已在推流”；断连后 _active_cameras
             # 只是残留记录，不能据此短路 CAMERA_START。
             stream_live = (
                 self._publisher is not None and self._publisher.connected
+            )
+            identity = self._command_identity(payload)
+            same_desired = (
+                self._desired_state == "running"
+                and self._desired_identity == identity
             )
             if stream_live and payload.url and self._publisher is not None:
                 live_url = getattr(self._publisher, "current_url", "")
@@ -482,82 +578,131 @@ class CameraManager:
                         redact_url(live_url),
                         redact_url(payload.url),
                     )
-            if payload.camera_id == "all":
-                if self._pending_cameras and not self._recovering:
-                    # 启动作业进行中 → 幂等返回 ALREADY_ACTIVE
-                    self._report_event(
-                        "CAMERA_START", "all", "success",
-                        error_code=ErrorCode.ALREADY_ACTIVE,
-                    )
-                    return
-                if self._active_cameras:
-                    if stream_live:
-                        if not self._recovering:
-                            # 已有相机在推流 → 幂等返回 ALREADY_ACTIVE
-                            self._report_event(
-                                "CAMERA_START", "all", "success",
-                                error_code=ErrorCode.ALREADY_ACTIVE,
-                            )
-                            return
-                        # 自愈进行中但连接已恢复：不短路，继续按新凭据启动
-                    else:
-                        logger.warning(
-                            "CAMERA_START(all): publisher disconnected; clearing "
-                            "stale active cameras %s and rebuilding stream",
-                            sorted(self._active_cameras),
-                        )
-                        self._active_cameras.clear()
-                target_cameras = self._enumerate_available_cameras()
-                # 标记启动中（异步实际执行；STOP 竞态防护）
-                self._pending_cameras.update(target_cameras)
-            else:
-                if (
-                    payload.camera_id in self._pending_cameras
-                    and not self._recovering
-                ):
-                    # 启动中 → 幂等命中（异步启动尚未完成）
-                    self._report_event(
-                        "CAMERA_START", payload.camera_id, "success",
-                        error_code=ErrorCode.ALREADY_ACTIVE,
-                    )
-                    return
-                if payload.camera_id in self._active_cameras:
-                    if stream_live:
-                        if not self._recovering:
-                            self._report_event(
-                                "CAMERA_START", payload.camera_id, "success",
-                                error_code=ErrorCode.ALREADY_ACTIVE,
-                            )
-                            return
-                        # 自愈进行中但连接已恢复：继续按新凭据启动
-                    else:
-                        logger.warning(
-                            "CAMERA_START(%s): publisher disconnected; clearing "
-                            "stale active cameras %s and rebuilding stream",
-                            payload.camera_id,
-                            sorted(self._active_cameras),
-                        )
-                        # publisher 已失效 → 所有 active 记录都不再对应有效 track
-                        self._active_cameras.clear()
-                if payload.camera_id not in set(self._enumerate_available_cameras()):
+
+            requested = self._enumerate_available_cameras()
+            if payload.camera_id != "all":
+                requested = [
+                    camera_id
+                    for camera_id in requested
+                    if camera_id == payload.camera_id
+                ]
+                if not requested:
                     self._report_event(
                         "CAMERA_START", payload.camera_id, "failed",
                         error_code=ErrorCode.CAMERA_NOT_FOUND,
                         error_msg="no available cameras from device map",
+                        command_id=payload.command_id,
                     )
                     return
-                target_cameras = [payload.camera_id]
-                self._pending_cameras.add(payload.camera_id)
+            elif not requested:
+                self._report_event(
+                    "CAMERA_START", "all", "failed",
+                    error_code=ErrorCode.CAMERA_NOT_FOUND,
+                    error_msg="no available cameras from device map",
+                    command_id=payload.command_id,
+                )
+                return
+
+            if not stream_live and self._active_cameras:
+                logger.warning(
+                    "CAMERA_START(%s): publisher disconnected; clearing "
+                    "stale active cameras %s and rebuilding stream",
+                    payload.camera_id,
+                    sorted(self._active_cameras),
+                )
+                self._active_cameras.clear()
+
+            # 同一意图仍在启动中时不重复创建启动协程。STOP 会先修改
+            # _desired_state，因此 STOP 后再次 START 不会命中这里。
+            pending_requested = self._pending_cameras.intersection(requested)
+            if (
+                same_desired
+                and pending_requested
+                and len(pending_requested) == len(requested)
+                and not self._recovering
+            ):
+                self._report_event(
+                    "CAMERA_START", payload.camera_id, "success",
+                    error_code=ErrorCode.ALREADY_ACTIVE,
+                    command_id=payload.command_id,
+                )
+                return
+
+            missing = [
+                camera_id
+                for camera_id in requested
+                if camera_id not in self._active_cameras
+            ]
+            if same_desired and stream_live and not missing and not self._recovering:
+                self._report_event(
+                    "CAMERA_START", payload.camera_id, "success",
+                    error_code=ErrorCode.ALREADY_ACTIVE,
+                    command_id=payload.command_id,
+                )
+                return
+
+            live_url = (
+                getattr(self._publisher, "current_url", "")
+                if self._publisher is not None
+                else ""
+            )
+            endpoint_changed_while_pending = bool(
+                stream_live
+                and self._pending_cameras
+                and payload.url
+                and live_url
+                and endpoint_key(live_url) != endpoint_key(payload.url)
+            )
+            rebuild = (
+                not stream_live
+                or endpoint_changed_while_pending
+                or self._recovering
+            )
+
+            self._control_generation += 1
+            generation = self._control_generation
+            self._desired_state = "running"
+            self._desired_identity = identity
+            self._current_command_id = payload.command_id
+            if rebuild:
+                targets = list(requested)
+                if endpoint_changed_while_pending:
+                    logger.warning(
+                        "CAMERA_START(%s): superseding pending stream on %s "
+                        "with rotated endpoint %s",
+                        payload.camera_id,
+                        redact_url(live_url),
+                        redact_url(payload.url),
+                    )
+                    self._active_cameras.clear()
+            else:
+                targets = missing
+
+            if not targets:
+                # 健康连接保持不断；但上面的代次更新已经使排队中的旧 STOP
+                # 失效，避免“START 返回 ALREADY_ACTIVE 后 STOP 再关流”。
+                self._report_event(
+                    "CAMERA_START", payload.camera_id, "success",
+                    error_code=ErrorCode.ALREADY_ACTIVE,
+                    command_id=payload.command_id,
+                )
+                return
 
             # 新推流会话：记录会话 camera_id（用于续签/自愈请求），并取消
             # 正在进行的断连自愈（新 CAMERA_START 凭据优先）
             self._current_camera_id = payload.camera_id
             self._cancel_recovery_locked()
+            self._mark_pending_locked(targets, generation)
 
         try:
             self._ensure_loop()
             asyncio.run_coroutine_threadsafe(
-                self._do_start_streaming(payload, target_cameras),
+                self._do_start_streaming(
+                    payload,
+                    targets,
+                    generation=generation,
+                    rebuild=rebuild,
+                ),
                 self._loop,
             )
         except Exception as e:
@@ -568,12 +713,16 @@ class CameraManager:
                 "CAMERA_START scheduling failed: %s", e, exc_info=True
             )
             with self._lock:
-                self._pending_cameras.difference_update(target_cameras)
-                self._stop_requested.difference_update(target_cameras)
+                for camera_id in targets:
+                    self._clear_pending_locked(camera_id, generation)
+                self._stop_requested.difference_update(targets)
+                if self._is_control_current_locked(generation):
+                    self._desired_state = "stopped"
             self._report_event(
                 "CAMERA_START", payload.camera_id, "failed",
                 error_code=ErrorCode.CAMERA_START_FAILED,
                 error_msg=f"failed to schedule start: {e}",
+                command_id=payload.command_id,
             )
 
     async def _teardown_publisher(self, *, clear_active: bool) -> None:
@@ -619,11 +768,134 @@ class CameraManager:
         self._publisher = StreamPublisher(
             max_framerate=self.max_framerate,
             max_bitrate=self.max_bitrate,
+            connect_timeout=self.connect_timeout,
             on_kicked=self._on_kicked,
             on_disconnected=self._on_wss_disconnected,
             on_reconnected=self._on_wss_reconnected,
         )
         await self._publisher.connect(url=url, token=token, room=room)
+
+    async def _wait_for_control_credential_update(
+        self,
+        prev_seq: int,
+        generation: int,
+        timeout_s: float,
+    ) -> bool:
+        """Wait for RTC_TOKEN_RENEW while the START generation is still current."""
+        deadline = time.monotonic() + max(timeout_s, 0.0)
+        while self._is_control_current(generation):
+            with self._lock:
+                if self._credential_seq != prev_seq:
+                    return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            await asyncio.sleep(min(0.1, remaining))
+        return False
+
+    async def _connect_start_publisher(
+        self,
+        payload: CameraCommand,
+        generation: int,
+    ) -> None:
+        """Connect during START, retrying once with renewed URL/token if needed."""
+        deadline = time.monotonic() + self.start_total_timeout_s
+        attempts = self.start_connect_attempts
+        last_error: Optional[Exception] = None
+
+        for attempt in range(1, attempts + 1):
+            if not self._is_control_current(generation):
+                raise _StartSuperseded("CAMERA_START was superseded")
+
+            with self._lock:
+                (
+                    url,
+                    token,
+                    room,
+                    _,
+                    _,
+                    seq,
+                ) = (
+                    self._current_url,
+                    self._current_jwt,
+                    self._current_room,
+                    self._current_expires_in,
+                    self._current_renewal_before,
+                    self._credential_seq,
+                )
+            if not url or not token or not room:
+                raise RuntimeError(
+                    "CAMERA_START requires complete url/token/room credentials"
+                )
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                await asyncio.wait_for(
+                    self._create_publisher(url, token, room),
+                    timeout=min(self.connect_timeout, remaining),
+                )
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                last_error = exc
+                logger.warning(
+                    "CAMERA_START connect attempt %d/%d failed: %s "
+                    "(url=%s room=%s)",
+                    attempt,
+                    attempts,
+                    str(exc).replace(url, redact_url(url)),
+                    redact_url(url),
+                    room,
+                )
+                await self._teardown_publisher(clear_active=True)
+                if attempt >= attempts or not self._is_control_current(generation):
+                    break
+
+                self._request_latest_credentials(payload.camera_id)
+                remaining = deadline - time.monotonic()
+                credential_timeout = min(
+                    self.reconnect_credential_timeout_s,
+                    max(remaining, 0.0),
+                )
+                if not await self._wait_for_control_credential_update(
+                    seq,
+                    generation,
+                    credential_timeout,
+                ):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    await asyncio.sleep(
+                        min(self.start_retry_backoff_s, remaining)
+                    )
+
+        if last_error is not None:
+            raise last_error
+        raise TimeoutError("CAMERA_START connect deadline exceeded")
+
+    async def _wait_for_first_frame(
+        self,
+        capture: Optional[CameraCapture],
+    ) -> None:
+        """Confirm the capture thread produced a frame before reporting success."""
+        timeout_s = self.first_frame_timeout_s
+        if (
+            timeout_s <= 0
+            or capture is None
+            or not hasattr(capture, "wait_for_first_frame")
+        ):
+            return
+        ready = await asyncio.to_thread(
+            capture.wait_for_first_frame,
+            timeout_s,
+        )
+        if not ready:
+            raise TimeoutError(
+                f"camera produced no first frame within {timeout_s:.1f}s"
+            )
 
     def _stop_jwt_renewal(self) -> None:
         """停止当前 JWT 续签定时器（重连/停流时旧 token 已失效）。"""
@@ -661,14 +933,35 @@ class CameraManager:
         self,
         payload: CameraCommand,
         target_cameras: List[str],
+        generation: Optional[int] = None,
+        rebuild: Optional[bool] = None,
     ) -> None:
         """异步执行推流启动（经 _async_lock 序列化，不可重入交错）。"""
         async with self._get_async_lock():
+            if generation is None:
+                with self._lock:
+                    self._cache_credentials_locked(payload, replace=True)
+                    generation = self._control_generation
+                if rebuild is None:
+                    rebuild = not (
+                        self._publisher is not None and self._publisher.connected
+                    )
             rebuilt = False
             started_any = False
             try:
+                if not self._is_control_current(generation):
+                    return
+                with self._lock:
+                    for camera_id in target_cameras:
+                        if (
+                            camera_id in self._pending_cameras
+                            and camera_id not in self._pending_generations
+                        ):
+                            # Compatibility for direct callers/tests created
+                            # before per-camera generation tracking.
+                            self._pending_generations[camera_id] = generation
                 # 1. 连接 LiveKit Room（1 个 wss 连接，N 个 Track）
-                if not self._publisher or not self._publisher.connected:
+                if rebuild or not self._publisher or not self._publisher.connected:
                     rebuilt = True
                     # 旧 publisher 已失效（wss 永久断连/被踢除残留）→ 释放
                     # 残留资源并重建。CAMERA_START 会重新枚举目标相机，
@@ -677,22 +970,30 @@ class CameraManager:
                     # 旧 JWT 续签定时器绑定的是旧 Room 的 token；重建后按本次
                     # CAMERA_START 携带的新 token 重新启动（步骤 3 会创建）。
                     self._stop_jwt_renewal()
-                    await self._create_publisher(
-                        payload.url, payload.token, payload.room
+                    await self._connect_start_publisher(
+                        payload,
+                        generation,
                     )
+                if not self._is_control_current(generation):
+                    if rebuilt:
+                        await self._teardown_publisher(clear_active=True)
+                    return
 
                 # 2. 逐路启动相机采集 + publish Track
                 for camera_id in target_cameras:
+                    if not self._is_control_current(generation):
+                        break
                     with self._lock:
                         if camera_id in self._stop_requested:
                             # 启动期间收到过 STOP → 放弃启动（保持未激活），
                             # 停止意图由随后执行的 _do_stop_streaming 处理。
-                            self._pending_cameras.discard(camera_id)
+                            self._clear_pending_locked(camera_id, generation)
                             self._stop_requested.discard(camera_id)
                             self._report_event(
                                 "CAMERA_START", camera_id, "failed",
                                 error_code=ErrorCode.NOT_ACTIVE,
                                 error_msg="cancelled by CAMERA_STOP during start",
+                                command_id=payload.command_id,
                             )
                             continue
                     try:
@@ -701,26 +1002,45 @@ class CameraManager:
                             width=self._camera_width(camera_id),
                             height=self._camera_height(camera_id),
                         )
-                        self._start_camera_capture(camera_id)
+                        if not self._is_control_current(generation):
+                            await self._rollback_start(camera_id)
+                            break
+                        capture = self._start_camera_capture(camera_id)
+                        await self._wait_for_first_frame(capture)
+                        if not self._is_control_current(generation):
+                            await self._rollback_start(camera_id)
+                            break
 
                         with self._lock:
                             self._active_cameras.add(camera_id)
-                            self._pending_cameras.discard(camera_id)
+                            self._clear_pending_locked(camera_id, generation)
                         started_any = True
 
-                        self._report_event("CAMERA_START", camera_id, "success")
+                        self._report_event(
+                            "CAMERA_START",
+                            camera_id,
+                            "success",
+                            command_id=payload.command_id,
+                        )
                         # 重新推流成功 → 消除此前被服务端踢除（BITRATE_EXCEEDED）告警
                         self._clear_alarm(ErrorCode.BITRATE_EXCEEDED, camera_id=camera_id)
                     except Exception as e:
                         # 单路启动失败 → 回滚已创建的资源 + 清除 pending 标记
                         await self._rollback_start(camera_id)
                         with self._lock:
-                            self._pending_cameras.discard(camera_id)
-                        self._report_event(
-                            "CAMERA_START", camera_id, "failed",
-                            error_code=self._classify_error(e),
-                            error_msg=str(e),
-                        )
+                            self._clear_pending_locked(camera_id, generation)
+                        if self._is_control_current(generation):
+                            self._report_event(
+                                "CAMERA_START", camera_id, "failed",
+                                error_code=self._classify_error(e),
+                                error_msg=str(e),
+                                command_id=payload.command_id,
+                            )
+
+                if not self._is_control_current(generation):
+                    if rebuilt:
+                        await self._teardown_publisher(clear_active=True)
+                    return
 
                 # 断连后通过 CAMERA_START 成功重建连接 → 消除 wss 断连告警
                 if rebuilt and started_any:
@@ -756,6 +1076,10 @@ class CameraManager:
                     )
 
             except Exception as e:
+                if isinstance(e, _StartSuperseded):
+                    if rebuilt:
+                        await self._teardown_publisher(clear_active=True)
+                    return
                 logger.error(
                     "CAMERA_START failed: %s",
                     str(e).replace(payload.url, redact_url(payload.url)),
@@ -767,15 +1091,29 @@ class CameraManager:
                     except Exception:
                         logger.debug("rollback failed for %s", cid, exc_info=True)
                 with self._lock:
-                    self._pending_cameras.difference_update(target_cameras)
+                    for camera_id in target_cameras:
+                        self._clear_pending_locked(camera_id, generation)
                     # 连接级失败 → 全部目标相机均未启动，清除其停止意图
                     # 标记，避免残留导致后续重新 START 被误判放弃
                     self._stop_requested.difference_update(target_cameras)
-                self._report_event(
-                    "CAMERA_START", payload.camera_id, "failed",
-                    error_code=self._classify_error(e),
-                    error_msg=str(e),
-                )
+                if rebuilt:
+                    await self._teardown_publisher(clear_active=True)
+                if self._is_control_current(generation):
+                    self._report_event(
+                        "CAMERA_START", payload.camera_id, "failed",
+                        error_code=self._classify_error(e),
+                        error_msg=str(e),
+                        command_id=payload.command_id,
+                    )
+            finally:
+                if generation is not None:
+                    with self._lock:
+                        for camera_id in target_cameras:
+                            if camera_id not in self._active_cameras:
+                                self._clear_pending_locked(
+                                    camera_id,
+                                    generation,
+                                )
 
     async def _rollback_start(self, camera_id: str) -> None:
         """回滚单路相机启动：停止取帧器、unpublish track、清理状态。
@@ -796,7 +1134,7 @@ class CameraManager:
         with self._lock:
             self._active_cameras.discard(camera_id)
 
-    def _start_camera_capture(self, camera_id: str) -> None:
+    def _start_camera_capture(self, camera_id: str) -> CameraCapture:
         """创建取帧器并启动取帧循环（不打开设备，从帧槽读帧）。"""
         if self._frame_source is None:
             raise RuntimeError(
@@ -804,7 +1142,7 @@ class CameraManager:
                 f"cannot stream camera {camera_id}"
             )
         if camera_id in self._captures:
-            return
+            return self._captures[camera_id]
         source = self._publisher.video_source(camera_id)
         capture = CameraCapture(
             camera_id=camera_id,
@@ -819,6 +1157,7 @@ class CameraManager:
         )
         capture.start()
         self._captures[camera_id] = capture
+        return capture
 
     def _enumerate_available_cameras(self) -> List[str]:
         """枚举可用的相机 ID 列表（基于配置映射，不打开设备）。"""
@@ -853,11 +1192,21 @@ class CameraManager:
         with self._lock:
             # STOP 优先级高于断连自愈：取消进行中的重连
             self._cancel_recovery_locked()
+            self._control_generation += 1
+            generation = self._control_generation
+            self._current_command_id = payload.command_id
             if payload.camera_id == "all":
-                if not self._active_cameras and not self._pending_cameras:
+                self._desired_state = "stopped"
+                self._desired_identity = None
+                if (
+                    not self._active_cameras
+                    and not self._pending_cameras
+                    and self._publisher is None
+                ):
                     self._report_event(
                         "CAMERA_STOP", "all", "success",
                         error_code=ErrorCode.NOT_ACTIVE,
+                        command_id=payload.command_id,
                     )
                     return
                 target_cameras = list(self._active_cameras | self._pending_cameras)
@@ -870,6 +1219,7 @@ class CameraManager:
                         self._report_event(
                             "CAMERA_STOP", payload.camera_id, "success",
                             error_code=ErrorCode.NOT_ACTIVE,
+                            command_id=payload.command_id,
                         )
                         return
                     # 启动中：延迟停止。先标记停止意图（_stop_requested），
@@ -879,15 +1229,30 @@ class CameraManager:
                     target_cameras = [payload.camera_id]
                 else:
                     target_cameras = [payload.camera_id]
+                remaining = (
+                    self._active_cameras | self._pending_cameras
+                ) - set(target_cameras)
+                if not remaining:
+                    self._desired_state = "stopped"
+                    self._desired_identity = None
 
         self._ensure_loop()
         asyncio.run_coroutine_threadsafe(
-            self._do_stop_streaming(payload.camera_id, target_cameras),
+            self._do_stop_streaming(
+                payload.camera_id,
+                target_cameras,
+                generation=generation,
+                command_id=payload.command_id,
+            ),
             self._loop,
         )
 
     async def _do_stop_streaming(
-        self, camera_id: str, targets: List[str]
+        self,
+        camera_id: str,
+        targets: List[str],
+        generation: Optional[int] = None,
+        command_id: str = "",
     ) -> None:
         """异步停止推流（经 _async_lock 序列化）。
 
@@ -895,13 +1260,24 @@ class CameraManager:
         适配器所有，推理侧继续使用。
         """
         async with self._get_async_lock():
+            if not self._is_control_current(generation):
+                logger.debug(
+                    "Ignoring stale CAMERA_STOP generation=%s current=%s",
+                    generation,
+                    self._control_generation,
+                )
+                return
             for cid in targets:
+                if not self._is_control_current(generation):
+                    return
                 # 停止取帧循环（不释放设备）
                 capture = self._captures.pop(cid, None)
                 if capture is not None:
                     capture.stop()
 
                 with self._lock:
+                    if not self._is_control_current_locked(generation):
+                        return
                     self._active_cameras.discard(cid)
                     # 清理启动标记（含"启动中即收到 STOP"的延迟停止场景）。
                     # 注意：_stop_requested 仅在相机**确实已启动**（capture
@@ -909,13 +1285,21 @@ class CameraManager:
                     # 协程尚未执行），保留该标记供 START 协程启动前检查放弃
                     # ——防止 STOP 协程先获锁清掉标记后 START 又错误启动。
                     self._pending_cameras.discard(cid)
+                    self._pending_generations.pop(cid, None)
                     if capture is not None:
                         self._stop_requested.discard(cid)
 
-                self._report_event("CAMERA_STOP", cid, "success")
+                self._report_event(
+                    "CAMERA_STOP",
+                    cid,
+                    "success",
+                    command_id=command_id,
+                )
 
             # 所有相机都停止（且无新启动中）→ 断开 Room + 停止 JWT 续签
             with self._lock:
+                if not self._is_control_current_locked(generation):
+                    return
                 all_stopped = not self._active_cameras and not self._pending_cameras
 
             if self._publisher is not None:
@@ -926,22 +1310,26 @@ class CameraManager:
                     # "Failed to set local offer sdp: Called in wrong state:
                     # closed"）。
                     await self._publisher.disconnect()
-                    self._publisher = None
+                    if self._is_control_current(generation):
+                        self._publisher = None
                 else:
                     # 部分停推：Room 继续保留，只 unpublish 停掉的 track
                     for cid in targets:
                         await self._publisher.unpublish_track(cid)
 
-            if all_stopped:
+            if all_stopped and self._is_control_current(generation):
                 if self._jwt_renewal is not None:
                     self._jwt_renewal.stop()
                     self._jwt_renewal = None
-                self._current_jwt = None
-                self._current_url = None
-                self._current_room = None
-                self._current_camera_id = "all"
-                self._current_expires_in = 0
-                self._current_renewal_before = 0
+                with self._lock:
+                    if not self._is_control_current_locked(generation):
+                        return
+                    self._current_jwt = None
+                    self._current_url = None
+                    self._current_room = None
+                    self._current_camera_id = "all"
+                    self._current_expires_in = 0
+                    self._current_renewal_before = 0
                 # 推流结束 → 清除全部激活告警（wss 断连/帧源/续签/被踢除）
                 self._clear_alarm(ErrorCode.WSS_CONNECT_FAILED)
                 self._clear_alarm("FRAME_SOURCE_STALL")
@@ -1076,10 +1464,12 @@ class CameraManager:
                     width=self._camera_width(camera_id),
                     height=self._camera_height(camera_id),
                 )
-                self._start_camera_capture(camera_id)
+                capture = self._start_camera_capture(camera_id)
+                await self._wait_for_first_frame(capture)
                 with self._lock:
                     self._active_cameras.add(camera_id)
                     self._pending_cameras.discard(camera_id)
+                    self._pending_generations.pop(camera_id, None)
                     self._stop_requested.discard(camera_id)
                 started.append(camera_id)
                 # 重新推流成功 → 消除此前被服务端踢除的告警
@@ -1097,6 +1487,7 @@ class CameraManager:
                 with self._lock:
                     self._active_cameras.discard(camera_id)
                     self._pending_cameras.discard(camera_id)
+                    self._pending_generations.pop(camera_id, None)
         return started
 
     async def _do_recover_streaming(self, generation: int) -> None:
@@ -1262,6 +1653,7 @@ class CameraManager:
                     with self._lock:
                         self._active_cameras.clear()
                         self._pending_cameras.clear()
+                        self._pending_generations.clear()
                         self._stop_requested.clear()
                     logger.error(
                         "Camera stream recovery gave up; "
@@ -1281,12 +1673,22 @@ class CameraManager:
         with self._lock:
             # 取消进行中的断连自愈
             self._cancel_recovery_locked()
+            self._control_generation += 1
+            generation = self._control_generation
+            self._desired_state = "stopped"
+            self._desired_identity = None
             targets = list(self._active_cameras | self._pending_cameras)
             # 启动中的相机标记停止意图（START 协程启动前会检查并放弃）
             self._stop_requested.update(self._pending_cameras)
+        if not targets and self._publisher is None:
+            return
         self._ensure_loop()
         asyncio.run_coroutine_threadsafe(
-            self._do_stop_streaming("all", targets),
+            self._do_stop_streaming(
+                "all",
+                targets,
+                generation=generation,
+            ),
             self._loop,
         )
 
@@ -1391,9 +1793,13 @@ class CameraManager:
         with self._lock:
             # 被服务端踢除不应触发自愈（等待服务端重新下发 CAMERA_START）
             self._cancel_recovery_locked()
+            self._control_generation += 1
+            self._desired_state = "stopped"
+            self._desired_identity = None
             for cid in camera_ids:
                 self._active_cameras.discard(cid)
                 self._pending_cameras.discard(cid)
+                self._pending_generations.pop(cid, None)
                 self._stop_requested.discard(cid)
 
         # 取帧器与 publisher 状态属于 asyncio 线程 → 调度到事件循环清理
@@ -1510,6 +1916,7 @@ class CameraManager:
         status: str,
         error_code: str = "",
         error_msg: str = "",
+        command_id: str = "",
     ) -> None:
         """通过 EventManager 上报命令执行结果（复用现有 event topic）。"""
         if event_manager is None:
@@ -1526,6 +1933,7 @@ class CameraManager:
             status=status,
             error_code=error_code,
             error_msg=error_msg,
+            command_id=command_id,
         )
         event_manager.publish(event)
 
@@ -1649,7 +2057,7 @@ class CameraManager:
             self._recovering = False
             targets = list(self._active_cameras | self._pending_cameras)
 
-        if targets:
+        if targets or self._publisher is not None:
             if self._loop is not None:
                 try:
                     asyncio.run_coroutine_threadsafe(
@@ -1672,6 +2080,7 @@ class CameraManager:
                             logger.debug("capture stop failed", exc_info=True)
                 self._active_cameras.clear()
                 self._pending_cameras.clear()
+                self._pending_generations.clear()
                 self._stop_requested.clear()
                 self._publisher = None
 

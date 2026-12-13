@@ -210,6 +210,32 @@ class CameraStreamingConfig(_PermissiveModel):
     connect_timeout: float = Field(
         default=5.0, ge=0.0, description="wss connect timeout in seconds"
     )
+    first_frame_timeout_s: float = Field(
+        default=5.0,
+        ge=0.0,
+        description=(
+            "Wait for the first frame before reporting CAMERA_START success; "
+            "0 disables first-frame readiness checking"
+        ),
+    )
+    start_connect_attempts: int = Field(
+        default=2,
+        ge=1,
+        description=(
+            "Initial CAMERA_START connection attempts, including attempts "
+            "after RTC_TOKEN_RENEW rotates the SFU endpoint"
+        ),
+    )
+    start_retry_backoff_s: float = Field(
+        default=1.0,
+        ge=0.0,
+        description="Delay before retrying an initial CAMERA_START connection",
+    )
+    start_total_timeout_s: float = Field(
+        default=20.0,
+        ge=0.1,
+        description="Overall timeout for the initial CAMERA_START connection",
+    )
     dynacast: bool = Field(default=True, description="Enable LiveKit dynacast")
     jwt_renewal_min_window: int = Field(
         default=60, ge=0, description="Minimum JWT renewal window in seconds"

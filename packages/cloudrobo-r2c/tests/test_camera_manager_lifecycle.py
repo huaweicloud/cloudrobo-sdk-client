@@ -27,6 +27,7 @@ class FakePublisher:
         self.disconnected = False
         self.published = []
         self.sources = {}
+        self.current_url = "wss://livekit.example"
 
     async def connect(self, url, token, room):
         self.connected = True
@@ -233,3 +234,132 @@ def test_scheduling_failure_clears_pending(monkeypatch):
     assert manager._pending_cameras == set()
     assert len(events) == 1
     assert events[0][1]["error_code"] == ErrorCode.CAMERA_START_FAILED
+
+
+def test_stale_stop_does_not_kill_newer_start(monkeypatch):
+    manager, _ = make_manager()
+    publisher = FakePublisher(connected=True)
+    manager._publisher = publisher
+    manager._active_cameras.add("front")
+    submitted = []
+
+    def record(coro, loop):
+        submitted.append(coro)
+        return None
+
+    monkeypatch.setattr(
+        camera_manager_module.asyncio, "run_coroutine_threadsafe", record
+    )
+
+    manager.stop_streaming(
+        CameraCommand.from_dict({"command": "CAMERA_STOP", "camera_id": "all"})
+    )
+    assert len(submitted) == 1
+    stop_coro = submitted.pop()
+
+    manager.start_streaming(make_cmd())
+    # 最新 START 已使排队的 STOP 过期，无需再创建启动协程。
+    assert submitted == []
+
+    asyncio.run(stop_coro)
+
+    assert publisher.disconnected is False
+    assert manager._active_cameras == {"front"}
+    assert manager._desired_state == "running"
+
+
+def test_new_start_supersedes_pending_old_sfu(monkeypatch):
+    manager, events = make_manager()
+    submitted = _capture_submissions(monkeypatch)
+
+    manager.start_streaming(make_cmd())
+    first_generation = manager._control_generation
+    assert manager._pending_cameras == {"front"}
+    assert len(submitted) == 1
+
+    rotated = make_cmd()
+    rotated.url = "wss://sfu-b.example"
+    rotated.token = "jwt-b"
+    rotated.command_id = "start-b"
+    manager.start_streaming(rotated)
+
+    assert manager._control_generation > first_generation
+    assert manager._pending_cameras == {"front"}
+    assert manager._pending_generations["front"] == manager._control_generation
+    assert manager._desired_identity[1] == "wss://sfu-b.example"
+    assert len(submitted) == 2
+    assert not any(
+        kwargs.get("error_code") == ErrorCode.ALREADY_ACTIVE
+        for _, kwargs in events
+    )
+
+
+def test_start_all_schedules_missing_camera(monkeypatch):
+    manager = CameraManager(
+        session=None,
+        frame_source=FakeFrameSource(),
+        camera_streaming_cfg={
+            "camera_device_map": {
+                "front": "/dev/video0",
+                "wrist": "/dev/video1",
+            }
+        },
+    )
+    manager._report_event = lambda *args, **kwargs: None
+    manager._ensure_loop = lambda: None
+    manager._publisher = FakePublisher(connected=True)
+    manager._active_cameras.add("front")
+    submitted = _capture_submissions(monkeypatch)
+
+    manager.start_streaming(make_cmd("all"))
+
+    assert len(submitted) == 1
+    # 已健康的 front 不重复启动，只补齐 wrist。
+    assert manager._pending_cameras == {"wrist"}
+    assert manager._pending_generations["wrist"] == manager._control_generation
+
+
+def test_camera_start_result_carries_command_id(monkeypatch):
+    manager, events = make_manager()
+    manager._publisher = FakePublisher(connected=True)
+    manager._active_cameras.add("front")
+    _capture_submissions(monkeypatch)
+    command = make_cmd()
+    command.command_id = "cmd-start-1"
+
+    manager.start_streaming(command)
+
+    assert events[0][1]["command_id"] == "cmd-start-1"
+
+
+def test_start_waits_for_first_frame_before_success(monkeypatch):
+    manager, events = make_manager()
+    manager._cfg["first_frame_timeout_s"] = 0.01
+    manager._publisher = FakePublisher(connected=True)
+
+    class NoFrameCapture:
+        def wait_for_first_frame(self, timeout_s):
+            return False
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(
+        manager,
+        "_start_camera_capture",
+        lambda camera_id: NoFrameCapture(),
+    )
+
+    asyncio.run(
+        manager._do_start_streaming(
+            make_cmd(),
+            ["front"],
+            generation=manager._control_generation,
+            rebuild=False,
+        )
+    )
+
+    assert manager._active_cameras == set()
+    assert len(events) == 1
+    assert events[0][0][2] == "failed"
+    assert "first frame" in events[0][1]["error_msg"]
