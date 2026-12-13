@@ -192,13 +192,13 @@ camera_streaming:
   # 全局默认推流参数（未在 camera_overrides 中指定的相机回退到此值）
   default_width: 640
   default_height: 480
-  default_fps: 20
+  default_fps: 15
   # 每路相机独立推流配置（可选；覆盖 default_width/height/fps）
   camera_overrides:
     front:
       width: 640
       height: 480
-      fps: 20
+      fps: 15
     wrist:
       width: 640
       height: 480
