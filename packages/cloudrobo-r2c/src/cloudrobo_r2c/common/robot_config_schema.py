@@ -202,6 +202,7 @@ class CameraStreamingConfig(_PermissiveModel):
     max_bitrate: int = Field(
         default=300_000,
         ge=0,
+        le=2_147_483_647,
         description="Per-track max bitrate in bps (LiveKit REMB)",
     )
     max_framerate: int = Field(
@@ -243,6 +244,17 @@ class CameraStreamingConfig(_PermissiveModel):
     auto_stop_on_no_viewer: bool = Field(
         default=True,
         description="Stop streaming when cloud notifies no-viewer timeout",
+    )
+    rtc_stats_report_enabled: bool = Field(
+        default=True,
+        description=(
+            "Publish measured per-camera outgoing bitrate to device/rtc_stats"
+        ),
+    )
+    rtc_stats_report_interval_s: float = Field(
+        default=5.0,
+        ge=1.0,
+        description="Per-camera RTC bitrate sampling/report interval in seconds",
     )
     reconnect_enabled: bool = Field(
         default=True,

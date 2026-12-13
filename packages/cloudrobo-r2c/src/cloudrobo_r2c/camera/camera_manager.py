@@ -33,12 +33,19 @@ from cloudrobo_r2c.camera.models import (
     build_command_result_event,
 )
 from cloudrobo_r2c.camera.stream_publisher import (
+    CameraBitrateSample,
+    INT32_MAX,
     StreamPublisher,
     endpoint_key,
     redact_url,
 )
 from cloudrobo_r2c.core.interfaces import ICameraFrameSource
-from cloudrobo_r2c.common.models import CameraCommand, CameraCapability
+from cloudrobo_r2c.common.models import (
+    CameraCapability,
+    CameraCommand,
+    RtcStatsReport,
+    VideoRtcStats,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -131,6 +138,7 @@ class CameraManager:
         )
         self._cap_stop = threading.Event()
         self._cap_thread: Optional[threading.Thread] = None
+        self._rtc_stats_task: Optional[asyncio.Task] = None
 
     # ── 配置 ────────────────────────────────────────────────────────────────
 
@@ -214,7 +222,13 @@ class CameraManager:
 
     @property
     def max_bitrate(self) -> int:
-        return int(self._cfg_get("max_bitrate", 300_000))
+        try:
+            return min(
+                max(int(self._cfg_get("max_bitrate", 300_000)), 0),
+                INT32_MAX,
+            )
+        except (TypeError, ValueError):
+            return 300_000
 
     @property
     def max_framerate(self) -> int:
@@ -254,6 +268,20 @@ class CameraManager:
             return max(float(self._cfg_get("start_total_timeout_s", 20.0)), 0.1)
         except (TypeError, ValueError):
             return 20.0
+
+    @property
+    def rtc_stats_report_enabled(self) -> bool:
+        return bool(self._cfg_get("rtc_stats_report_enabled", True))
+
+    @property
+    def rtc_stats_report_interval_s(self) -> float:
+        try:
+            return max(
+                float(self._cfg_get("rtc_stats_report_interval_s", 5.0)),
+                1.0,
+            )
+        except (TypeError, ValueError):
+            return 5.0
 
     # ── 断连自愈配置 ────────────────────────────────────────────────────────
 
@@ -897,6 +925,102 @@ class CameraManager:
                 f"camera produced no first frame within {timeout_s:.1f}s"
             )
 
+    def _ensure_rtc_stats_reporter(self) -> None:
+        """Start the RTC stats reporter when running in the camera event loop."""
+        if (
+            not self.rtc_stats_report_enabled
+            or self._loop is None
+            or (
+                self._rtc_stats_task is not None
+                and not self._rtc_stats_task.done()
+            )
+        ):
+            return
+        self._rtc_stats_task = self._loop.create_task(self._rtc_stats_loop())
+
+    def _cancel_rtc_stats_reporter(self) -> None:
+        task = self._rtc_stats_task
+        self._rtc_stats_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _rtc_stats_loop(self) -> None:
+        """Periodically publish measured bitrate for every active camera."""
+        interval_s = self.rtc_stats_report_interval_s
+        try:
+            while True:
+                await asyncio.sleep(interval_s)
+                with self._lock:
+                    active = bool(self._active_cameras)
+                    publisher = self._publisher
+                    room = self._current_room or ""
+                if not active:
+                    return
+                if publisher is None or not publisher.connected:
+                    continue
+                try:
+                    samples = await publisher.sample_camera_bitrates()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.warning(
+                        "Failed to sample camera RTC bitrate",
+                        exc_info=True,
+                    )
+                    continue
+                measured_samples = {
+                    camera_id: sample
+                    for camera_id, sample in samples.items()
+                    if sample.measured
+                }
+                if measured_samples:
+                    self._publish_rtc_stats_report(measured_samples, room)
+        finally:
+            if self._rtc_stats_task is asyncio.current_task():
+                self._rtc_stats_task = None
+
+    def _publish_rtc_stats_report(
+        self,
+        samples: Dict[str, CameraBitrateSample],
+        room: str,
+    ) -> None:
+        """Publish per-camera measured bitrate to device/rtc_stats."""
+        if self._session is None:
+            return
+        report = RtcStatsReport(
+            device_id=self._device_id_override or self._session.device_id,
+            room=room,
+            videos=[
+                VideoRtcStats(
+                    camera_id=sample.camera_id,
+                    bitrate_bps=sample.bitrate_bps,
+                    target_bitrate_bps=sample.target_bitrate_bps,
+                    fps=sample.fps,
+                    bytes_sent=sample.bytes_sent,
+                    track_sid=sample.track_sid,
+                    measured=sample.measured,
+                )
+                for sample in sorted(
+                    samples.values(),
+                    key=lambda item: item.camera_id,
+                )
+            ],
+            timestamp=self._now_ms(),
+        )
+        topic = (
+            f"{self._session.project_id}/{self._session.device_id}/"
+            "device/rtc_stats"
+        )
+        try:
+            self._session.transport.publish(topic, report.serialize())
+            logger.debug(
+                "camera rtc_stats TX: topic=%s payload=%s",
+                topic,
+                report.to_dict(),
+            )
+        except Exception:
+            logger.warning("Failed to publish camera rtc_stats", exc_info=True)
+
     def _stop_jwt_renewal(self) -> None:
         """停止当前 JWT 续签定时器（重连/停流时旧 token 已失效）。"""
         if self._jwt_renewal is not None:
@@ -1054,6 +1178,7 @@ class CameraManager:
                 # 3. 启动 JWT 续签定时器（使用凭据缓存中的最新 token：可能
                 # 已被并发到达的 RTC_TOKEN_RENEW 刷新）
                 if self._active_cameras:
+                    self._ensure_rtc_stats_reporter()
                     (
                         _,
                         latest_token,
@@ -1318,6 +1443,7 @@ class CameraManager:
                         await self._publisher.unpublish_track(cid)
 
             if all_stopped and self._is_control_current(generation):
+                self._cancel_rtc_stats_reporter()
                 if self._jwt_renewal is not None:
                     self._jwt_renewal.stop()
                     self._jwt_renewal = None
@@ -1612,6 +1738,7 @@ class CameraManager:
                             attempt,
                             redact_url(url),
                         )
+                        self._ensure_rtc_stats_reporter()
                         recovered = True
                         return
                     # asyncio.CancelledError 继承 BaseException，不会被
@@ -2101,6 +2228,7 @@ class CameraManager:
                 # 在循环仍运行期间取消未完成任务，再停止循环：
                 # asyncio.all_tasks 要求循环处于运行态，必须由 call_soon
                 # 调度到循环线程执行（cleanup 调用时循环未必在运行）。
+                self._loop.call_soon_threadsafe(self._cancel_rtc_stats_reporter)
                 self._loop.call_soon_threadsafe(self._cancel_pending_tasks)
                 self._loop.call_soon_threadsafe(self._loop.stop)
             except Exception:

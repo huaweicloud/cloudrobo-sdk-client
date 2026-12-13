@@ -101,7 +101,7 @@ camera_streaming:
   default_width: 640
   default_height: 480
   default_fps: 20
-  max_bitrate: 300000
+  max_bitrate: 300000            # int32, <= 2147483647
   max_framerate: 20
   connect_timeout: 5.0
   first_frame_timeout_s: 5.0      # 首帧就绪后才上报 CAMERA_START success；0 关闭
@@ -111,6 +111,8 @@ camera_streaming:
   dynacast: true
   jwt_renewal_min_window: 60
   auto_stop_on_no_viewer: true
+  rtc_stats_report_enabled: true
+  rtc_stats_report_interval_s: 5.0 # 每路视频实测码率采样/上报周期
   # 断连自愈（wss 永久断连后自动用最新 url/token 重建连接）
   reconnect_enabled: true
   reconnect_grace_s: 1.0              # 等待 LiveKit 内建重连收尾的宽限期
@@ -121,6 +123,8 @@ camera_streaming:
 ```
 
 帧源支持 `realsense` / `source`（V4L2）/ `video` / `file` / `h`+`w`+`c`（随机图）。云端下发 `CAMERA_START` 后开始推流，能力信息上报到 `device/camera_capability`。
+
+推流期间，SDK 周期读取 LiveKit outbound RTP 的累计 `bytes_sent`，按相邻采样差值计算每路相机的实测码率，并发布到 `{project_id}/{robot_id}/device/rtc_stats`。首次采样只建立字节基线，后续消息中的 `measured=true` 表示码率已由实际发送字节计算得出。
 
 **断连与 URL 轮换处理：**
 

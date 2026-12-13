@@ -12,12 +12,16 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
+from dataclasses import dataclass
 from typing import Dict, List, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from cloudrobo_r2c.camera.enums import ErrorCode
 
 logger = logging.getLogger(__name__)
+
+INT32_MAX = 2_147_483_647
 
 try:
     from livekit import rtc
@@ -57,6 +61,19 @@ _ICE_POLL_MAX_ATTEMPTS = 8
 
 # URL 查询参数中的凭据字段：日志中必须脱敏（wss URL 常带 access_token）。
 _SENSITIVE_QUERY_KEYS = frozenset({"access_token", "token", "jwt"})
+
+
+@dataclass(frozen=True)
+class CameraBitrateSample:
+    """One camera track's measured outbound RTP statistics."""
+
+    camera_id: str
+    bitrate_bps: float
+    target_bitrate_bps: float
+    fps: float
+    bytes_sent: int
+    track_sid: str
+    measured: bool
 
 
 def redact_url(url: str) -> str:
@@ -104,6 +121,7 @@ class StreamPublisher:
         on_kicked=None,
         on_disconnected=None,
         on_reconnected=None,
+        clock=None,
     ):
         if rtc is None:
             raise RuntimeError(
@@ -116,11 +134,12 @@ class StreamPublisher:
         self._tracks: Dict[str, rtc.LocalVideoTrack] = {}
         self._publications: Dict[str, rtc.LocalTrackPublication] = {}
         self._max_framerate = max_framerate
-        self._max_bitrate = max_bitrate
+        self._max_bitrate = min(max(int(max_bitrate), 0), INT32_MAX)
         self._connect_timeout = max(float(connect_timeout), 0.1)
         self._on_kicked = on_kicked
         self._on_disconnected_cb = on_disconnected
         self._on_reconnected_cb = on_reconnected
+        self._clock = clock or time.monotonic
         self._connected = False
         # 本地主动断开标记：disconnect() 时置位，抑制 SDK 同步触发的
         # "disconnected" 回调上报（避免 CAMERA_STOP 误报 wss 断连告警）
@@ -132,6 +151,8 @@ class StreamPublisher:
         # ICE 诊断状态
         self._conn_state: Optional[int] = None
         self._ice_poll_task: Optional[asyncio.Task] = None
+        # camera_id -> (monotonic sample time, cumulative RTP bytes)
+        self._bitrate_baselines: Dict[str, tuple] = {}
 
     @property
     def connected(self) -> bool:
@@ -263,6 +284,7 @@ class StreamPublisher:
             self._sources.pop(cid, None)
             self._tracks.pop(cid, None)
             self._publications.pop(cid, None)
+            self._bitrate_baselines.pop(cid, None)
 
     @property
     def has_tracks(self) -> bool:
@@ -282,6 +304,7 @@ class StreamPublisher:
         track = self._tracks.pop(camera_id, None)
         source = self._sources.pop(camera_id, None)
         publication = self._publications.pop(camera_id, None)
+        self._bitrate_baselines.pop(camera_id, None)
 
         if track is not None:
             try:
@@ -324,6 +347,7 @@ class StreamPublisher:
         self._sources.clear()
         self._tracks.clear()
         self._publications.clear()
+        self._bitrate_baselines.clear()
         self._connected = False
         self._room = None
         self._local_disconnect = False
@@ -549,3 +573,116 @@ class StreamPublisher:
     def _on_local_track_unpublished(self, publication) -> None:
         """Track 取消发布（可能是服务端 MutePublishedTrack 触发）。"""
         logger.info("Track unpublished: %s", publication.name)
+
+    async def sample_camera_bitrates(self) -> Dict[str, CameraBitrateSample]:
+        """Sample measured outgoing bitrate for every local camera track."""
+        if self._room is None or not self._room.isconnected():
+            return {}
+        stats = await self._room.get_rtc_stats()
+        try:
+            rtc_stats = list(stats.publisher_stats)
+        except Exception:
+            return {}
+
+        media_source_tracks: Dict[str, str] = {}
+        outbound_stats = []
+        for item in rtc_stats:
+            try:
+                which = item.WhichOneof("stats")
+            except Exception:
+                continue
+            if which == "media_source":
+                media_source_tracks[item.media_source.rtc.id] = (
+                    item.media_source.source.track_identifier
+                )
+            elif which == "outbound_rtp":
+                outbound_stats.append(item.outbound_rtp)
+
+        aliases = self._track_aliases()
+        sampled_at = self._clock()
+        samples: Dict[str, CameraBitrateSample] = {}
+        for camera_id in self._publications:
+            publication = self._publications[camera_id]
+            samples[camera_id] = CameraBitrateSample(
+                camera_id=camera_id,
+                bitrate_bps=0.0,
+                target_bitrate_bps=0.0,
+                fps=0.0,
+                bytes_sent=0,
+                track_sid=str(getattr(publication, "sid", "") or ""),
+                measured=False,
+            )
+
+        outbound_by_camera: Dict[str, list] = {}
+        for outbound in outbound_stats:
+            try:
+                media_source_id = outbound.outbound.media_source_id
+                track_identifier = media_source_tracks.get(media_source_id, "")
+                camera_id = aliases.get(track_identifier)
+                if camera_id is None and len(samples) == 1:
+                    camera_id = next(iter(samples))
+                if camera_id is None or camera_id not in samples:
+                    continue
+                outbound_by_camera.setdefault(camera_id, []).append(outbound)
+            except Exception:
+                logger.debug(
+                    "Failed to parse outbound RTC stats for camera bitrate",
+                    exc_info=True,
+                )
+
+        for camera_id, camera_outbounds in outbound_by_camera.items():
+            bytes_sent = sum(
+                int(outbound.sent.bytes_sent or 0)
+                for outbound in camera_outbounds
+            )
+            previous = self._bitrate_baselines.get(camera_id)
+            self._bitrate_baselines[camera_id] = (sampled_at, bytes_sent)
+            measured = False
+            bitrate_bps = 0.0
+            if previous is not None:
+                elapsed = sampled_at - previous[0]
+                delta = bytes_sent - previous[1]
+                if elapsed > 0 and delta >= 0:
+                    measured = True
+                    bitrate_bps = (delta * 8.0) / elapsed
+
+            publication = self._publications.get(camera_id)
+            samples[camera_id] = CameraBitrateSample(
+                camera_id=camera_id,
+                bitrate_bps=bitrate_bps,
+                target_bitrate_bps=max(
+                    float(outbound.outbound.target_bitrate or 0.0)
+                    for outbound in camera_outbounds
+                ),
+                fps=max(
+                    float(outbound.outbound.frames_per_second or 0.0)
+                    for outbound in camera_outbounds
+                ),
+                bytes_sent=bytes_sent,
+                track_sid=str(getattr(publication, "sid", "") or ""),
+                measured=measured,
+            )
+
+        active_cameras = set(samples)
+        for stale_camera in set(self._bitrate_baselines) - active_cameras:
+            self._bitrate_baselines.pop(stale_camera, None)
+        return samples
+
+    def _track_aliases(self) -> Dict[str, str]:
+        """Map LiveKit track identifiers/SIDs to cloud camera IDs."""
+        aliases: Dict[str, str] = {}
+        for camera_id in self._publications:
+            values = {
+                camera_id,
+                f"camera-{camera_id}",
+            }
+            track = self._tracks.get(camera_id)
+            publication = self._publications.get(camera_id)
+            for obj in (track, publication):
+                for attr in ("sid", "name"):
+                    value = getattr(obj, attr, None)
+                    if value:
+                        values.add(str(value))
+            for value in values:
+                aliases[value] = camera_id
+        return aliases

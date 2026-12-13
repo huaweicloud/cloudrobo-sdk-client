@@ -110,6 +110,10 @@ TOPIC_DEFINITIONS: Dict[str, TopicDefinition] = {
         message_type="token_renew_request",
         relative_path="device/token_renew_request",
     ),
+    "rtc_stats": TopicDefinition(
+        message_type="rtc_stats",
+        relative_path="device/rtc_stats",
+    ),
 }
 
 
