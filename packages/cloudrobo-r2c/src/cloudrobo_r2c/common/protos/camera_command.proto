@@ -36,7 +36,8 @@ message CameraCommand {
 
   // wss URL for LiveKit Room connection.
   // Example: "wss://cloudrobo-rtc...:443/rtc?access_token=<JWT>"
-  // Present for CAMERA_START; empty for CAMERA_STOP / RTC_TOKEN_RENEW.
+  // Present for CAMERA_START. RTC_TOKEN_RENEW must also carry the current
+  // URL when the server rotates the LiveKit SFU; empty for CAMERA_STOP.
   string url = 5;
 
   // LiveKit Room name, e.g. "camera-{device_id}".

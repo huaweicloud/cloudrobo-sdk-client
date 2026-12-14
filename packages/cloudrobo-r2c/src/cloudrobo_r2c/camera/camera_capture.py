@@ -72,6 +72,7 @@ class CameraCapture:
         self._height = height
         self._fps = fps
         self._stop_event = threading.Event()
+        self._first_frame_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         # 帧源 stall 检测回调（参数: camera_id）——持续无帧时激活告警，
         # 帧恢复后消除告警
@@ -150,6 +151,7 @@ class CameraCapture:
                 )
                 timestamp_us = (time.perf_counter_ns() - started_at_ns) // 1000
                 self._source.capture_frame(frame, timestamp_us=timestamp_us)
+                self._first_frame_event.set()
             except Exception:
                 logger.warning(
                     "Camera %s: frame conversion/capture failed",
@@ -162,9 +164,14 @@ class CameraCapture:
     def stop(self) -> None:
         """停止取帧循环。不释放设备（设备归硬件适配器所有）。"""
         self._stop_event.set()
+        self._first_frame_event.set()
         if self._thread:
             self._thread.join(timeout=2.0)
             self._thread = None
+
+    def wait_for_first_frame(self, timeout_s: float) -> bool:
+        """Wait until at least one frame has been submitted to LiveKit."""
+        return self._first_frame_event.wait(timeout=max(timeout_s, 0.0))
 
     # ── 能力枚举 ────────────────────────────────────────────────────────────
 

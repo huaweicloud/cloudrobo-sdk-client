@@ -83,7 +83,7 @@ camera_streaming:
     wrist: "camera_image"
   default_width: 640
   default_height: 480
-  default_fps: 20
+  default_fps: 15
   max_bitrate: 300000
   max_framerate: 20
 

@@ -30,6 +30,7 @@ DEFAULT_PUBLISHER_RELIABILITY_BY_MESSAGE = {
     "joint_states": "BEST_EFFORT",
     "camera_capability": "RELIABLE",
     "token_renew_request": "RELIABLE",
+    "rtc_stats": "BEST_EFFORT",
     "end_effector_states": "BEST_EFFORT",
     "localization_states": "BEST_EFFORT",
     "navigation_states": "BEST_EFFORT",
@@ -51,6 +52,7 @@ DEFAULT_PUBLISHER_PRIORITY_BY_MESSAGE: Dict[str, str] = {
     "heartbeats": "BACKGROUND",
     "camera_capability": "DATA",
     "token_renew_request": "DATA",
+    "rtc_stats": "DATA",
 }
 
 SUBSCRIBER_HANDLER_CALLBACK = "callback"
@@ -81,6 +83,7 @@ SUPPORTED_MESSAGE_TYPES = frozenset(
         "job_command",                # job/command 下发命令（CAMERA_START/STOP/RTC_TOKEN_RENEW）
         "camera_capability",          # device/camera_capability 相机能力上报
         "token_renew_request",        # device/token_renew_request JWT 续签请求
+        "rtc_stats",                  # device/rtc_stats 相机实测码率上报
     }
 )
 

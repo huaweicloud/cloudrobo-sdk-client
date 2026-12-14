@@ -55,6 +55,10 @@ routes:
     to: "{project_id}/{device_id}/device/token_renew_request"
     from_session: "main"
     to_session: "forwarder_session"
+  - from: "{project_id}/{device_id}/device/rtc_stats"
+    to: "{project_id}/{device_id}/device/rtc_stats"
+    from_session: "main"
+    to_session: "forwarder_session"
   # 下行：forwarder_session(云) → 主 session(main，本地 zenohd) → 各本地 client（action/command：不套降采样，全局默认同样适用/可覆盖）
   - from: "{project_id}/{device_id}/inference/actions"
     to: "{project_id}/{device_id}/inference/actions"
