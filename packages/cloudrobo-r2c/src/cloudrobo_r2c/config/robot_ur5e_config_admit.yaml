@@ -1,0 +1,254 @@
+# =============================================================================
+# R2C Device Configuration — Universal Robots UR5e (RTDE)
+#
+# 描述: 通过 RTDE 协议驱动的 UR5e 机械臂 + DH 夹爪 + RealSense 相机配置。
+#       适用于直接通过 RTDE 接口控制 UR5e 的场景（无需 ROS2）。
+#
+# 前置条件:
+#   1. 安装 ur-rtde: pip install ur-rtde
+#   2. UR5e 控制器已启动，RTDE 端口可用（默认 30004）
+#   3. DH 夹爪通过 USB 转 RS485 连接
+#   4. RealSense 相机通过 USB 连接
+#
+# 用法（R2C minimal-infer）：
+#   python3 -m r2c_sdk.cloudroboclient \
+#     --robot-config config/robot_ur5e_config_admit.yaml
+# 默认使用 config/client_config.yaml；也可以显式传入 --client-config 或 --bundle。
+#
+# cloudroboclient 始终通过 build_session() 建立 R2C/Zenoh 连接；请提供有效
+# 的 --bundle 或 --client-config。此配置中的 ddpg 段只负责本地观测采集和导纳控制，
+# 不再连接 server_url 指定的 WebSocket。
+# =============================================================================
+
+schema_version: "v2.1"
+
+# =============================================================================
+# 运行时配置
+# =============================================================================
+runtime:
+  # 使用上面的启动命令时启用本地采集和导纳控制
+  minimal_infer: true
+  # 动作执行频率 (Hz)，同时决定观测发布检查频率。建议 10–30 Hz
+  publish_hz: 10.0
+  # 最大运行时长 (秒)，0 表示一直运行，Ctrl+C 停止
+  max_duration_s: 0.0
+  # dry_run=true 时不执行推理出来的 action，但正常发送观测数据。适用于不需要机器人真正运动，但需要发送真实观测数据的调试场景
+  dry_run: false
+  # 发布观测后等待 action 的超时 (秒)，超时后重新发布观测。弱网 / 大模型场景建议 ≥ 30 s
+  action_response_timeout_s: 30.0
+  # 每次 chunk 最多入队的 action 步数，多余的丢弃。-1 表示全部采用
+  max_enqueue_actions_per_chunk: -1
+  # 是否启用 action chunk 对齐（避免轨迹跳跃）
+  enable_action_chunk_alignment: false
+  # 启动时跳过的 observation 数量（让动作队列预先填满后再开始执行）
+  skip_initial_observations: 1
+
+  # ── 异步请求融合配置 ─────────────────────────────────────────────
+  async_request:
+    enabled: false
+
+    publish_trigger_threshold: 0
+
+    fusion:
+      strategy: replace
+      window_size: 10
+      # state_types:  # 示例 (按实际 DOF 修改):
+      #   - joint_angle
+      #   - joint_angle
+      # state_type_order:
+      #   euler: rpy
+      #   quaternion: wxyz
+  # ── end async_request ─────────────────────────────────────────────
+
+  # 键盘控制：空格 = 暂停/恢复，h = 回 home (暂停时)，e = 优雅退出
+  keyboard_control:
+    enabled: true
+    # keymap:  # 自定义按键映射 (可选)
+
+hardware:
+  type: ur5e_rtde_admit
+
+  config:
+    # 动作模式: "absolute" = 绝对关节角度, "delta" = 增量 (模型输出为偏移量时使用)
+    action_mode: "delta"
+
+    # --- UR5e 机械臂 ---
+    robot:
+      robot_ip: "192.168.56.2"
+      frequency: 500          # RTDE 控制循环频率 (Hz)
+      lookahead_time: 0.1     # servoL 前瞻时间 (s)
+      gain: 300               # servoL 增益
+      max_pos_speed: 0.25     # 最大位置速度 (m/s)
+      max_rot_speed: 0.6      # 最大旋转速度 (rad/s)
+      tcp_offset: 0.21        # TCP 偏移 (m), 工具法兰到末端
+      verbose: true
+      # false: ur-rtde 自动上传控制脚本，需要示教器 Remote Control。
+      # true: 使用示教器中运行的 External Control URCap 程序。
+      use_external_urcap: false
+      # External Control URCap 默认端口；仅 use_external_urcap=true 时使用。
+      ur_cap_port: 50002
+      # init_joints: [0.2212, -1.716, -1.8068, -0.6952, 1.4623, 0.3539]
+
+    # --- DH 夹爪 (Modbus RTU) ---
+    gripper:
+      port: "/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG027R5E-if00-port0"
+      baudrate: 115200
+      max_width: 0.08         # 最大开度 (m)
+      max_speed: 0.07273      # 最大速度 (m/s)
+      max_force: 140.0        # 最大力 (N)
+
+    # --- RealSense 相机 ---
+    cameras:
+      - name: "wrist"
+        serial: "333422304095"      # RealSense D455 (当前 USB 设备序列号)
+        width: 640
+        height: 480
+        fps: 30
+
+    # --- minimal-infer 本地传感器/导纳参数 ------------------------------
+    # 推理数据通过 R2C observation/action extensions 传输；本地只负责
+    # 采集 img/ft_seq/pose/speed、导纳控制和 RTDE 执行，不建立 WebSocket。
+    ddpg:
+      enabled: true
+      # server_url is retained only for backwards-compatible config parsing;
+      # it is not used by the R2C client path.
+      server_url: ""
+      image_camera: "wrist"
+      image_top: 200
+      image_left: 480
+      image_height: 96
+      image_width: 128
+      img_latent_dim: 64
+      ft_seq_len: 97
+      request_timeout: 120.0
+      observation_timeout: 2.0
+      action_period: 0.108
+      force_source: "kunwei"
+      force_port: "/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG027ZLK-if00-port0"
+      force_baudrate: 460800
+      force_mode: "poll"
+      force_unit: "kgf"
+      force_timeout: 0.1
+      force_zero_samples: 200
+      force_threshold_insert: 30.0
+      force_threshold_withdraw: 80.0
+      admittance_dt: 0.0054
+      admittance_d: [2000, 2000, 1200, 0, 4900, 0]
+      admittance_m: [110, 110, 110, 1600, 1600, 1600]
+      insert_admittance_d: [3000, 3000, 2000, 0, 4900, 0]
+      jud_insert: 0.018
+      insert_depth: 0.034
+      min_insertion_velocity: 0.0002
+      insertion_xy_velocity_limit: 0.0002
+      insertion_force_slowdown: 10.0
+      plug_out_velocity: -0.002
+      max_moves_per_step: 20
+      max_moves_in_insert: 15000
+      hole_range_threshold: 0.02   # 相对初始位姿的 XY 最大偏移 (m)
+      wrong_direction_threshold: -0.005  # 相对初始位姿的 Z 最小偏移 (m)
+      reset_to_origin: true
+      reset_xy_range: 0.003
+      rt_origin_rtde: [0.1325967213653227, -0.4570452038762245, 0.0839844709845537, 0.12365403485500122, -3.125669076914175, 0.030566120135317124]
+      velocity_scale: 0.002
+      insertion_velocity: 0.001
+      force_threshold: 50.0        # 寻孔时前三轴任一受力上限 (N)
+      safety_fence: 0.045          # 基坐标 XYZ 各轴距初始位姿的上限 (m)
+      max_steps: 300               # 每轮云端 action 上限
+      # 每轮达到 max_steps，或动作判定本轮成功/失败时，精确回到
+      # rt_origin_rtde，清空旧 action，再从新观测开始下一轮。
+      repeat_episodes: true
+      return_to_origin_on_limit: true
+      return_timeout_s: 15.0
+      return_position_tolerance_m: 0.002
+      return_rotation_tolerance_rad: 0.03
+
+      # 启动时夹持开关（与旧版 ddpg_client 的
+      # --grip_switch_on_start True 流程一致）。位置单位为 DH 的
+      # 0..1000 标定值：0=闭合，1000=完全张开。
+      grip_switch_on_start: true
+      gripper_target_position: 0
+      gripper_speed: 30
+      gripper_force: 30
+      gripper_grip_timeout: 5.0
+      gripper_settle_time: 0.5
+      # 启动时只要求夹爪到达闭合目标；没有夹持物体时状态 1 也算成功。
+      gripper_require_object: false
+
+# =============================================================================
+# 设备翻译器: 配置驱动映射
+# =============================================================================
+translator:
+  type: "configurable"
+
+# =============================================================================
+# 上行映射: 设备原始数据 → R2C Observations
+# =============================================================================
+device_to_r2c:
+  task: "ur5e teleoperation"
+  mappings:
+    # --- 末端位姿 ---
+    - target_key: "extensions.pose"
+      source_path: "pose"
+      transforms: array_to_list
+      extension:
+        dtype: FLOAT32
+        shape: [6]
+
+    - target_key: "extensions.ft_seq"
+      source_path: "ft_seq"
+      transforms: array_to_list
+      extension:
+        dtype: FLOAT32
+        shape: [97,6]
+
+    # --- 本地力传感器（由适配器采集，继续上传给云端） ---
+    - target_key: "extensions.speed"
+      source_path: "speed"
+      transforms: array_to_list
+      extension:
+        dtype: FLOAT32
+        shape: [6]
+
+    # --- 腕部相机 ---
+    - target_key: "images.color.front"
+      source_path: "img"
+      transforms: 
+        - ndarray_to_jpeg
+
+    # minimal-infer 原始图像载荷。服务端按协议直接读取 uint8 灰度图并在
+    # 服务端执行 VAE 编码；保留上面的 JPEG 图像字段以兼容普通 R2C 观测查看器。
+    - target_key: "extensions.img"
+      source_path: "img"
+      extension:
+        dtype: UINT8
+        shape: [96, 128]
+
+    # --- minimal-infer extensions sent through R2C observations ---------
+    - target_key: "extensions.type"
+      source_value: "infer"
+      required: false
+      extension:
+        dtype: STRING
+        shape: []
+
+    # Match the top-level Observation.id so the server can echo it as Actions.id.
+    - target_key: "extensions.request_id"
+      source_path: "__r2c_observation_id"
+      extension:
+        dtype: INT32
+        shape: []
+
+# =============================================================================
+# 下行映射: R2C Actions → UR5e 设备指令
+# =============================================================================
+r2c_to_device:
+  mappings:
+    # --- R2C minimal-infer action extension → local admittance action
+    - source_path: "extensions.type"
+      target_key: "type"
+
+    - source_path: "extensions.request_id"
+      target_key: "request_id"
+
+    - source_path: "extensions.action"
+      target_key: "action"
