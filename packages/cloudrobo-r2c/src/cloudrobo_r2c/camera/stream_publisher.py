@@ -590,6 +590,7 @@ class StreamPublisher:
             try:
                 which = item.WhichOneof("stats")
             except Exception:
+                # 单个统计项结构异常时跳过，避免影响其他相机的码率采样。
                 continue
             if which == "media_source":
                 media_source_tracks[item.media_source.rtc.id] = (

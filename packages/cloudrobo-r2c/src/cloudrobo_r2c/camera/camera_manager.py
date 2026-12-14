@@ -865,8 +865,6 @@ class CameraManager:
                     timeout=min(self.connect_timeout, remaining),
                 )
                 return
-            except asyncio.CancelledError:
-                raise
             except Exception as exc:
                 last_error = exc
                 logger.warning(
@@ -960,8 +958,6 @@ class CameraManager:
                     continue
                 try:
                     samples = await publisher.sample_camera_bitrates()
-                except asyncio.CancelledError:
-                    raise
                 except Exception:
                     logger.warning(
                         "Failed to sample camera RTC bitrate",
