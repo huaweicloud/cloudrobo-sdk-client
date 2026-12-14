@@ -88,7 +88,8 @@ def run_edge_client(args: argparse.Namespace) -> None:
     path = Path(resolve_config_path(args.robot_config))
     config = load_yaml(path)
     if config["hardware"]["type"] != _ADMIT_TYPE:
-        return edge.run_edge_client(args)
+        edge.run_edge_client(args)
+        return
     if not args.hardware_class:
         _admit_config(config)  # Validate before opening the session.
     if args.forwarder_config:
