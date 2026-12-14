@@ -25,8 +25,8 @@ from cloudrobo_r2c.core.interfaces import IPolicyClient
 from cloudrobo_r2c.core.transformers import msgpack_pack, msgpack_unpack
 from cloudrobo_r2c.inference.route_config import ProtocolConfig
 from cloudrobo_r2c.inference.tls import create_ssl_context
-import websockets.sync.client
-import websockets.exceptions
+from websockets import exceptions as websockets_exceptions
+from websockets.sync import client as websockets_client
 
 logger = logging.getLogger(__name__)
 
@@ -105,7 +105,7 @@ class WebSocketPolicyClient(IPolicyClient):
         ssl_ctx = create_ssl_context() if url.lower().startswith("wss://") else None
 
         try:
-            self._client = websockets.sync.client.connect(
+            self._client = websockets_client.connect(
                 url,
                 compression=None,
                 max_size=None,
@@ -163,7 +163,7 @@ class WebSocketPolicyClient(IPolicyClient):
                 return self._client.recv(timeout=_RECV_POLL_INTERVAL)
             except TimeoutError:
                 continue
-            except websockets.exceptions.ConnectionClosedOK:
+            except websockets_exceptions.ConnectionClosedOK:
                 continue
 
     # ------------------------------------------------------------------
