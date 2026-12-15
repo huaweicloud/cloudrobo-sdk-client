@@ -198,7 +198,9 @@ python examples/lingloong/cloud_adapter.py --control-mode nav --nav-route LM4,LM
   `/camera/*/image_raw/compressed` 转成 LCAM UDP 协议，再以 systemd 用户服务
   `lcam-bridge` 常驻；适配器 venv 无需安装 rclpy。`camera_streaming` 段的
   `camera_device_map` / `camera_source_map` 用 front/left_wrist/right_wrist，
-  `camera_overrides` 按 head 960x720、left/right 960x540 配置。
+  `camera_overrides` 的推流分辨率上限为 640x480，按源帧比例等比缩小、不拉伸：
+  head 960x720 → 640x480，left/right 960x540 → 640x360。推流缩放不改观测
+  分辨率（观测 `images.color.*` 仍为相机原始 960x720 / 960x540）。
 - **观测图像与深度**：`get_observation` 把三路彩色帧以顶层键 `head/left/right`
   并入观测，`device_to_r2c` 的 `images.color.*` 规则经 `ndarray_to_jpeg` 编码；
   头部深度由 `tools/depth_ros2_bridge.py`（系统 python3 + rclpy）订阅
