@@ -369,13 +369,16 @@ camera_streaming:
     front: "head"
     left_wrist: "left"
     right_wrist: "right"
-  default_width: 960
-  default_height: 720
+  # 推流分辨率上限 640x480：按各路源帧宽高比等比缩小，不拉伸。只影响 LiveKit
+  # 推流，观测（images.color.*）仍用相机原始分辨率，见 hardware.cameras 注释。
+  # 源 head 960x720（4:3）→ 640x480；left/right 960x540（16:9）→ 640x360。
+  default_width: 640
+  default_height: 480
   default_fps: 20
   camera_overrides:
-    front: {width: 960, height: 720, fps: 20}
-    left_wrist: {width: 960, height: 540, fps: 20}
-    right_wrist: {width: 960, height: 540, fps: 20}
+    front: {width: 640, height: 480, fps: 20}
+    left_wrist: {width: 640, height: 360, fps: 20}
+    right_wrist: {width: 640, height: 360, fps: 20}
   max_bitrate: 500000
   max_framerate: 20
   # 能力上报的视频编码：必须与 LiveKit 实际推流编码一致（Python LiveKit SDK
