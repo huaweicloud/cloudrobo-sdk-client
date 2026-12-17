@@ -30,7 +30,7 @@ routes:
     from_session: "main"
     to_session: "forwarder_session"
     proto: "cloudrobo_r2c.common.models:RunTimeMessage"
-    sample_min_interval_s: 0.2
+    sample_min_interval_s: 0.5
     cache_size: 0 # 不缓存
   - from: "{project_id}/{device_id}/state/heartbeats"
     to: "{project_id}/{device_id}/state/heartbeats"
