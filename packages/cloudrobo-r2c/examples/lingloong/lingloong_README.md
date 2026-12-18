@@ -178,13 +178,13 @@ python examples/lingloong/cloud_adapter.py --control-mode nav --nav-route LM4,LM
 | 夹爪 | `end_effector_states.position`（0~1，0 闭 1 开） | `left_gripper`/`right_gripper`（0~1） |
 | 底盘速度 | `extensions.chassis`（FLOAT32×3：vx、w、battery 0~1） | `extensions.chassis_vel`（FLOAT32×2：vx、w；未携带时速度目标保持） |
 | 模式/使能 | — | 键盘/命令：`go_home`、`chassis_stop`、`robot_enable_up` 等 |
-| `state/current` | `get_runtime` 组帧（关节/末端位姿/夹爪），**本地 30Hz**；上云由 forwarder 的 `sample_min_interval_s`（0.2s → 5Hz）降频。关节角/角速度单位为**度**（deg、deg/s；观测仍按 SDK 原生弧度） | — |
+| `state/current` | `get_runtime` 组帧（关节/末端位姿/夹爪），**本地 30Hz**；上云由 forwarder 的 `sample_min_interval_s`（0.5s → 2Hz）降频。关节角/角速度单位为**度**（deg、deg/s；观测仍按 SDK 原生弧度） | — |
 
 ### state/current 发布与相机推流
 
 - **状态高频本地、低频上云**：`hardware.topics."{pid}/{did}/state/current"` 绑定
   `rate_hz: 30`（本地主 session 30Hz），`forwarder_config.yaml` 的
-  `state/current` 路由 `sample_min_interval_s: 0.2` 把上云频率降到 ~5Hz；
+  `state/current` 路由 `sample_min_interval_s: 0.5` 把上云频率降到 ~2Hz；
   云端看到的频率与既有链路一致。
 - **相机推流方向**：`device/camera_capability`（相机能力上报）与
   `device/token_renew_request`（JWT 续签请求）均为**设备→云上行**，forwarder
@@ -198,7 +198,9 @@ python examples/lingloong/cloud_adapter.py --control-mode nav --nav-route LM4,LM
   `/camera/*/image_raw/compressed` 转成 LCAM UDP 协议，再以 systemd 用户服务
   `lcam-bridge` 常驻；适配器 venv 无需安装 rclpy。`camera_streaming` 段的
   `camera_device_map` / `camera_source_map` 用 front/left_wrist/right_wrist，
-  `camera_overrides` 按 head 960x720、left/right 960x540 配置。
+  `camera_overrides` 的推流分辨率上限为 640x480，按源帧比例等比缩小、不拉伸：
+  head 960x720 → 640x480，left/right 960x540 → 640x360。推流缩放不改观测
+  分辨率（观测 `images.color.*` 仍为相机原始 960x720 / 960x540）。
   **监听地址**：`lcam_ros2_bridge.py` 默认只绑定回环 `127.0.0.1`（相机帧无鉴权，
   默认不外露）。若 bridge 与适配器不在同一台机器（例如 bridge 在
   `192.168.1.12`、适配器在本体），需显式 `--bind 0.0.0.0`，并把

@@ -655,7 +655,7 @@ class LingLoongHardwareAdapter(IRobotHardwareAdapter):
 
         本地发布频率由绑定 ``rate_hz`` 决定（示例配置 30Hz）；上云频率由
         forwarder 的 ``state/current`` 路由 ``sample_min_interval_s`` 降频
-        （0.2 → 5Hz），本地高频 / 云端低频各取其值。
+        （0.5 → 2Hz），本地高频 / 云端低频各取其值。
 
         数据源与观测同源：最近一次 ``get_observation`` 的 joint_states /
         end_effector_poses / end_effector_states 直取，避免状态发布线程与
