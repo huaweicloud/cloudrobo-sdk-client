@@ -14,5 +14,5 @@ cloudrobo:
 debug:
   ca_bundle: ''
   log_traffic: false
-  verify_ssl: false
+  verify_ssl: true
   verbose: false
