@@ -94,6 +94,7 @@ def model_package() -> None:
     "--output-dir", required=True, type=click.Path(file_okay=False), help="离线包落盘输出目录"
 )
 @click.option("--endpoint", default=None, help="pilot-manager 服务地址覆盖")
+@click.option("--obs-endpoint", default=None, help="OBS 服务地址覆盖（用于下载 obs:// 资产目录）")
 @click.option("--idempotency-key", default=None, help="可选幂等键（默认自动生成 UUID）")
 @click.option("--verbose", "-v", is_flag=True, default=False, help="输出详细错误上下文与 traceback")
 @click.option("--json-output", "as_json", is_flag=True, default=False, help="以 JSON 格式输出")
@@ -106,6 +107,7 @@ def download_cmd(
     robot_sn: str,
     output_dir: str,
     endpoint: Optional[str],
+    obs_endpoint: Optional[str],
     idempotency_key: Optional[str],
     verbose: bool,
     as_json: bool,
@@ -117,7 +119,7 @@ def download_cmd(
     from .downloader import ModelPackageDownloader  # lazy import
 
     try:
-        downloader = ModelPackageDownloader(endpoint=endpoint)
+        downloader = ModelPackageDownloader(endpoint=endpoint, obs_endpoint=obs_endpoint)
         result = downloader.download(
             robot_id=robot_id,
             asset_id=asset_id,
@@ -153,3 +155,71 @@ def download_cmd(
             )
         )
         click.echo("Generated checksums: {0}".format(result.checksum_file))
+
+
+@model_package.command("revoke")
+@click.option("--robot-id", required=True, help="机器人 ID")
+@click.option("--asset-id", required=True, help="模型资产 ID")
+@click.option("--version-id", required=True, help="模型版本号")
+@click.option("--device-id", default=None, help="设备指纹（64 位小写 hex）")
+@click.option(
+    "--device-id-file",
+    default=None,
+    type=click.Path(exists=True, dir_okay=False),
+    help="从 collect_deviceid 输出的 device_id.txt 读取设备指纹",
+)
+@click.option("--reason", default="debug", show_default=True, help="吊销原因说明")
+@click.option("--endpoint", default=None, help="pilot-manager 服务地址覆盖")
+@click.option("--verbose", "-v", is_flag=True, default=False, help="输出详细错误上下文与 traceback")
+@click.option("--json-output", "as_json", is_flag=True, default=False, help="以 JSON 格式输出")
+def revoke_cmd(
+    robot_id: str,
+    asset_id: str,
+    version_id: str,
+    device_id: Optional[str],
+    device_id_file: Optional[str],
+    reason: str,
+    endpoint: Optional[str],
+    verbose: bool,
+    as_json: bool,
+) -> None:
+    """吊销已签发的离线模型包授权记录（仅供调试使用；正式环境需商务协商后调用）"""
+    _ = verbose
+    resolved_device_id = _resolve_device_id(device_id, device_id_file)
+
+    from .downloader import ModelPackageDownloader  # lazy import
+
+    try:
+        downloader = ModelPackageDownloader(endpoint=endpoint)
+        result = downloader.revoke(
+            robot_id=robot_id,
+            asset_id=asset_id,
+            version_id=version_id,
+            device_id=resolved_device_id,
+            reason=reason,
+        )
+    except ModelEdgeError as e:
+        _exit_on_error(e)
+        return
+
+    if as_json:
+        click.echo(
+            json.dumps(
+                {
+                    "robot_id": result.robot_id,
+                    "asset_id": result.asset_id,
+                    "version_id": result.version_id,
+                    "device_id": result.device_id,
+                    "issue_id": result.issue_id,
+                    "status": result.status,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+    else:
+        click.echo(
+            "Revoked {0}@{1} (issue_id={2}, status={3})".format(
+                result.asset_id, result.version_id, result.issue_id, result.status
+            )
+        )

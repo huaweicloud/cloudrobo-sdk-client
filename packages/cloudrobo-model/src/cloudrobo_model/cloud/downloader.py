@@ -1,10 +1,13 @@
-"""Cloud offline model package downloader (`cloudrobo model-package download`).
+"""Cloud offline model package downloader (`cloudrobo model-package download` & `revoke`).
 
 Uses existing hw-cloudrobo-core HttpClient (AK/SK APIG signing, env > config precedence,
-existing SSL settings) for the material-issue POST with Idempotency-Key, downloads the
-asset package, liblicense_runtime.so, and device_whitebox.bin via presigned URLs without
-carrying AK/SK, validates integrity (Content-Length/Content-Range, single-part ETag MD5,
-checksum.bin SHA-256), and atomically commits.
+existing SSL settings) for the single material-issue POST with Idempotency-Key, caches
+the issued response in the hidden download cache directory so retries within the
+presigned URL TTL do not re-POST and burn robot_sn, downloads the asset directory via
+OBS SDK (or legacy presigned archive URL), downloads liblicense_runtime.so and
+device_whitebox.bin via presigned URLs without carrying AK/SK, validates integrity
+(Content-Length/Content-Range, single-part ETag MD5, checksum.bin SHA-256), and
+atomically commits.
 """
 
 from __future__ import annotations
@@ -23,7 +26,7 @@ import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 import requests
@@ -42,9 +45,12 @@ logger = logging.getLogger(__name__)
 
 REQUIRED_IAM_ACTION = "cloudrobo:offlineModelDeploy:download"
 DEFAULT_SERVICE_KEY = "cloudrobo-service"
+ISSUE_CACHE_FILENAME = "issue_response.json"
+PRESIGNED_TTL_BUFFER_SECONDS = 30
 
 _MD5_HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+)$", re.IGNORECASE)
+_ENDPOINT_REGION_RE = re.compile(r"^[^.]+\.([a-z0-9-]+)\.myhuaweicloud\.com$", re.IGNORECASE)
 
 _TRANSIENT_WRAP_FIELDS = frozenset(
     {
@@ -64,6 +70,17 @@ class DownloadResult:
     output_dir: Path
     checksum_file: Path
     idempotency_key: str
+
+
+@dataclass
+class RevokeResult:
+    robot_id: str
+    asset_id: str
+    version_id: str
+    device_id: str
+    issue_id: str
+    status: str
+    raw: Dict[str, Any]
 
 
 def _md5_file(path: Path) -> str:
@@ -171,6 +188,43 @@ def _parse_obs_xml_error(body: str) -> Dict[str, str]:
     return result
 
 
+def _is_obs_url(url: str) -> bool:
+    return str(url or "").strip().lower().startswith("obs://")
+
+
+def parse_obs_url(obs_url: str) -> Tuple[str, str]:
+    """Parse obs://bucket/prefix into (bucket_name, obs_prefix)."""
+    raw = str(obs_url or "").strip()
+    if not raw.lower().startswith("obs://"):
+        raise ModelEdgeError(
+            E_DOWNLOAD_FAILED,
+            "Invalid OBS URL: {0}".format(obs_url),
+            http_status=400,
+        )
+    without_scheme = raw[6:]
+    parts = without_scheme.split("/", 1)
+    bucket = parts[0].strip()
+    prefix = parts[1].lstrip("/") if len(parts) > 1 else ""
+    if not bucket:
+        raise ModelEdgeError(
+            E_DOWNLOAD_FAILED,
+            "OBS URL missing bucket name: {0}".format(obs_url),
+            http_status=400,
+        )
+    return bucket, prefix
+
+
+def _extract_region_from_endpoint(endpoint: Optional[str]) -> Optional[str]:
+    if not endpoint:
+        return None
+    try:
+        host = urlparse(endpoint).hostname or ""
+    except Exception:
+        return None
+    m = _ENDPOINT_REGION_RE.match(host)
+    return m.group(1) if m else None
+
+
 def _safe_extract_tar(archive_path: Path, dest_dir: Path) -> None:
     dest_resolved = dest_dir.resolve()
     with tarfile.open(archive_path, "r:*") as tf:
@@ -214,6 +268,23 @@ def _safe_extract_archive(archive_path: Path, dest_dir: Path) -> None:
         E_DOWNLOAD_FAILED,
         "Unsupported or corrupted asset archive format: {0}".format(archive_path.name),
     )
+
+
+def _archive_contains_manifest(archive_path: Path) -> bool:
+    try:
+        if zipfile.is_zipfile(archive_path):
+            with zipfile.ZipFile(archive_path, "r") as zf:
+                return any(
+                    Path(name).as_posix().lstrip("./") == "manifest.json" for name in zf.namelist()
+                )
+        if tarfile.is_tarfile(archive_path):
+            with tarfile.open(archive_path, "r:*") as tf:
+                return any(
+                    Path(m.name).as_posix().lstrip("./") == "manifest.json" for m in tf.getmembers()
+                )
+    except Exception:
+        return False
+    return False
 
 
 def _verify_downloaded_sha(file_path: Path, expected_raw: Optional[str], label: str) -> None:
@@ -433,6 +504,8 @@ class ModelPackageDownloader:
         http_client: Optional[Any] = None,
         endpoint: Optional[str] = None,
         presigned_session: Optional[requests.Session] = None,
+        obs_client: Optional[Any] = None,
+        obs_endpoint: Optional[str] = None,
         now_fn: Optional[Callable[[], float]] = None,
     ) -> None:
         if http_client is None:
@@ -443,6 +516,8 @@ class ModelPackageDownloader:
         self.http = http_client
         self._endpoint = endpoint
         self._presigned_session = presigned_session
+        self._obs_client = obs_client
+        self._obs_endpoint = obs_endpoint
         self._now_fn = now_fn or time.time
 
     def _resolve_base_url(self) -> str:
@@ -465,6 +540,53 @@ class ModelPackageDownloader:
         if getattr(cfg, "ca_bundle", ""):
             return cfg.ca_bundle
         return getattr(cfg, "verify_ssl", True)
+
+    def _get_obs_client(self, bucket_name: str) -> Tuple[Any, bool]:
+        """Return (obs_client, should_close) for downloading obs:// asset directories."""
+        if self._obs_client is not None:
+            return self._obs_client, False
+
+        from cloudrobo_core.sdk.obs_client import OBSClient  # lazy import
+
+        cfg = getattr(self.http, "config", None)
+        override_ep = (
+            self._obs_endpoint
+            or os.environ.get("CLOUDROBO_OBS_ENDPOINT", "").strip()
+            or os.environ.get("CLOUDROBO_ENDPOINT_CLOUDROBO_OBS", "").strip()
+        )
+        if not override_ep and self._endpoint:
+            inferred_region = _extract_region_from_endpoint(self._endpoint)
+            if inferred_region:
+                override_ep = "https://obs.{0}.myhuaweicloud.com".format(inferred_region)
+
+        if override_ep and cfg is not None:
+            # Build a lightweight config proxy so OBSClient picks up the resolved endpoint
+            class _ObsConfigProxy:
+                def __init__(self, base: Any, ep: str) -> None:
+                    self._base = base
+                    self._ep = ep
+
+                @property
+                def ak(self) -> str:
+                    return self._base.ak
+
+                @property
+                def sk(self) -> str:
+                    return self._base.sk
+
+                @property
+                def region(self) -> str:
+                    return self._base.region
+
+                @property
+                def endpoints(self) -> Dict[str, str]:
+                    merged = dict(getattr(self._base, "endpoints", {}) or {})
+                    merged["cloudrobo-obs"] = self._ep
+                    return merged
+
+            return OBSClient(_ObsConfigProxy(cfg, override_ep), bucket_name=bucket_name), True
+
+        return OBSClient(cfg, bucket_name=bucket_name), True
 
     def _map_api_error(
         self,
@@ -523,6 +645,318 @@ class ModelPackageDownloader:
             details={"server_error": err_text},
         )
 
+    def _issue_cache_identity(
+        self,
+        robot_id: str,
+        asset_id: str,
+        version_id: str,
+        device_id: str,
+        robot_sn: str,
+    ) -> Dict[str, str]:
+        return {
+            "robot_id": robot_id,
+            "asset_id": asset_id,
+            "version_id": version_id,
+            "device_id": device_id,
+            "robot_sn": robot_sn,
+        }
+
+    def _load_cached_issue(
+        self,
+        cache_dir: Path,
+        robot_id: str,
+        asset_id: str,
+        version_id: str,
+        device_id: str,
+        robot_sn: str,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str], bool]:
+        """Load reusable issue_response.json if identity matches and presigned URLs are unexpired.
+
+        Returns (response_dict, idempotency_key, stale_cache_expired).
+        """
+        cache_file = cache_dir / ISSUE_CACHE_FILENAME
+        if not cache_file.is_file():
+            return None, None, False
+        try:
+            cached = json.loads(cache_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None, None, False
+
+        expected_id = self._issue_cache_identity(
+            robot_id, asset_id, version_id, device_id, robot_sn
+        )
+        if not isinstance(cached, dict) or cached.get("identity") != expected_id:
+            return None, None, False
+
+        resp = cached.get("response")
+        if not isinstance(resp, dict):
+            return None, None, False
+
+        now = self._now_fn()
+        for url_key in ("asset_download_url", "so_download_url", "wbbin_download_url"):
+            url = resp.get(url_key)
+            if not url or _is_obs_url(str(url)):
+                continue
+            exp = parse_presigned_url_expires(str(url))
+            if exp is not None and now + PRESIGNED_TTL_BUFFER_SECONDS >= exp:
+                logger.warning(
+                    "Cached issue response presigned URL (%s) expired at %s; clearing stale cache",
+                    url_key,
+                    _format_utc_ts(exp),
+                )
+                try:
+                    cache_file.unlink()
+                except OSError:
+                    pass
+                return None, None, True
+
+        logger.info("Reusing cached issue response from %s (avoiding duplicate POST)", cache_file)
+        return resp, str(cached.get("idempotency_key") or ""), False
+
+    def _save_cached_issue(
+        self,
+        cache_dir: Path,
+        robot_id: str,
+        asset_id: str,
+        version_id: str,
+        device_id: str,
+        robot_sn: str,
+        idem_key: str,
+        resp: Dict[str, Any],
+    ) -> Path:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_file = cache_dir / ISSUE_CACHE_FILENAME
+        tmp_file = cache_dir / (ISSUE_CACHE_FILENAME + ".tmp")
+        payload = {
+            "identity": self._issue_cache_identity(
+                robot_id, asset_id, version_id, device_id, robot_sn
+            ),
+            "idempotency_key": idem_key,
+            "cached_at": int(self._now_fn()),
+            "response": resp,
+        }
+        tmp_file.write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        try:
+            os.chmod(tmp_file, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp_file, cache_file)
+        return cache_file
+
+    def _download_obs_asset_dir(self, obs_url: str, dest_dir: Path) -> Path:
+        bucket, prefix = parse_obs_url(obs_url)
+        obs_client, should_close = self._get_obs_client(bucket)
+        try:
+            objects = obs_client.list_objects(prefix=prefix, max_keys=1000, bucket_name=bucket)
+            list_err = getattr(obs_client, "last_list_error", None)
+            if list_err:
+                status = list_err.get("status")
+                raise ModelEdgeError(
+                    E_DOWNLOAD_FAILED,
+                    "Failed to list OBS asset directory {0}: {1}".format(obs_url, list_err),
+                    http_status=int(status) if isinstance(status, int) else 500,
+                    details={
+                        "artifact": "asset directory",
+                        "obs_url": obs_url,
+                        "obs_error": list_err,
+                    },
+                )
+
+            if not objects:
+                raise ModelEdgeError(
+                    E_DOWNLOAD_FAILED,
+                    "OBS asset directory is empty or not found: {0}".format(obs_url),
+                    http_status=404,
+                    details={"artifact": "asset directory", "obs_url": obs_url},
+                )
+
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest_resolved = dest_dir.resolve()
+            norm_prefix = prefix.rstrip("/") + "/" if prefix else ""
+            downloaded_files = 0
+
+            for obj in sorted(objects, key=lambda o: str(o.get("key", ""))):
+                key = str(obj.get("key", ""))
+                if not key:
+                    continue
+                if norm_prefix and key.startswith(norm_prefix):
+                    rel_path = key[len(norm_prefix) :]
+                elif prefix and key.startswith(prefix):
+                    rel_path = key[len(prefix) :].lstrip("/")
+                else:
+                    rel_path = key.lstrip("/")
+
+                if not rel_path:
+                    continue
+
+                rel_posix = rel_path.replace("\\", "/")
+                rel_parts = Path(rel_posix).parts
+                if rel_posix.startswith("/") or ".." in rel_parts:
+                    raise ModelEdgeError(
+                        E_DOWNLOAD_FAILED,
+                        "Unsafe path detected in OBS asset directory: {0}".format(key),
+                        http_status=400,
+                        details={"artifact": "asset directory", "obs_key": key},
+                    )
+
+                local_target = (dest_dir / rel_posix).resolve()
+                if (
+                    not str(local_target).startswith(str(dest_resolved) + os.sep)
+                    and local_target != dest_resolved
+                ):
+                    raise ModelEdgeError(
+                        E_DOWNLOAD_FAILED,
+                        "Unsafe target path detected for OBS object: {0}".format(key),
+                        http_status=400,
+                        details={"artifact": "asset directory", "obs_key": key},
+                    )
+
+                if key.endswith("/"):
+                    local_target.mkdir(parents=True, exist_ok=True)
+                    continue
+
+                expected_size = obj.get("size")
+                if expected_size is not None:
+                    try:
+                        expected_size = int(expected_size)
+                    except (ValueError, TypeError):
+                        expected_size = None
+                etag = obj.get("etag")
+
+                already_valid = False
+                if local_target.is_file() and (
+                    expected_size is None or local_target.stat().st_size == expected_size
+                ):
+                    expected_md5 = _extract_single_part_md5_etag(etag)
+                    if expected_md5 is None or _md5_file(local_target) == expected_md5:
+                        already_valid = True
+
+                if not already_valid:
+                    local_target.parent.mkdir(parents=True, exist_ok=True)
+                    ok = obs_client.download_file(
+                        key,
+                        str(local_target),
+                        bucket_name=bucket,
+                        enable_checkpoint=True,
+                    )
+                    if not ok:
+                        dl_err = getattr(obs_client, "last_download_error", None)
+                        status = dl_err.get("status") if isinstance(dl_err, dict) else None
+                        raise ModelEdgeError(
+                            E_DOWNLOAD_FAILED,
+                            "Failed to download OBS asset '{0}' from {1}: {2}".format(
+                                rel_posix, obs_url, dl_err or "download_file returned False"
+                            ),
+                            http_status=int(status) if isinstance(status, int) else 500,
+                            details={
+                                "artifact": "asset:{0}".format(rel_posix),
+                                "obs_url": obs_url,
+                                "obs_key": key,
+                                "obs_error": dl_err,
+                            },
+                        )
+
+                    if not local_target.is_file():
+                        raise ModelEdgeError(
+                            E_DOWNLOAD_FAILED,
+                            "OBS asset '{0}' missing after download".format(rel_posix),
+                            details={"artifact": "asset:{0}".format(rel_posix), "obs_key": key},
+                        )
+
+                    if expected_size is not None:
+                        actual_size = local_target.stat().st_size
+                        if actual_size != expected_size:
+                            raise ModelEdgeError(
+                                E_DOWNLOAD_FAILED,
+                                "OBS asset '{0}' size mismatch: expected {1} bytes, got {2} bytes".format(
+                                    rel_posix, expected_size, actual_size
+                                ),
+                                details={
+                                    "artifact": "asset:{0}".format(rel_posix),
+                                    "expected_bytes": expected_size,
+                                    "actual_bytes": actual_size,
+                                },
+                            )
+
+                    _verify_file_etag(local_target, etag, "OBS asset '{0}'".format(rel_posix))
+
+                downloaded_files += 1
+
+            if downloaded_files == 0:
+                raise ModelEdgeError(
+                    E_DOWNLOAD_FAILED,
+                    "OBS asset directory contains no downloadable files: {0}".format(obs_url),
+                    http_status=404,
+                    details={"artifact": "asset directory", "obs_url": obs_url},
+                )
+            return dest_dir
+        finally:
+            if should_close and hasattr(obs_client, "close"):
+                try:
+                    obs_client.close()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _populate_staging_from_asset_dir(asset_cache_dir: Path, staging_dir: Path) -> None:
+        all_files = [p for p in asset_cache_dir.rglob("*") if p.is_file()]
+        if (
+            not (asset_cache_dir / "manifest.json").is_file()
+            and len(all_files) == 1
+            and _archive_contains_manifest(all_files[0])
+        ):
+            _safe_extract_archive(all_files[0], staging_dir)
+            return
+
+        for root, dirs, files in os.walk(asset_cache_dir):
+            rel_root = Path(root).relative_to(asset_cache_dir)
+            for dname in dirs:
+                (staging_dir / rel_root / dname).mkdir(parents=True, exist_ok=True)
+            for fname in files:
+                src = Path(root) / fname
+                dst = staging_dir / rel_root / fname
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+
+    def revoke(
+        self,
+        robot_id: str,
+        asset_id: str,
+        version_id: str,
+        device_id: str,
+        reason: str = "debug",
+    ) -> RevokeResult:
+        """Revoke an issued model package record (debug / authorized business re-issue only)."""
+        base_url = self._resolve_base_url()
+        revoke_url = "{0}/v1/robots/{1}/model-packages/revoke".format(base_url, robot_id)
+        payload = {
+            "asset_id": asset_id,
+            "version_id": version_id,
+            "device_id": device_id,
+            "reason": reason,
+        }
+        try:
+            resp = self.http.post(revoke_url, json=payload)
+        except Exception as e:
+            raise self._map_api_error(e, "revoke model package")
+
+        if not isinstance(resp, dict):
+            raise ModelEdgeError(
+                E_DOWNLOAD_FAILED, "Unexpected response from pilot-manager revoke API"
+            )
+
+        return RevokeResult(
+            robot_id=robot_id,
+            asset_id=asset_id,
+            version_id=version_id,
+            device_id=device_id,
+            issue_id=str(resp.get("issue_id", "")),
+            status=str(resp.get("status", "")),
+            raw=resp,
+        )
+
     def download(
         self,
         robot_id: str,
@@ -537,27 +971,46 @@ class ModelPackageDownloader:
         target_dir.parent.mkdir(parents=True, exist_ok=True)
         verify = self._resolve_verify()
 
+        # Keep resumable download cache outside target_dir so target_dir stays untouched until commit
         download_cache_dir = target_dir.parent / ".{0}.download".format(target_dir.name)
-        idem_key = idempotency_key or str(uuid.uuid4())
-        base_url = self._resolve_base_url()
-        issue_url = "{0}/v1/robots/{1}/model-packages".format(base_url, robot_id)
-        payload = {
-            "asset_id": asset_id,
-            "version_id": version_id,
-            "device_id": device_id,
-            "robot_sn": robot_sn,
-        }
-        headers = {"Idempotency-Key": idem_key}
 
-        try:
-            resp = self.http.post(issue_url, json=payload, headers=headers)
-        except Exception as e:
-            _cleanup_cache_dir_if_empty(download_cache_dir)
-            raise self._map_api_error(e, "request model package materials")
+        cached_resp, cached_idem_key, stale_cache_expired = self._load_cached_issue(
+            download_cache_dir,
+            robot_id=robot_id,
+            asset_id=asset_id,
+            version_id=version_id,
+            device_id=device_id,
+            robot_sn=robot_sn,
+        )
 
-        if not isinstance(resp, dict):
-            _cleanup_cache_dir_if_empty(download_cache_dir)
-            raise ModelEdgeError(E_DOWNLOAD_FAILED, "Unexpected response from pilot-manager")
+        if cached_resp is not None:
+            resp = cached_resp
+            idem_key = idempotency_key or cached_idem_key or str(uuid.uuid4())
+        else:
+            idem_key = idempotency_key or str(uuid.uuid4())
+            base_url = self._resolve_base_url()
+            issue_url = "{0}/v1/robots/{1}/model-packages".format(base_url, robot_id)
+            payload = {
+                "asset_id": asset_id,
+                "version_id": version_id,
+                "device_id": device_id,
+                "robot_sn": robot_sn,
+            }
+            headers = {"Idempotency-Key": idem_key}
+
+            try:
+                resp = self.http.post(issue_url, json=payload, headers=headers)
+            except Exception as e:
+                _cleanup_cache_dir_if_empty(download_cache_dir)
+                raise self._map_api_error(
+                    e,
+                    "request model package materials",
+                    stale_cache_expired=stale_cache_expired,
+                )
+
+            if not isinstance(resp, dict):
+                _cleanup_cache_dir_if_empty(download_cache_dir)
+                raise ModelEdgeError(E_DOWNLOAD_FAILED, "Unexpected response from pilot-manager")
 
         asset_url = resp.get("asset_download_url")
         so_url = resp.get("so_download_url")
@@ -571,13 +1024,30 @@ class ModelPackageDownloader:
                 "Response missing required download URLs (asset_download_url, so_download_url, wbbin_download_url)",
             )
 
+        # Persist issue response BEFORE downloading so retries within TTL never re-POST and burn robot_sn
+        if cached_resp is None:
+            self._save_cached_issue(
+                download_cache_dir,
+                robot_id=robot_id,
+                asset_id=asset_id,
+                version_id=version_id,
+                device_id=device_id,
+                robot_sn=robot_sn,
+                idem_key=idem_key,
+                resp=resp,
+            )
+
+        asset_is_obs = _is_obs_url(str(asset_url))
+        asset_cache_dir = download_cache_dir / "asset"
         archive_name = (
             "package.zip" if ".zip" in str(asset_url).split("?")[0].lower() else "package.tar.gz"
         )
         archive_path = download_cache_dir / archive_name
 
         try:
-            if not archive_path.is_file():
+            if asset_is_obs:
+                self._download_obs_asset_dir(str(asset_url), asset_cache_dir)
+            elif not archive_path.is_file():
                 download_presigned_file(
                     str(asset_url),
                     archive_path,
@@ -627,7 +1097,10 @@ class ModelPackageDownloader:
         staging_dir.mkdir(parents=True, exist_ok=True)
 
         try:
-            _safe_extract_archive(archive_path, staging_dir)
+            if asset_is_obs:
+                self._populate_staging_from_asset_dir(asset_cache_dir, staging_dir)
+            else:
+                _safe_extract_archive(archive_path, staging_dir)
 
             lib_dir = staging_dir / "lib"
             lib_dir.mkdir(parents=True, exist_ok=True)
