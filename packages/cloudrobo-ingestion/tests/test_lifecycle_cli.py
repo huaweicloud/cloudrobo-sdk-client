@@ -3,7 +3,7 @@ import os
 import stat
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 from click.testing import CliRunner
@@ -166,6 +166,38 @@ def test_start_removes_temporary_files_on_failure(
     if failure == "timeout":
         process.terminate.assert_called_once()
         process.wait.assert_called_once_with(timeout=3)
+
+
+@pytest.mark.parametrize("exits_after_kill", [True, False])
+def test_start_timeout_bounds_wait_after_kill(config_file, tmp_path, monkeypatch, exits_after_kill):
+    from cloudrobo_ingestion import lifecycle
+
+    runtime = tmp_path / "runtime"
+    monkeypatch.setenv("CLOUDROBO_INGESTION_RUNTIME_DIR", str(runtime))
+    ticks = iter([0, 21])
+    monkeypatch.setattr(lifecycle, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    process = Mock(pid=12345)
+    process.wait.side_effect = [
+        lifecycle.subprocess.TimeoutExpired("ingestion", 3),
+        1 if exits_after_kill else lifecycle.subprocess.TimeoutExpired("ingestion", 2),
+    ]
+    monkeypatch.setattr(lifecycle.subprocess, "Popen", Mock(return_value=process))
+
+    with pytest.raises(RuntimeError, match="后台进程启动超时") as caught:
+        start(config_file)
+
+    assert process.mock_calls == [
+        call.terminate(),
+        call.wait(timeout=3),
+        call.kill(),
+        call.wait(timeout=2),
+    ]
+    if not exits_after_kill:
+        assert "尚未确认进程退出" in str(caught.value)
+        assert "PID=12345" in str(caught.value)
+    assert not list((tmp_path / "work").glob("startup-*"))
+    with InstanceLock(runtime / "start.lock"):
+        pass
 
 
 def test_daemon_reconnects_without_temporary_zenoh_config(config_file, tmp_path, monkeypatch):

@@ -200,7 +200,12 @@ def start(config_path, overrides=None):
             process.wait(timeout=3)
         except subprocess.TimeoutExpired:
             process.kill()
-            process.wait()
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(
+                    f"后台进程启动超时，已发出强制终止，尚未确认进程退出（PID={process.pid}）"
+                ) from exc
         raise RuntimeError("后台进程启动超时")
 
 
