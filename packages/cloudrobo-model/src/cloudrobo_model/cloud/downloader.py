@@ -50,7 +50,8 @@ PRESIGNED_TTL_BUFFER_SECONDS = 30
 
 _MD5_HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+)$", re.IGNORECASE)
-_ENDPOINT_REGION_RE = re.compile(r"^[^.]+\.([a-z0-9-]+)\.myhuaweicloud\.com$", re.IGNORECASE)
+_REGION_HOST_RE = re.compile(r"^[^.]+\.([a-z]{2}-[a-z]+-\d+)\.", re.IGNORECASE)
+_REGION_TOKEN_RE = re.compile(r"^[a-z0-9-]+$", re.IGNORECASE)
 
 _TRANSIENT_WRAP_FIELDS = frozenset(
     {
@@ -214,14 +215,35 @@ def parse_obs_url(obs_url: str) -> Tuple[str, str]:
     return bucket, prefix
 
 
-def _extract_region_from_endpoint(endpoint: Optional[str]) -> Optional[str]:
+def _extract_region_from_endpoint(
+    endpoint: Optional[str], cfg: Optional[Any] = None
+) -> Optional[str]:
     if not endpoint:
         return None
     try:
-        host = urlparse(endpoint).hostname or ""
+        host = (urlparse(endpoint).hostname or "").lower()
     except Exception:
         return None
-    m = _ENDPOINT_REGION_RE.match(host)
+    if not host:
+        return None
+
+    endpoints_map = getattr(cfg, "endpoints", None) if cfg is not None else None
+    if isinstance(endpoints_map, dict):
+        for tpl in endpoints_map.values():
+            if not isinstance(tpl, str) or "{region}" not in tpl:
+                continue
+            tpl_host = (urlparse(tpl).hostname or "").lower()
+            marker = ".{region}."
+            if marker in tpl_host:
+                _, suffix = tpl_host.split(marker, 1)
+                dot_suffix = "." + suffix
+                if host.endswith(dot_suffix):
+                    prefix_part = host[: -len(dot_suffix)]
+                    candidate = prefix_part.rsplit(".", 1)[-1]
+                    if candidate and _REGION_TOKEN_RE.match(candidate):
+                        return candidate
+
+    m = _REGION_HOST_RE.match(host)
     return m.group(1) if m else None
 
 
@@ -549,22 +571,27 @@ class ModelPackageDownloader:
         from cloudrobo_core.sdk.obs_client import OBSClient  # lazy import
 
         cfg = getattr(self.http, "config", None)
+        endpoints_map = getattr(cfg, "endpoints", None) if cfg is not None else None
+        obs_tpl = endpoints_map.get("cloudrobo-obs", "") if isinstance(endpoints_map, dict) else ""
+        inferred_region = (
+            _extract_region_from_endpoint(self._endpoint, cfg) if self._endpoint else None
+        )
+
         override_ep = (
             self._obs_endpoint
             or os.environ.get("CLOUDROBO_OBS_ENDPOINT", "").strip()
             or os.environ.get("CLOUDROBO_ENDPOINT_CLOUDROBO_OBS", "").strip()
         )
-        if not override_ep and self._endpoint:
-            inferred_region = _extract_region_from_endpoint(self._endpoint)
-            if inferred_region:
-                override_ep = "https://obs.{0}.myhuaweicloud.com".format(inferred_region)
+        if not override_ep and inferred_region and obs_tpl and "{region}" in obs_tpl:
+            override_ep = obs_tpl.replace("{region}", inferred_region)
 
         if override_ep and cfg is not None:
             # Build a lightweight config proxy so OBSClient picks up the resolved endpoint
             class _ObsConfigProxy:
-                def __init__(self, base: Any, ep: str) -> None:
+                def __init__(self, base: Any, ep: str, region_override: Optional[str]) -> None:
                     self._base = base
                     self._ep = ep
+                    self._region_override = region_override
 
                 @property
                 def ak(self) -> str:
@@ -576,7 +603,7 @@ class ModelPackageDownloader:
 
                 @property
                 def region(self) -> str:
-                    return self._base.region
+                    return self._region_override or self._base.region
 
                 @property
                 def endpoints(self) -> Dict[str, str]:
@@ -584,7 +611,12 @@ class ModelPackageDownloader:
                     merged["cloudrobo-obs"] = self._ep
                     return merged
 
-            return OBSClient(_ObsConfigProxy(cfg, override_ep), bucket_name=bucket_name), True
+            return (
+                OBSClient(
+                    _ObsConfigProxy(cfg, override_ep, inferred_region), bucket_name=bucket_name
+                ),
+                True,
+            )
 
         return OBSClient(cfg, bucket_name=bucket_name), True
 

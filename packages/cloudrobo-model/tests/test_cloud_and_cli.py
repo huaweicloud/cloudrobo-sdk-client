@@ -945,3 +945,51 @@ def test_revoke_api_and_cli_and_verbose_errors(tmp_path: Path, monkeypatch):
     assert "[E_ALREADY_ISSUED]" in r_err.output
     assert "CloudRobo.04011042" in r_err.output
     assert "Traceback" in r_err.output
+
+
+def test_obs_endpoint_resolved_from_config_template_without_hardcoded_domain(monkeypatch):
+    import sys
+    import types
+
+    from cloudrobo_model.cloud.downloader import _extract_region_from_endpoint
+
+    mock_http = MagicMock()
+    mock_http.config = MagicMock()
+    mock_http.config.ak = "test-ak"
+    mock_http.config.sk = "test-sk"
+    mock_http.config.region = "cn-southwest-2"
+    mock_http.config.endpoints = {
+        "cloudrobo-service": "https://cloudrobo.{region}.cloud.example.org",
+        "cloudrobo-obs": "https://obs.{region}.cloud.example.org",
+    }
+
+    assert (
+        _extract_region_from_endpoint(
+            "https://pilot-manager.cn-north-4.cloud.example.org", mock_http.config
+        )
+        == "cn-north-4"
+    )
+
+    captured = {}
+
+    class _DummyOBSClient:
+        def __init__(self, cfg, bucket_name=None):
+            captured["region"] = cfg.region
+            captured["obs_ep"] = cfg.endpoints.get("cloudrobo-obs")
+            captured["bucket"] = bucket_name
+
+    fake_obs_mod = types.ModuleType("cloudrobo_core.sdk.obs_client")
+    fake_obs_mod.OBSClient = _DummyOBSClient
+    monkeypatch.setitem(sys.modules, "cloudrobo_core.sdk.obs_client", fake_obs_mod)
+    monkeypatch.delenv("CLOUDROBO_OBS_ENDPOINT", raising=False)
+    monkeypatch.delenv("CLOUDROBO_ENDPOINT_CLOUDROBO_OBS", raising=False)
+
+    downloader = ModelPackageDownloader(
+        http_client=mock_http,
+        endpoint="https://pilot-manager.cn-north-4.cloud.example.org",
+    )
+    _, should_close = downloader._get_obs_client("my-bucket")
+    assert should_close is True
+    assert captured["region"] == "cn-north-4"
+    assert captured["obs_ep"] == "https://obs.cn-north-4.cloud.example.org"
+    assert captured["bucket"] == "my-bucket"
