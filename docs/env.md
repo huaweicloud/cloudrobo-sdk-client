@@ -48,23 +48,16 @@ export CLOUDROBO_PROXY_PASSWORD=pass
 
 | 环境变量 | 配置项 | 说明 |
 |---------|--------|------|
-| `CLOUDROBO_VERIFY_SSL` | `debug.verify_ssl` | SSL 证书验证开关<br>可选值：`true`/`false`/`yes`/`no`/`1`/`0` |
-| `CLOUDROBO_CA_BUNDLE` | `debug.ca_bundle` | 自定义 CA 证书路径（.pem 文件） |
+| `CLOUDROBO_VERIFY_SSL` | `debug.verify_ssl` | 主 API 和 OBS 的 TLS 证书校验，默认开启。可选值：`true`/`false`/`yes`/`no`/`1`/`0` |
+| `CLOUDROBO_CA_BUNDLE` | `debug.ca_bundle` | 自定义 CA 证书路径（PEM）。主 API 和 OBS 优先使用该 CA；推理 HTTPS/WSS 从环境变量读取该路径并始终校验证书 |
 | `CLOUDROBO_LOG_TRAFFIC` | `debug.log_traffic` | HTTP 流量日志开关<br>开启后记录请求/响应的详细信息 |
 | `CLOUDROBO_VERBOSE` | `debug.verbose` | 详细日志开关，等同于 `-v` 参数<br>开启后输出 DEBUG 级别日志，并在报错时显示完整 traceback |
 
 ### 调试配置示例
 
 ```bash
-# 启用 SSL 验证（使用系统默认 CA 证书）
-export CLOUDROBO_VERIFY_SSL=true
-
-# 使用自定义 CA 证书
-export CLOUDROBO_VERIFY_SSL=true
+# 私有 CA 签发的证书
 export CLOUDROBO_CA_BUNDLE=/path/to/company-ca-bundle.pem
-
-# 禁用 SSL 验证（开发环境自签证书）
-export CLOUDROBO_VERIFY_SSL=false
 
 # 开启 HTTP 流量日志
 export CLOUDROBO_LOG_TRAFFIC=true
@@ -75,6 +68,8 @@ cloudrobo dataset proc list-tasks
 # 或命令行参数：cloudrobo -v dataset proc list-tasks
 # 或配置文件：~/.cloudrobo/config.yaml 中设置 debug.verbose: true
 ```
+
+从旧版升级时，如果 `~/.cloudrobo/config.yaml` 已有 `debug.verify_ssl: false`，请删除该项或将其改为 `true`，并检查环境变量 `CLOUDROBO_VERIFY_SSL`。已有配置和环境变量优先于新版默认值。
 
 ## 配置优先级
 

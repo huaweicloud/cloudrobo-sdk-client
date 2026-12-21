@@ -44,7 +44,7 @@ class WebSocketPolicyClient(IPolicyClient):
     """WebSocket-based policy client using native `websockets.sync.client`.
 
     - Serialization: numpy-aware msgpack via ``PAYLOAD_CODECS``.
-    - TLS: ``wss://`` endpoints get a self-signed-tolerant ``SSLContext``.
+    - TLS: ``wss://`` endpoints validate the server certificate and hostname.
     - Probe: when ``protocol.probe`` is True, a single ``recv()`` is performed
       right after connect to confirm model liveness (data discarded).
     - Long-wait safety: ``close()`` can be called from another thread to

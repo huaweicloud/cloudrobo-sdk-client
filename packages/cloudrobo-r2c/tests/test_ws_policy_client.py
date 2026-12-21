@@ -128,8 +128,9 @@ def test_ssl_context_does_not_cap_the_tls_version():
     assert context.maximum_version == ssl.TLSVersion.MAXIMUM_SUPPORTED
 
 
-def test_ssl_context_still_tolerates_self_signed_certificates():
+def test_ssl_context_verifies_certificate_and_hostname_by_default(monkeypatch):
+    monkeypatch.delenv("CLOUDROBO_CA_BUNDLE", raising=False)
     context = create_ssl_context()
 
-    assert context.check_hostname is False
-    assert context.verify_mode == ssl.CERT_NONE
+    assert context.check_hostname is True
+    assert context.verify_mode == ssl.CERT_REQUIRED
