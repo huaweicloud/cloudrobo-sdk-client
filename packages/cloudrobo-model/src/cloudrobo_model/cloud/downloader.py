@@ -6,13 +6,12 @@ the issued response in the hidden download cache directory so retries within the
 presigned URL TTL do not re-POST and burn robot_sn, downloads the asset directory via
 OBS SDK (or legacy presigned archive URL), downloads liblicense_runtime.so and
 device_whitebox.bin via presigned URLs without carrying AK/SK, validates integrity
-(Content-Length/Content-Range, single-part ETag MD5, checksum.bin SHA-256), and
+(Content-Length/Content-Range, opaque ETag resume consistency, SHA-256 checksums), and
 atomically commits.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
@@ -46,9 +45,10 @@ logger = logging.getLogger(__name__)
 REQUIRED_IAM_ACTION = "cloudrobo:offlineModelDeploy:download"
 DEFAULT_SERVICE_KEY = "cloudrobo-service"
 ISSUE_CACHE_FILENAME = "issue_response.json"
+OBS_ETAG_CACHE_FILENAME = "obs_etags.json"
 PRESIGNED_TTL_BUFFER_SECONDS = 30
 
-_MD5_HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
+_SHA256_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+)$", re.IGNORECASE)
 _REGION_HOST_RE = re.compile(r"^[^.]+\.([a-z]{2}-[a-z]+-\d+)\.", re.IGNORECASE)
 _REGION_TOKEN_RE = re.compile(r"^[a-z0-9-]+$", re.IGNORECASE)
@@ -84,40 +84,43 @@ class RevokeResult:
     raw: Dict[str, Any]
 
 
-def _md5_file(path: Path) -> str:
-    h = hashlib.md5()
-    with open(path, "rb") as f:
-        while True:
-            chunk = f.read(1024 * 1024)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def _extract_single_part_md5_etag(etag: Optional[str]) -> Optional[str]:
-    """Return 32-hex lowercase MD5 if ETag is a single-part upload ETag (no '-N' suffix)."""
+def _normalize_etag(etag: Optional[str]) -> Optional[str]:
+    """Normalize HTTP/OBS ETag as an opaque entity tag token without weak hashing."""
     if not etag:
         return None
-    clean = str(etag).strip().strip('"').strip("'").lower()
-    if _MD5_HEX32_RE.match(clean):
-        return clean
+    clean = str(etag).strip()
+    if clean.startswith(("W/", "w/")):
+        clean = clean[2:].strip()
+    clean = clean.strip('"').strip("'")
+    return clean or None
+
+
+def _extract_sha256_digest(raw: Optional[str]) -> Optional[str]:
+    if not raw:
+        return None
+    candidate = strip_sha256_prefix(str(raw).strip().strip('"').strip("'"))
+    if _SHA256_HEX64_RE.match(candidate):
+        return candidate
     return None
 
 
-def _verify_file_etag(file_path: Path, etag: Optional[str], label: str) -> None:
-    expected_md5 = _extract_single_part_md5_etag(etag)
-    if not expected_md5:
+def _verify_sha256_metadata(file_path: Path, expected_raw: Optional[str], label: str) -> None:
+    expected_sha = _extract_sha256_digest(expected_raw)
+    if not expected_sha:
         return
-    actual_md5 = _md5_file(file_path)
-    if actual_md5 != expected_md5:
+    actual_sha = sha256_file(file_path)
+    if actual_sha != expected_sha:
         raise ModelEdgeError(
             E_CHECKSUM,
-            "Downloaded {0} ETag/MD5 mismatch: expected {1}, got {2}".format(
-                label, expected_md5, actual_md5
+            "Downloaded {0} SHA-256 mismatch: expected {1}, got {2}".format(
+                label, expected_sha, actual_sha
             ),
             http_status=422,
-            details={"artifact": label, "expected_md5": expected_md5, "actual_md5": actual_md5},
+            details={
+                "artifact": label,
+                "expected_sha256": expected_sha,
+                "actual_sha256": actual_sha,
+            },
         )
 
 
@@ -154,8 +157,8 @@ def parse_presigned_url_expires(url: str) -> Optional[int]:
     if expires_vals:
         try:
             return int(expires_vals[0])
-        except (ValueError, TypeError):
-            pass
+        except (ValueError, TypeError) as exc:
+            logger.debug("Invalid Expires query parameter in presigned URL: %s", exc)
 
     amz_date_vals = qs.get("x-amz-date")
     amz_exp_vals = qs.get("x-amz-expires")
@@ -163,8 +166,8 @@ def parse_presigned_url_expires(url: str) -> Optional[int]:
         try:
             dt = datetime.strptime(amz_date_vals[0], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
             return int(dt.timestamp()) + int(amz_exp_vals[0])
-        except (ValueError, TypeError):
-            pass
+        except (ValueError, TypeError) as exc:
+            logger.debug("Invalid X-Amz-Date/Expires parameters in presigned URL: %s", exc)
     return None
 
 
@@ -326,8 +329,8 @@ def _read_error_body(resp: Any, max_bytes: int = 8192) -> str:
         text = getattr(resp, "text", None)
         if isinstance(text, str) and text:
             return text[:max_bytes]
-    except Exception:
-        pass
+    except (AttributeError, OSError, ValueError) as exc:
+        logger.debug("Failed to read response text property: %s", exc)
     try:
         chunks = []
         total = 0
@@ -340,8 +343,8 @@ def _read_error_body(resp: Any, max_bytes: int = 8192) -> str:
                 break
         if chunks:
             return b"".join(chunks).decode("utf-8", errors="replace")[:max_bytes]
-    except Exception:
-        pass
+    except (AttributeError, OSError, ValueError) as exc:
+        logger.debug("Failed to stream response error body: %s", exc)
     return ""
 
 
@@ -370,7 +373,8 @@ def download_presigned_file(
     """Download a file from a presigned URL with HTTP Range resume (never attaches AK/SK).
 
     Performs pre-flight URL TTL checks, parses OBS XML errors (Code/Message/RequestId) with
-    accurate HTTP status codes, and validates Content-Length/Content-Range and single-part ETag MD5.
+    accurate HTTP status codes, and validates Content-Length/Content-Range, resume ETag
+    consistency, and SHA-256 response headers when present.
     """
     now = (now_fn or time.time)()
     expires_ts = parse_presigned_url_expires(url)
@@ -387,21 +391,63 @@ def download_presigned_file(
 
     dest_file.parent.mkdir(parents=True, exist_ok=True)
     part_file = dest_file.with_suffix(dest_file.suffix + ".part")
+    etag_sidecar = dest_file.with_suffix(dest_file.suffix + ".part.etag")
     existing_size = part_file.stat().st_size if part_file.is_file() else 0
+    recorded_etag: Optional[str] = None
+    if existing_size > 0 and etag_sidecar.is_file():
+        try:
+            recorded_etag = _normalize_etag(etag_sidecar.read_text(encoding="utf-8"))
+        except OSError as exc:
+            logger.debug("Failed to read partial ETag sidecar %s: %s", etag_sidecar, exc)
 
     headers: Dict[str, str] = {}
     if existing_size > 0:
         headers["Range"] = "bytes={0}-".format(existing_size)
+
+    def _extract_resp_sha256(hdrs: Any) -> Optional[str]:
+        for hdr_name in ("x-obs-meta-sha256", "x-amz-meta-sha256", "x-amz-content-sha256"):
+            val = _get_header_ci(hdrs, hdr_name)
+            digest = _extract_sha256_digest(val)
+            if digest:
+                return digest
+        return None
+
+    def _remove_part_files() -> None:
+        for path in (part_file, etag_sidecar):
+            try:
+                if path.exists():
+                    path.unlink()
+            except OSError as exc:
+                logger.debug("Failed to remove temporary file %s: %s", path, exc)
 
     sess = session or requests.Session()
     try:
         with sess.get(url, headers=headers, stream=True, timeout=timeout, verify=verify) as resp:
             status = int(resp.status_code)
             resp_headers = getattr(resp, "headers", None) or {}
+            resp_etag = _normalize_etag(_get_header_ci(resp_headers, "ETag"))
             if status == 416 and existing_size > 0:
-                etag = _get_header_ci(resp_headers, "ETag")
-                _verify_file_etag(part_file, etag, label)
+                if recorded_etag and resp_etag and recorded_etag != resp_etag:
+                    _remove_part_files()
+                    raise ModelEdgeError(
+                        E_CHECKSUM,
+                        "Resumed {0} ETag changed during download: expected {1}, got {2}".format(
+                            label, recorded_etag, resp_etag
+                        ),
+                        http_status=422,
+                        details={
+                            "artifact": label,
+                            "expected_etag": recorded_etag,
+                            "actual_etag": resp_etag,
+                        },
+                    )
+                _verify_sha256_metadata(part_file, _extract_resp_sha256(resp_headers), label)
                 os.replace(part_file, dest_file)
+                try:
+                    if etag_sidecar.exists():
+                        etag_sidecar.unlink()
+                except OSError as exc:
+                    logger.debug("Failed to remove ETag sidecar %s: %s", etag_sidecar, exc)
                 return dest_file
 
             if status not in (200, 206):
@@ -445,6 +491,22 @@ def download_presigned_file(
                     details=details,
                 )
 
+            if status == 206 and existing_size > 0 and recorded_etag and resp_etag:
+                if recorded_etag != resp_etag:
+                    _remove_part_files()
+                    raise ModelEdgeError(
+                        E_CHECKSUM,
+                        "Resumed {0} ETag changed during download: expected {1}, got {2}".format(
+                            label, recorded_etag, resp_etag
+                        ),
+                        http_status=422,
+                        details={
+                            "artifact": label,
+                            "expected_etag": recorded_etag,
+                            "actual_etag": resp_etag,
+                        },
+                    )
+
             mode = "ab" if status == 206 and existing_size > 0 else "wb"
             bytes_written = 0
             with open(part_file, mode) as f:
@@ -452,6 +514,12 @@ def download_presigned_file(
                     if chunk:
                         f.write(chunk)
                         bytes_written += len(chunk)
+
+            if resp_etag:
+                try:
+                    etag_sidecar.write_text(resp_etag, encoding="utf-8")
+                except OSError as exc:
+                    logger.debug("Failed to persist partial ETag sidecar %s: %s", etag_sidecar, exc)
 
             # Integrity check: Content-Length / Content-Range size check
             content_len_raw = _get_header_ci(resp_headers, "Content-Length")
@@ -494,15 +562,11 @@ def download_presigned_file(
                             },
                         )
 
-            # Integrity check: single-part ETag MD5 verification
-            etag = _get_header_ci(resp_headers, "ETag")
+            # Integrity check: SHA-256 response header verification when provided
             try:
-                _verify_file_etag(part_file, etag, label)
+                _verify_sha256_metadata(part_file, _extract_resp_sha256(resp_headers), label)
             except ModelEdgeError:
-                try:
-                    part_file.unlink()
-                except OSError:
-                    pass
+                _remove_part_files()
                 raise
     except requests.RequestException as e:
         raise ModelEdgeError(
@@ -515,6 +579,11 @@ def download_presigned_file(
             sess.close()
 
     os.replace(part_file, dest_file)
+    try:
+        if etag_sidecar.exists():
+            etag_sidecar.unlink()
+    except OSError as exc:
+        logger.debug("Failed to remove ETag sidecar %s: %s", etag_sidecar, exc)
     return dest_file
 
 
@@ -738,8 +807,8 @@ class ModelPackageDownloader:
                 )
                 try:
                     cache_file.unlink()
-                except OSError:
-                    pass
+                except OSError as exc:
+                    logger.debug("Failed to remove expired issue cache %s: %s", cache_file, exc)
                 return None, None, True
 
         logger.info("Reusing cached issue response from %s (avoiding duplicate POST)", cache_file)
@@ -772,8 +841,8 @@ class ModelPackageDownloader:
         )
         try:
             os.chmod(tmp_file, 0o600)
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.debug("Failed to chmod 0600 on %s: %s", tmp_file, exc)
         os.replace(tmp_file, cache_file)
         return cache_file
 
@@ -808,6 +877,17 @@ class ModelPackageDownloader:
             dest_resolved = dest_dir.resolve()
             norm_prefix = prefix.rstrip("/") + "/" if prefix else ""
             downloaded_files = 0
+            etag_cache_path = dest_dir.parent / OBS_ETAG_CACHE_FILENAME
+            cached_etags: Dict[str, str] = {}
+            if etag_cache_path.is_file():
+                try:
+                    loaded_etags = json.loads(etag_cache_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded_etags, dict):
+                        cached_etags = {
+                            str(k): str(v) for k, v in loaded_etags.items() if v is not None
+                        }
+                except (OSError, json.JSONDecodeError) as exc:
+                    logger.debug("Ignoring unreadable OBS ETag cache %s: %s", etag_cache_path, exc)
 
             for obj in sorted(objects, key=lambda o: str(o.get("key", ""))):
                 key = str(obj.get("key", ""))
@@ -855,14 +935,16 @@ class ModelPackageDownloader:
                         expected_size = int(expected_size)
                     except (ValueError, TypeError):
                         expected_size = None
-                etag = obj.get("etag")
+                norm_etag = _normalize_etag(obj.get("etag"))
+                expected_sha256 = _extract_sha256_digest(obj.get("sha256"))
 
                 already_valid = False
                 if local_target.is_file() and (
                     expected_size is None or local_target.stat().st_size == expected_size
                 ):
-                    expected_md5 = _extract_single_part_md5_etag(etag)
-                    if expected_md5 is None or _md5_file(local_target) == expected_md5:
+                    etag_ok = norm_etag is None or cached_etags.get(rel_posix) == norm_etag
+                    sha_ok = expected_sha256 is None or sha256_file(local_target) == expected_sha256
+                    if etag_ok and sha_ok:
                         already_valid = True
 
                 if not already_valid:
@@ -912,7 +994,20 @@ class ModelPackageDownloader:
                                 },
                             )
 
-                    _verify_file_etag(local_target, etag, "OBS asset '{0}'".format(rel_posix))
+                    _verify_sha256_metadata(
+                        local_target, expected_sha256, "OBS asset '{0}'".format(rel_posix)
+                    )
+                    if norm_etag:
+                        cached_etags[rel_posix] = norm_etag
+                        try:
+                            etag_cache_path.write_text(
+                                json.dumps(cached_etags, indent=2, ensure_ascii=False) + "\n",
+                                encoding="utf-8",
+                            )
+                        except OSError as exc:
+                            logger.debug(
+                                "Failed to update OBS ETag cache %s: %s", etag_cache_path, exc
+                            )
 
                 downloaded_files += 1
 
@@ -928,8 +1023,8 @@ class ModelPackageDownloader:
             if should_close and hasattr(obs_client, "close"):
                 try:
                     obs_client.close()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Ignored error while closing OBS client: %s", exc)
 
     @staticmethod
     def _populate_staging_from_asset_dir(asset_cache_dir: Path, staging_dir: Path) -> None:
@@ -1079,15 +1174,17 @@ class ModelPackageDownloader:
         try:
             if asset_is_obs:
                 self._download_obs_asset_dir(str(asset_url), asset_cache_dir)
-            elif not archive_path.is_file():
-                download_presigned_file(
-                    str(asset_url),
-                    archive_path,
-                    verify=verify,
-                    session=self._presigned_session,
-                    label="asset package",
-                    now_fn=self._now_fn,
-                )
+            else:
+                if not archive_path.is_file():
+                    download_presigned_file(
+                        str(asset_url),
+                        archive_path,
+                        verify=verify,
+                        session=self._presigned_session,
+                        label="asset package",
+                        now_fn=self._now_fn,
+                    )
+                _verify_downloaded_sha(archive_path, checksum_obj.get("asset"), "asset package")
 
             cached_runtime_so = download_cache_dir / "liblicense_runtime.so"
             if not cached_runtime_so.is_file():
@@ -1099,6 +1196,9 @@ class ModelPackageDownloader:
                     label="liblicense_runtime.so",
                     now_fn=self._now_fn,
                 )
+            _verify_downloaded_sha(
+                cached_runtime_so, checksum_obj.get("so"), "liblicense_runtime.so"
+            )
 
             cached_wb_bin = download_cache_dir / "device_whitebox.bin"
             expected_bin_sha = strip_sha256_prefix(str(checksum_obj.get("bin") or ""))
@@ -1141,15 +1241,15 @@ class ModelPackageDownloader:
             shutil.copy2(cached_runtime_so, so_dest)
             try:
                 os.chmod(so_dest, 0o700)
-            except OSError:
-                pass
+            except OSError as exc:
+                logger.debug("Failed to chmod 0700 on %s: %s", so_dest, exc)
 
             bin_dest = lib_dir / "device_whitebox.bin"
             shutil.copy2(cached_wb_bin, bin_dest)
             try:
                 os.chmod(bin_dest, 0o600)
-            except OSError:
-                pass
+            except OSError as exc:
+                logger.debug("Failed to chmod 0600 on %s: %s", bin_dest, exc)
 
             wrap_to_persist = {k: v for k, v in resp.items() if k not in _TRANSIENT_WRAP_FIELDS}
             wrap_to_persist["robot_id"] = robot_id
@@ -1166,8 +1266,8 @@ class ModelPackageDownloader:
                 f.write("\n")
             try:
                 os.chmod(wrap_path, 0o600)
-            except OSError:
-                pass
+            except OSError as exc:
+                logger.debug("Failed to chmod 0600 on %s: %s", wrap_path, exc)
 
             generate_checksums_v2(staging_dir)
 
@@ -1184,8 +1284,8 @@ class ModelPackageDownloader:
             if not target_dir.exists() and backup_dir.exists():
                 try:
                     os.replace(backup_dir, target_dir)
-                except OSError:
-                    pass
+                except OSError as restore_exc:
+                    logger.debug("Failed to restore backup dir %s: %s", backup_dir, restore_exc)
             _cleanup_cache_dir_if_empty(download_cache_dir)
             if isinstance(e, ModelEdgeError):
                 raise

@@ -29,7 +29,7 @@ def _load_project_config() -> Dict[str, Any]:
                 return yaml.safe_load(f) or {}
         with importlib_resources.open_text("cloudrobo_core", "config.yaml", encoding="utf-8") as f:
             return yaml.safe_load(f) or {}
-    except (FileNotFoundError, OSError, yaml.YAMLError) as e:
+    except (OSError, yaml.YAMLError) as e:
         logger.debug("Failed to load project config via importlib: %s", e)
     fallback = Path(__file__).resolve()
     for _ in range(6):

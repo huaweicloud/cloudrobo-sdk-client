@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 import traceback
@@ -12,6 +13,8 @@ from typing import Optional
 import click
 
 from ..common.errors import ModelEdgeError
+
+logger = logging.getLogger(__name__)
 
 
 def _ensure_utf8_console() -> None:
@@ -24,14 +27,14 @@ def _ensure_utf8_console() -> None:
         if hasattr(sys.stdout, "isatty") and sys.stdout.isatty():
             ctypes.windll.kernel32.SetConsoleOutputCP(65001)
             ctypes.windll.kernel32.SetConsoleCP(65001)
-    except Exception:
-        pass
+    except (ImportError, AttributeError, OSError) as exc:
+        logger.debug("Failed to set Windows UTF-8 console code page: %s", exc)
     for stream in (sys.stdout, sys.stderr):
         try:
             if hasattr(stream, "reconfigure"):
                 stream.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:
-            pass
+        except (AttributeError, OSError, ValueError) as exc:
+            logger.debug("Failed to reconfigure console stream to UTF-8: %s", exc)
 
 
 def _is_verbose() -> bool:

@@ -499,14 +499,15 @@ class _FakeObsClient:
                 data = meta["data"]
                 etag = meta.get("etag")
                 if etag is None and data is not None:
-                    etag = '"' + hashlib.md5(data).hexdigest() + '"'
-                res.append(
-                    {
-                        "key": key,
-                        "size": meta.get("size", len(data) if data is not None else 0),
-                        "etag": etag,
-                    }
-                )
+                    etag = '"etag-' + hashlib.sha256(data).hexdigest()[:32] + '"'
+                entry = {
+                    "key": key,
+                    "size": meta.get("size", len(data) if data is not None else 0),
+                    "etag": etag,
+                }
+                if "sha256" in meta:
+                    entry["sha256"] = meta["sha256"]
+                res.append(entry)
         return res
 
     def download_file(
@@ -569,7 +570,8 @@ def test_downloader_obs_directory_lists_and_downloads_assets_with_etag(tmp_path:
                 so_bytes,
                 headers={
                     "Content-Length": str(len(so_bytes)),
-                    "ETag": '"' + hashlib.md5(so_bytes).hexdigest() + '"',
+                    "ETag": '"etag-so-v1"',
+                    "X-Obs-Meta-Sha256": _sha256_bytes(so_bytes),
                 },
             )
         if url == wbbin_url:
@@ -577,7 +579,8 @@ def test_downloader_obs_directory_lists_and_downloads_assets_with_etag(tmp_path:
                 bin_bytes,
                 headers={
                     "Content-Length": str(len(bin_bytes)),
-                    "ETag": '"' + hashlib.md5(bin_bytes).hexdigest() + '"',
+                    "ETag": '"etag-bin-v1"',
+                    "X-Obs-Meta-Sha256": _sha256_bytes(bin_bytes),
                 },
             )
         raise AssertionError("Unexpected URL: " + url)
@@ -664,16 +667,14 @@ def test_downloader_obs_directory_errors_empty_traversal_and_bad_etag(tmp_path: 
     assert exc_trav.value.code == E_DOWNLOAD_FAILED
     assert exc_trav.value.http_status == 400
 
-    # Bad single-part ETag -> E_CHECKSUM
-    d_etag = ModelPackageDownloader(
+    # Bad SHA-256 metadata -> E_CHECKSUM
+    d_sha = ModelPackageDownloader(
         http_client=mock_http,
-        obs_client=_FakeObsClient(
-            {"asset/p/manifest.json": {"data": b"{}", "etag": '"' + ("0" * 32) + '"'}}
-        ),
+        obs_client=_FakeObsClient({"asset/p/manifest.json": {"data": b"{}", "sha256": "0" * 64}}),
         now_fn=lambda: 1700000000.0,
     )
-    with pytest.raises(ModelEdgeError) as exc_etag:
-        d_etag.download(
+    with pytest.raises(ModelEdgeError) as exc_sha:
+        d_sha.download(
             TEST_ROBOT_ID,
             TEST_ASSET_ID,
             TEST_VERSION_ID,
@@ -681,7 +682,7 @@ def test_downloader_obs_directory_errors_empty_traversal_and_bad_etag(tmp_path: 
             TEST_ROBOT_SN,
             tmp_path / "e3",
         )
-    assert exc_etag.value.code == E_CHECKSUM
+    assert exc_sha.value.code == E_CHECKSUM
 
 
 def test_downloader_p0_reuses_issue_cache_without_reposting_and_cleans_on_success(tmp_path: Path):
@@ -819,24 +820,46 @@ def test_presigned_ttl_expiry_and_content_length_and_etag_checks(tmp_path: Path)
     assert "truncated" in exc_trunc.value.message.lower()
     assert (tmp_path / "trunc_so.part").is_file()
 
-    # Bad single-part ETag MD5 rejected with E_CHECKSUM; multipart ETag ('-2') skipped
+    # Bad SHA-256 header rejected with E_CHECKSUM
     fake_sess.get.return_value = _FakePresignedResponse(
         b"payload",
-        headers={"Content-Length": "7", "ETag": '"' + ("f" * 32) + '"'},
+        headers={"Content-Length": "7", "X-Obs-Meta-Sha256": "f" * 64},
     )
-    with pytest.raises(ModelEdgeError) as exc_etag:
+    with pytest.raises(ModelEdgeError) as exc_sha:
         download_presigned_file(
             valid_url,
-            tmp_path / "bad_etag",
+            tmp_path / "bad_sha",
             session=fake_sess,
             label="liblicense_runtime.so",
             now_fn=lambda: 1700000000.0,
         )
-    assert exc_etag.value.code == E_CHECKSUM
+    assert exc_sha.value.code == E_CHECKSUM
+
+    # Resume ETag drift on HTTP 206 rejected with E_CHECKSUM
+    (tmp_path / "drift.part").write_bytes(b"pay")
+    (tmp_path / "drift.part.etag").write_text("etag-v1", encoding="utf-8")
+    fake_sess.get.return_value = _FakePresignedResponse(
+        b"load",
+        status_code=206,
+        headers={"Content-Length": "4", "Content-Range": "bytes 3-6/7", "ETag": '"etag-v2"'},
+    )
+    with pytest.raises(ModelEdgeError) as exc_drift:
+        download_presigned_file(
+            valid_url,
+            tmp_path / "drift",
+            session=fake_sess,
+            label="liblicense_runtime.so",
+            now_fn=lambda: 1700000000.0,
+        )
+    assert exc_drift.value.code == E_CHECKSUM
 
     fake_sess.get.return_value = _FakePresignedResponse(
         b"payload",
-        headers={"Content-Length": "7", "ETag": '"' + ("f" * 32) + '-2"'},
+        headers={
+            "Content-Length": "7",
+            "ETag": '"' + ("f" * 32) + '-2"',
+            "X-Obs-Meta-Sha256": _sha256_bytes(b"payload"),
+        },
     )
     ok_path = download_presigned_file(
         valid_url,

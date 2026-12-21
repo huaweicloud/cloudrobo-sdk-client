@@ -518,7 +518,7 @@ def _parse_kdf_pbkdf2_fields(kdf_data: Dict[str, Any]) -> Tuple[Optional[bytes],
     if raw_salt is not None and str(raw_salt).strip() != "":
         try:
             salt = base64.b64decode(str(raw_salt), validate=True)
-        except Exception as e:
+        except (TypeError, ValueError) as e:
             raise ModelEdgeError(E_NO_WRAP, "Invalid kdf salt_b64: {0}".format(e))
         if not salt:
             raise ModelEdgeError(E_NO_WRAP, "Invalid kdf salt_b64: decoded salt is empty")
@@ -555,7 +555,7 @@ def assemble_crwb_v2_blob(kdf_data: Dict[str, Any]) -> bytes:
         nonce = base64.b64decode(str(kdf_data["nonce_b64"]), validate=True)
         tag = base64.b64decode(str(kdf_data["tag_b64"]), validate=True)
         ct = base64.b64decode(str(kdf_data["ciphertext_b64"]), validate=True)
-    except (KeyError, Exception) as e:
+    except (KeyError, TypeError, ValueError) as e:
         raise ModelEdgeError(E_NO_WRAP, "Missing or invalid kdf AES-256-GCM fields: {0}".format(e))
 
     if len(nonce) != 12 or len(tag) != 16 or len(ct) == 0:
@@ -572,7 +572,7 @@ def assemble_crwb_v2_blob(kdf_data: Dict[str, Any]) -> bytes:
     if kdf_data.get("pbkdf2_param_b64"):
         try:
             pbkdf2_param = base64.b64decode(str(kdf_data["pbkdf2_param_b64"]), validate=True)
-        except Exception as e:
+        except (TypeError, ValueError) as e:
             raise ModelEdgeError(E_NO_WRAP, "Invalid pbkdf2_param_b64: {0}".format(e))
         if len(pbkdf2_param) != 44:
             raise ModelEdgeError(
