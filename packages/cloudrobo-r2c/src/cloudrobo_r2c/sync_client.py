@@ -18,6 +18,7 @@ from cloudrobo_r2c.common.utils.logging_sanitizer import (
 )
 from cloudrobo_r2c.common.utils.recorder import ObservationRecorder
 from cloudrobo_r2c.core.fusion import (
+    _DEFAULT_MAX_CATCHUP_RATIO,
     FusionEngine,
     ScheduledActionStep,
     _QueueJointSnapshot,
@@ -337,7 +338,8 @@ def _parse_async_request_options(runtime_cfg: Mapping[str, Any]) -> dict:
     """Parse the ``async_request`` / ``fusion`` runtime config section.
 
     Returns a dict with ``publish_trigger_threshold``, ``fusion_strategy``,
-    ``fusion_window_size``, ``state_types`` and ``state_type_order``.
+    ``fusion_window_size``, ``fusion_max_catchup_ratio``, ``state_types`` and
+    ``state_type_order``.
     """
     async_req_cfg_raw = runtime_cfg.get("async_request")
     async_req_cfg: Mapping[str, Any] = (
@@ -348,6 +350,7 @@ def _parse_async_request_options(runtime_cfg: Mapping[str, Any]) -> dict:
             "publish_trigger_threshold": 0,
             "fusion_strategy": "replace",
             "fusion_window_size": 10,
+            "fusion_max_catchup_ratio": _DEFAULT_MAX_CATCHUP_RATIO,
             "state_types": None,
             "state_type_order": {},
         }
@@ -364,6 +367,9 @@ def _parse_async_request_options(runtime_cfg: Mapping[str, Any]) -> dict:
         ),
         "fusion_strategy": str(fusion_cfg.get("strategy", "replace")),
         "fusion_window_size": int(fusion_cfg.get("window_size", 10)),
+        "fusion_max_catchup_ratio": float(
+            fusion_cfg.get("max_catchup_ratio", _DEFAULT_MAX_CATCHUP_RATIO)
+        ),
         "state_types": (
             [str(s) for s in raw_state_types]
             if isinstance(raw_state_types, list)
@@ -451,6 +457,7 @@ class SyncRobotClient:
         publish_trigger_threshold: int = 0,
         fusion_strategy: str = "replace",
         fusion_window_size: int = 10,
+        fusion_max_catchup_ratio: float = _DEFAULT_MAX_CATCHUP_RATIO,
         skip_initial_observations: int = 1,
         state_types: Optional[List[str]] = None,
         state_type_order: Optional[Dict[str, str]] = None,
@@ -474,6 +481,7 @@ class SyncRobotClient:
             state_type_order=state_type_order,
             strategy=fusion_strategy,
             window_size=fusion_window_size,
+            max_catchup_ratio=fusion_max_catchup_ratio,
         )
 
         self.session = session
@@ -596,6 +604,7 @@ class SyncRobotClient:
             publish_trigger_threshold=a["publish_trigger_threshold"],
             fusion_strategy=a["fusion_strategy"],
             fusion_window_size=a["fusion_window_size"],
+            fusion_max_catchup_ratio=a["fusion_max_catchup_ratio"],
             skip_initial_observations=r["skip_initial_observations"],
             state_types=a["state_types"],
             state_type_order=a["state_type_order"],
@@ -632,6 +641,7 @@ class SyncRobotClient:
             "── Fusion ──────────────────────────────────────────────────",
             f"  Strategy:               {self._fusion_engine.strategy}",
             f"  Window size:            {self._fusion_engine.window_size}",
+            f"  Max catch-up ratio:     {self._fusion_engine.max_catchup_ratio}",
             f"  Is active:              {self._fusion_engine.is_active}",
         ]
         if self._fusion_engine.state_types:
@@ -809,11 +819,15 @@ class SyncRobotClient:
         )
 
         if self._async_enabled:
-            new_steps = self._apply_n_skip(new_steps, consumed_since_publish)
-            self._enqueue_under_lock(
-                action_id, new_steps, self._enqueue_with_fusion
-            )
-            self._fusion_in_progress.clear()
+            # The control loop skips every tick while the gate is set, so it
+            # must be cleared even when n-skip or fusion raises.
+            try:
+                new_steps = self._apply_n_skip(new_steps, consumed_since_publish)
+                self._enqueue_under_lock(
+                    action_id, new_steps, self._enqueue_with_fusion
+                )
+            finally:
+                self._fusion_in_progress.clear()
         else:
             self._enqueue_under_lock(action_id, new_steps, self._push_all_steps)
 
@@ -1111,12 +1125,22 @@ class SyncRobotClient:
         """
         # ── resolve current robot position for nearest_neighbor ──────
         current_position = self._extract_current_position()
+        # When the queue has already run dry, the last executed command is
+        # the plan the robot is actually following; blend from it instead of
+        # jumping straight onto the new chunk.
+        anchor_position = self._last_executed_chunk_action
+        has_anchor = anchor_position is not None
 
-        if self._fusion_engine.is_active and not self._action_queue.empty():
+        if self._fusion_engine.is_active and (
+            not self._action_queue.empty() or has_anchor
+        ):
             old_depth = self._action_queue.qsize()
             old_snapshot = self._drain_queue_joint_snapshot()
             fused_steps = self._fusion_engine.apply(
-                old_snapshot, new_steps, current_position=current_position
+                old_snapshot,
+                new_steps,
+                current_position=current_position,
+                anchor_position=anchor_position if old_depth == 0 else None,
             )
             logger.info(
                 "Fusion applied: strategy=%s window=%d old=%d new=%d → fused=%d",
@@ -1130,9 +1154,11 @@ class SyncRobotClient:
                 self._push_action_step(step)
         else:
             logger.debug(
-                "Fusion skipped (active=%s, queue_empty=%s) — appending %d steps.",
+                "Fusion skipped (active=%s, queue_empty=%s, has_anchor=%s)"
+                " — appending %d steps.",
                 self._fusion_engine.is_active,
                 self._action_queue.empty(),
+                has_anchor,
                 len(new_steps),
             )
             for step in new_steps:

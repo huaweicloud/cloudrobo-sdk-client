@@ -34,7 +34,16 @@ class FusionConfig(_PermissiveModel):
         description="Fusion strategy: replace, weighted_average, nearest_neighbor",
     )
     window_size: int = Field(
-        default=10, ge=0, description="Number of steps to cross-fade"
+        default=10, ge=0, description="Minimum number of steps to cross-fade"
+    )
+    max_catchup_ratio: float = Field(
+        default=0.5,
+        gt=0.0,
+        lt=1.0,
+        description=(
+            "Max share of one new-plan step spent catching up a late chunk; the"
+            " fade grows beyond window_size to respect it (weighted_average only)"
+        ),
     )
     state_types: Optional[list[str]] = Field(
         default=None,
