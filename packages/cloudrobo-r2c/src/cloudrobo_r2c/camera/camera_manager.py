@@ -36,6 +36,7 @@ from cloudrobo_r2c.camera.stream_publisher import (
     CameraBitrateSample,
     INT32_MAX,
     StreamPublisher,
+    disconnect_reason_name,
     endpoint_key,
     redact_url,
 )
@@ -112,6 +113,9 @@ class CameraManager:
         self._recovery_generation: int = 0
         self._recovery_cancel = threading.Event()
         self._active_cameras: set = set()
+        # 当前连接已经上报、等待恢复后解除的断连告警
+        # {(alarm_type, camera_ids)}。按真实原因分别登记，重连成功时逐项清除。
+        self._active_disconnect_alarms: set = set()
         # 启动/停止进行中的相机（TOCTOU 竞态防护：STOP 到达时相机可能
         # 尚未进入 _active_cameras 但已在启动中，不能直接判定 NOT_ACTIVE）
         self._pending_cameras: set = set()
@@ -1083,7 +1087,7 @@ class CameraManager:
                 # 1. 连接 LiveKit Room（1 个 wss 连接，N 个 Track）
                 if rebuild or not self._publisher or not self._publisher.connected:
                     rebuilt = True
-                    # 旧 publisher 已失效（wss 永久断连/被踢除残留）→ 释放
+                    # 旧 publisher 已失效（wss 永久断连/被服务端移除残留）→ 释放
                     # 残留资源并重建。CAMERA_START 会重新枚举目标相机，
                     # 因此清除残留 active 标记。
                     await self._teardown_publisher(clear_active=True)
@@ -1142,8 +1146,6 @@ class CameraManager:
                             "success",
                             command_id=payload.command_id,
                         )
-                        # 重新推流成功 → 消除此前被服务端踢除（BITRATE_EXCEEDED）告警
-                        self._clear_alarm(ErrorCode.BITRATE_EXCEEDED, camera_id=camera_id)
                     except Exception as e:
                         # 单路启动失败 → 回滚已创建的资源 + 清除 pending 标记
                         await self._rollback_start(camera_id)
@@ -1162,14 +1164,9 @@ class CameraManager:
                         await self._teardown_publisher(clear_active=True)
                     return
 
-                # 断连后通过 CAMERA_START 成功重建连接 → 消除 wss 断连告警
+                # 断连后通过 CAMERA_START 成功重建连接 → 按实际告警类型逐项消除
                 if rebuilt and started_any:
-                    with self._lock:
-                        recovered_ids = ",".join(sorted(self._active_cameras))
-                    self._clear_alarm(
-                        ErrorCode.WSS_CONNECT_FAILED,
-                        camera_id=recovered_ids,
-                    )
+                    self._clear_disconnect_alarms()
 
                 # 3. 启动 JWT 续签定时器（使用凭据缓存中的最新 token：可能
                 # 已被并发到达的 RTC_TOKEN_RENEW 刷新）
@@ -1452,18 +1449,17 @@ class CameraManager:
                     self._current_camera_id = "all"
                     self._current_expires_in = 0
                     self._current_renewal_before = 0
-                # 推流结束 → 清除全部激活告警（wss 断连/帧源/续签/被踢除）
-                self._clear_alarm(ErrorCode.WSS_CONNECT_FAILED)
+                # 推流结束 → 清除全部激活告警（断连/帧源/续签/服务端移除）
+                self._clear_disconnect_alarms()
                 self._clear_alarm("FRAME_SOURCE_STALL")
                 self._clear_alarm("JWT_RENEW_FAILED")
-                self._clear_alarm(ErrorCode.BITRATE_EXCEEDED)
 
     # ── 断连自愈（wss 永久断连 / 接入 URL 轮换） ────────────────────────────
 
     def _schedule_recovery(self, reason: str) -> None:
         """wss 最终断连后调度应用层自愈（LiveKit 内建重连已放弃）。
 
-        仅在有相机处于推流状态时调度；被服务端踢除（PARTICIPANT_REMOVED）
+        仅在有相机处于推流状态时调度；被服务端移除（PARTICIPANT_REMOVED）
         不走本路径（等待服务端重新下发 CAMERA_START）。
         """
         if not self.reconnect_enabled:
@@ -1594,10 +1590,6 @@ class CameraManager:
                     self._pending_generations.pop(camera_id, None)
                     self._stop_requested.discard(camera_id)
                 started.append(camera_id)
-                # 重新推流成功 → 消除此前被服务端踢除的告警
-                self._clear_alarm(
-                    ErrorCode.BITRATE_EXCEEDED, camera_id=camera_id
-                )
                 logger.info("Recovered camera track: camera=%s", camera_id)
             except Exception:
                 logger.warning(
@@ -1718,14 +1710,7 @@ class CameraManager:
                             latest_renewal or renewal_before,
                             camera_id,
                         )
-                        with self._lock:
-                            recovered_ids = ",".join(
-                                sorted(self._active_cameras)
-                            )
-                        self._clear_alarm(
-                            ErrorCode.WSS_CONNECT_FAILED,
-                            camera_id=recovered_ids,
-                        )
+                        self._clear_disconnect_alarms()
                         logger.info(
                             "Camera stream recovered: %d/%d tracks "
                             "(attempt=%d, url=%s)",
@@ -1876,17 +1861,55 @@ class CameraManager:
 
     # ── 推流生命周期告警 ────────────────────────────────────────────────────
     # 告警类型（abstract 命名，激活/消除成对使用）：
-    #   WSS_DISCONNECT    — wss 断连（非被踢除），重连成功后消除
-    #   BITRATE_EXCEEDED  — 被服务端踢除，重新推流成功后消除
+    #   WSS_CONNECT_FAILED — 未知/传输类断连，重连成功后消除
+    #   <DisconnectReason> — 按 LiveKit 实际断连原因上报并分别消除，
+    #                        例如 PARTICIPANT_REMOVED / DUPLICATE_IDENTITY /
+    #                        SERVER_SHUTDOWN / ROOM_DELETED / CONNECTION_TIMEOUT
+    #   BITRATE_EXCEEDED   — 仅当上游明确给出码率超限原因时上报
     #   FRAME_SOURCE_STALL — 帧源持续无帧，帧恢复后消除
     #   JWT_RENEW_FAILED  — JWT 续签失败，续签成功后消除
 
-    def _on_kicked(self, camera_ids: List[str]) -> None:
-        """被服务端踢除（码率超限等）后的交叉验证上报 + 状态清理。
+    @staticmethod
+    def _disconnect_alarm_type(reason: Any) -> str:
+        """把真实断连原因映射为告警类型，未知原因回退为 wss 断连告警。"""
+        reason_name = disconnect_reason_name(reason)
+        if reason_name == ErrorCode.BITRATE_EXCEEDED.value:
+            return ErrorCode.BITRATE_EXCEEDED.value
+        if reason_name in {"", "UNKNOWN_REASON", "CLIENT_INITIATED"}:
+            return ErrorCode.WSS_CONNECT_FAILED.value
+        # 兼容 livekit-rtc 新增的严格枚举名；非法/数值型未知值统一兜底。
+        if not reason_name.isidentifier():
+            return ErrorCode.WSS_CONNECT_FAILED.value
+        return reason_name
+
+    def _remember_disconnect_alarm(
+        self,
+        alarm_type: str,
+        camera_ids: List[str],
+    ) -> None:
+        """登记已激活断连告警，恢复后按原始告警类型和相机集合消除。"""
+        camera_id = ",".join(sorted(camera_ids))
+        with self._lock:
+            self._active_disconnect_alarms.add((str(alarm_type), camera_id))
+
+    def _clear_disconnect_alarms(self) -> None:
+        """清除当前连接已上报的全部断连告警（按真实原因分别消除）。"""
+        with self._lock:
+            active = sorted(self._active_disconnect_alarms)
+            self._active_disconnect_alarms.clear()
+        for alarm_type, camera_id in active:
+            self._clear_alarm(alarm_type, camera_id=camera_id)
+
+    def _on_kicked(
+        self,
+        camera_ids: List[str],
+        reason: Any = "PARTICIPANT_REMOVED",
+    ) -> None:
+        """被服务端移除后的按原因告警 + 状态清理。
 
         通过 EventManager 上报两类 EventMessage：
-        1. 命令结果（type="event"）：每路相机一条 BITRATE_EXCEEDED failed 结果
-        2. 告警（type="alarm"）：一条 BITRATE_EXCEEDED 告警（激活中）
+        1. 命令结果（type="event"）：每路相机一条与真实原因一致的 failed 结果
+        2. 告警（type="alarm"）：一条与真实原因一致的告警（激活中）
 
         同时清理推流状态（captures/active/pending），使后续 CAMERA_START
         能够重新推流，避免幂等检查误判 ALREADY_ACTIVE。
@@ -1895,26 +1918,33 @@ class CameraManager:
         安全；涉及 asyncio 状态（_captures/_publisher）的清理调度到事件循环
         线程执行，避免字典并发读写。
         """
+        reason_name = disconnect_reason_name(reason)
+        alarm_type = self._disconnect_alarm_type(reason_name)
+        if reason_name == ErrorCode.BITRATE_EXCEEDED.value:
+            message = "Removed by server due to bitrate exceeded"
+            error_message = "Push bitrate exceeded max_bitrate limit, removed by server"
+        else:
+            message = f"Removed by LiveKit server (reason={reason_name})"
+            error_message = message
+
         if event_manager is not None:
             for cid in camera_ids:
                 self._report_event(
                     "CAMERA_START", cid, "failed",
-                    error_code=ErrorCode.BITRATE_EXCEEDED,
-                    error_msg=(
-                        "Push bitrate exceeded max_bitrate limit, "
-                        "removed by server"
-                    ),
+                    error_code=alarm_type,
+                    error_msg=error_message,
                 )
             self._report_alarm(
-                ErrorCode.BITRATE_EXCEEDED,
+                alarm_type,
                 camera_id=",".join(camera_ids),
-                message="Removed by server due to bitrate exceeded",
+                message=message,
                 severity=EventSeverity.MAJOR,
             )
+        self._remember_disconnect_alarm(alarm_type, camera_ids)
 
         # 同步清除 active/pending 标记（受 _lock 保护，可安全在任意线程执行）
         with self._lock:
-            # 被服务端踢除不应触发自愈（等待服务端重新下发 CAMERA_START）
+            # 被服务端移除不应触发自愈（等待服务端重新下发 CAMERA_START）
             self._cancel_recovery_locked()
             self._control_generation += 1
             self._desired_state = "stopped"
@@ -1933,19 +1963,22 @@ class CameraManager:
                     self._loop,
                 )
             except Exception:
-                logger.debug("kicked cleanup scheduling failed", exc_info=True)
+                logger.debug("removed cleanup scheduling failed", exc_info=True)
         else:
-            # 事件循环尚未启动（理论不发生，被踢除必然已连接）
+            # 事件循环尚未启动（理论不发生，被移除必然已连接）
             for cid in camera_ids:
                 capture = self._captures.pop(cid, None)
                 if capture is not None:
                     try:
                         capture.stop()
                     except Exception:
-                        logger.debug("capture stop failed after kick", exc_info=True)
+                        logger.debug(
+                            "capture stop failed after removal",
+                            exc_info=True,
+                        )
 
     async def _cleanup_kicked(self, camera_ids: List[str]) -> None:
-        """在事件循环线程中清理被踢除相机的取帧器与 publisher 残留。"""
+        """在事件循环线程中清理被移除相机的取帧器与 publisher 残留。"""
         async with self._get_async_lock():
             for cid in camera_ids:
                 capture = self._captures.pop(cid, None)
@@ -1965,18 +1998,29 @@ class CameraManager:
 
     # -- wss 断连 / 重连 --
 
-    def _on_wss_disconnected(self, camera_ids: List[str]) -> None:
-        """wss 断连（非被踢除，网络故障等）→ 激活断连告警。
+    def _on_wss_disconnected(
+        self,
+        camera_ids: List[str],
+        reason: Any = "UNKNOWN_REASON",
+    ) -> None:
+        """Room 断连 → 按真实原因激活告警并调度自愈。
 
         注意：livekit ``disconnect()`` 会同步 emit ``disconnected`` 事件
         （CLIENT_INITIATED），本回调仅在**非本地主动断开**（如 CAMERA_STOP
         路径由 publisher 标记跳过）时上报告警，避免停止推流时误报断连。
         """
-        logger.warning("wss disconnected, raising alarm: cameras=%s", camera_ids)
+        reason_name = disconnect_reason_name(reason)
+        alarm_type = self._disconnect_alarm_type(reason_name)
+        logger.warning(
+            "LiveKit disconnected, raising alarm: cameras=%s reason=%s",
+            camera_ids,
+            reason_name,
+        )
+        self._remember_disconnect_alarm(alarm_type, camera_ids)
         self._report_alarm(
-            ErrorCode.WSS_CONNECT_FAILED,
+            alarm_type,
             camera_id=",".join(sorted(camera_ids)),
-            message="LiveKit wss connection lost, attempting auto-reconnect",
+            message=f"LiveKit connection lost (reason={reason_name}), attempting auto-reconnect",
             severity=EventSeverity.MAJOR,
         )
         # LiveKit 内建重连已放弃：启动应用层自愈（使用最新 URL/Token）
@@ -1984,14 +2028,14 @@ class CameraManager:
 
     def _on_wss_reconnected(self, camera_ids: List[str]) -> None:
         """wss 重连成功 → 消除断连告警，并取消可能并发启动的自愈。"""
-        logger.info("wss reconnected, clearing alarm: cameras=%s", camera_ids)
+        logger.info(
+            "LiveKit reconnected, clearing disconnect alarms: cameras=%s",
+            camera_ids,
+        )
         with self._lock:
             # 内建重连已成功，避免应用层自愈随后拆掉健康连接
             self._cancel_recovery_locked()
-        self._clear_alarm(
-            ErrorCode.WSS_CONNECT_FAILED,
-            camera_id=",".join(sorted(camera_ids)),
-        )
+        self._clear_disconnect_alarms()
 
     # -- 帧源 stall / 恢复 --
 

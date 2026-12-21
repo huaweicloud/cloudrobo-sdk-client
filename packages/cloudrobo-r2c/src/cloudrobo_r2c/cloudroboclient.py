@@ -1,11 +1,9 @@
 from __future__ import annotations
 
 import os
-import getpass
 import argparse
 import logging
 import threading
-import time
 from dataclasses import replace
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -38,39 +36,6 @@ from cloudrobo_r2c.forwarder import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-def parse_log_level(value: str) -> str:
-    normalized = str(value).upper()
-    if normalized not in logging._nameToLevel:
-        raise argparse.ArgumentTypeError(
-            f"Invalid log level: {value}. Expected one of: "
-            "CRITICAL, ERROR, WARNING, INFO, DEBUG, NOTSET."
-        )
-    return normalized
-
-
-def resolve_password(
-    *,
-    direct_password: Optional[str],
-    password_env: Optional[str],
-    should_prompt: bool,
-) -> Optional[str]:
-    if direct_password:
-        return direct_password
-
-    if password_env:
-        value = os.environ.get(password_env)
-        if not value:
-            raise ValueError(
-                f"Environment variable {password_env!r} is not set or is empty"
-            )
-        return value
-
-    if should_prompt:
-        return getpass.getpass("Encrypted private key password: ")
-
-    return None
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:

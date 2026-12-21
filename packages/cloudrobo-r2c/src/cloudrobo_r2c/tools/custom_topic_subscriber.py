@@ -26,8 +26,6 @@
         --topic-proto cloudrobo_r2c.common.models:TeleopFrame --timeout 15
 """
 
-from __future__ import annotations
-
 import argparse
 import json
 import logging

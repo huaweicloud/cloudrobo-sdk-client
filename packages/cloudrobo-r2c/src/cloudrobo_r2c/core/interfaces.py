@@ -1,7 +1,5 @@
 """Abstract interfaces inspired by the r2c_v2 draft's boundary design."""
 
-from __future__ import annotations
-
 import logging
 from abc import ABC, abstractmethod
 from typing import (
@@ -146,7 +144,7 @@ class IModelTranslator(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def model_output_to_r2c(self, model_output_tensor: Any) -> Actions:
+    def model_output_to_r2c(self, model_output_tensor: Any) -> "Actions":
         raise NotImplementedError
 
 

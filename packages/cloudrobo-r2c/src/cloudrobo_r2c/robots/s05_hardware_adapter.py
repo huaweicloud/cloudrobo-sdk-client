@@ -9,7 +9,6 @@ CPS SDK 和 gripper_control 的文件路径通过配置中 ``sdk_paths`` 字段�
 
 from __future__ import annotations
 
-import importlib
 import importlib.util
 import logging
 import math
