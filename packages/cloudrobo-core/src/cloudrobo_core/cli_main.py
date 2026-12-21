@@ -150,7 +150,7 @@ def _handle_error(e: Exception) -> int:
     if isinstance(e, requests.ConnectionError):
         click.echo("错误: 网络连接失败，请检查网络或代理设置", err=True)
         click.echo("提示: 可设置环境变量 CLOUDROBO_HTTP_PROXY / CLOUDROBO_HTTPS_PROXY 配置代理", err=True)
-        click.echo("提示: 如遇 SSL 证书问题，可设置 CLOUDROBO_VERIFY_SSL=false（不推荐）或 CLOUDROBO_CA_BUNDLE=/path/to/ca.pem", err=True)
+        click.echo("提示: 如遇 SSL 证书问题，请核对服务域名和证书链。使用私有 CA 时可设置 CLOUDROBO_CA_BUNDLE=/path/to/ca.pem", err=True)
         click.echo("提示: 设置 CLOUDROBO_LOG_TRAFFIC=true 可记录 HTTP 请求详情", err=True)
         if verbose:
             click.echo(f"详情: {e}", err=True)

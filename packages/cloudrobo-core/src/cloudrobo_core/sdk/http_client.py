@@ -2,11 +2,9 @@ import json
 import logging
 import re
 import time
-import warnings
 from typing import Any, Dict, Iterator, List, Optional
 
 import requests
-from urllib3.exceptions import InsecureRequestWarning
 
 from .apig_sdk_auth import ApigSdkSigner
 from .auth import AuthManager
@@ -94,19 +92,6 @@ def _format_error_detail(err: Any, fallback: str) -> str:
     return "; ".join(parts)
 
 
-def _patch_ssl_context():
-    import ssl
-    _orig_load_default_certs = ssl.SSLContext.load_default_certs
-    def _safe_load_default_certs(self, purpose=ssl.Purpose.SERVER_AUTH):
-        try:
-            return _orig_load_default_certs(self, purpose)
-        except ssl.SSLError:
-            return None
-    ssl.SSLContext.load_default_certs = _safe_load_default_certs
-
-_patch_ssl_context()
-
-
 class HttpClient:
     def __init__(
         self,
@@ -165,7 +150,6 @@ class HttpClient:
             self._verify = ca_bundle
         elif self.config.verify_ssl is False:
             self._verify = False
-            warnings.filterwarnings("ignore", category=InsecureRequestWarning)
             logger.debug("SSL verification disabled for HttpClient instance")
         else:
             self._verify = True

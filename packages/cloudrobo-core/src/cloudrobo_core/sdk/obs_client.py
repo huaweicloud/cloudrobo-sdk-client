@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import time
+
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -56,12 +57,18 @@ class OBSClient:
         # Create OBS client instance
         try:
             options = {"timeout": timeout} if timeout is not None else {}
+            ca_bundle = self.config.ca_bundle
+            verify_ssl = bool(ca_bundle) or self.config.verify_ssl
             self.client = ObsClient(
                 access_key_id=self.access_key,
                 secret_access_key=self.secret_key,
                 server=self.endpoint,
+                ssl_verify=verify_ssl,
                 **options,
             )
+            # The OBS SDK's ssl_verify flag alone does not check the hostname.
+            if verify_ssl and self.client.context is not None:
+                self.client.context = ssl.create_default_context(cafile=ca_bundle or None)
             logger.info("OBS client initialized successfully")
         except Exception as e:
             logger.error("OBS client initialization failed: %s", exception_details(e, credential_values(self)))
