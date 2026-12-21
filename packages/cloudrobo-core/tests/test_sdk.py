@@ -62,3 +62,24 @@ class TestHttpClient:
             "POST", "http://example.com/x", json={"a": 1}, raw=True
         )
         assert result == b"x"
+
+    def test_handle_response_409_preserves_code_description_and_solution(self):
+        from cloudrobo_core.sdk.exceptions import ResourceConflictError
+
+        client = HttpClient.__new__(HttpClient)
+        resp = self._make_response(
+            409,
+            json_data={
+                "error_code": "CloudRobo.04011042",
+                "error_msg": "Robot SN SN-Z200-004 already issued.",
+                "error_description": "Duplicate issuance for robot SN",
+                "solution": "Reuse cached download or contact ops",
+            },
+        )
+        with pytest.raises(ResourceConflictError) as exc:
+            client._handle_response(resp)
+        msg = str(exc.value)
+        assert "CloudRobo.04011042" in msg
+        assert "Robot SN SN-Z200-004 already issued." in msg
+        assert "Duplicate issuance for robot SN" in msg
+        assert "Reuse cached download or contact ops" in msg

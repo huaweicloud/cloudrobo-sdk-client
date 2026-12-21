@@ -69,11 +69,29 @@ def _log_response(method: str, url: str, resp: requests.Response) -> None:
 
 
 def _format_error_detail(err: Any, fallback: str) -> str:
-    detail = err.error_msg or fallback
-    if err.error_context is not None:
-        context = json.dumps(err.error_context, ensure_ascii=False, default=str)
-        detail = f"{detail}; error_context: {context}" if detail else f"error_context: {context}"
-    return detail
+    parts = []
+    error_code = getattr(err, "error_code", "") or ""
+    error_msg = getattr(err, "error_msg", "") or ""
+    error_description = getattr(err, "error_description", "") or ""
+    solution = getattr(err, "solution", "") or ""
+    error_context = getattr(err, "error_context", None)
+
+    main_msg = error_msg or fallback
+    if error_code and main_msg and error_code not in main_msg:
+        parts.append(f"[{error_code}] {main_msg}")
+    elif main_msg:
+        parts.append(main_msg)
+    elif error_code:
+        parts.append(f"[{error_code}]")
+
+    if error_description and error_description != error_msg:
+        parts.append(f"description: {error_description}")
+    if solution:
+        parts.append(f"solution: {solution}")
+    if error_context is not None:
+        context = json.dumps(error_context, ensure_ascii=False, default=str)
+        parts.append(f"error_context: {context}")
+    return "; ".join(parts)
 
 
 def _patch_ssl_context():
@@ -401,10 +419,14 @@ class HttpClient:
         from cloudrobo_core.models import ErrorResponse
         try:
             data = resp.json()
+            if not isinstance(data, dict):
+                return ErrorResponse()
             return ErrorResponse(
-                error_code=data.get("error_code", ""),
-                error_msg=data.get("error_msg", ""),
+                error_code=str(data.get("error_code") or ""),
+                error_msg=str(data.get("error_msg") or ""),
                 error_context=data.get("error_context"),
+                error_description=str(data.get("error_description") or ""),
+                solution=str(data.get("solution") or ""),
             )
         except ValueError:
             return ErrorResponse()

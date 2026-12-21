@@ -1,6 +1,6 @@
 import logging
 import os
-from importlib.resources import files
+from importlib import resources as importlib_resources
 from pathlib import Path
 from typing import Any, Dict
 
@@ -23,10 +23,13 @@ _FIELDS_TO_CLEAR = [
 
 def _load_project_config() -> Dict[str, Any]:
     try:
-        config_file = files("cloudrobo_core").joinpath("config.yaml")
-        with open(str(config_file), "r", encoding="utf-8") as f:
+        if hasattr(importlib_resources, "files"):
+            config_file = importlib_resources.files("cloudrobo_core").joinpath("config.yaml")
+            with open(str(config_file), "r", encoding="utf-8") as f:
+                return yaml.safe_load(f) or {}
+        with importlib_resources.open_text("cloudrobo_core", "config.yaml", encoding="utf-8") as f:
             return yaml.safe_load(f) or {}
-    except (FileNotFoundError, yaml.YAMLError) as e:
+    except (FileNotFoundError, OSError, yaml.YAMLError) as e:
         logger.debug("Failed to load project config via importlib: %s", e)
     fallback = Path(__file__).resolve()
     for _ in range(6):

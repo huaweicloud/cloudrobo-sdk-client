@@ -202,7 +202,27 @@ cloudrobo.add_command(config)
 cloudrobo.add_command(skill)
 
 
+def _ensure_utf8_console() -> None:
+    """Configure UTF-8 console encoding on Windows to avoid GBK garbled Chinese output."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        if hasattr(sys.stdout, "isatty") and sys.stdout.isatty():
+            ctypes.windll.kernel32.SetConsoleOutputCP(65001)
+            ctypes.windll.kernel32.SetConsoleCP(65001)
+    except Exception:
+        pass
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def main():
+    _ensure_utf8_console()
     ensure_user_config()
     try:
         cloudrobo(obj={})

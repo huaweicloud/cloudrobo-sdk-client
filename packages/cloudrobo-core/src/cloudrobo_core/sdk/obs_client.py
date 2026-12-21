@@ -46,6 +46,8 @@ class OBSClient:
         self.secret_key = self.config.sk
         self.endpoint = self._resolve_endpoint()
         self.last_upload_error = None
+        self.last_download_error = None
+        self.last_list_error = None
 
         # Create OBS client instance
         try:
@@ -241,6 +243,7 @@ class OBSClient:
         Returns:
             Return True if download succeeds, otherwise False
         """
+        self.last_download_error = None
         if bucket_name is None:
             bucket_name = self.bucket_name
 
@@ -270,15 +273,17 @@ class OBSClient:
                 kwargs['progressCallback'] = progressCallback
             response = self.client.downloadFile(**kwargs)
 
-            if response.status == 200:
+            if response is not None and response.status == 200:
                 if progressCallback is None:
                     logger.info(f"File downloaded successfully: {obs_path} -> {local_path}")
                 return True
             else:
-                logger.error(f"File download failed, status code: {response.status}")
+                self.last_download_error = response_details(response, credential_values(self))
+                logger.error("File download failed: %s", self.last_download_error)
                 return False
         except Exception as e:
-            logger.error(f"File download exception: {e}")
+            self.last_download_error = exception_details(e, credential_values(self))
+            logger.error("File download exception: %s", self.last_download_error)
             return False
 
     def upload_folder(self, local_folder: str, obs_prefix: str, bucket_name: str = None,
@@ -530,6 +535,7 @@ class OBSClient:
         Returns:
             Object list
         """
+        self.last_list_error = None
         if bucket_name is None:
             bucket_name = self.bucket_name
 
@@ -552,12 +558,15 @@ class OBSClient:
 
                 response = self.client.listObjects(**list_kwargs)
 
-                if response.status != 200:
-                    logger.error(f"Listing objects failed, status code: {response.status}")
+                if response is None or response.status != 200:
+                    self.last_list_error = response_details(response, credential_values(self))
+                    logger.error("Listing objects failed: %s", self.last_list_error)
                     return []
 
-                if response.body.contents:
-                    for obj in response.body.contents:
+                body = getattr(response, 'body', None)
+                contents = getattr(body, 'contents', None) if body is not None else None
+                if contents:
+                    for obj in contents:
                         objects.append({
                             'key': obj.key,
                             'size': obj.size,
@@ -565,14 +574,25 @@ class OBSClient:
                             'etag': obj.etag
                         })
 
-                if getattr(response, 'isTruncated', False) and getattr(response, 'nextMarker', None):
-                    marker = response.nextMarker
+                is_truncated = (
+                    getattr(body, 'is_truncated', None)
+                    or getattr(body, 'isTruncated', None)
+                    or getattr(response, 'isTruncated', False)
+                )
+                next_marker = (
+                    getattr(body, 'next_marker', None)
+                    or getattr(body, 'nextMarker', None)
+                    or getattr(response, 'nextMarker', None)
+                )
+                if is_truncated and next_marker:
+                    marker = next_marker
                 else:
                     break
 
             return objects
         except Exception as e:
-            logger.error(f"Listing objects exception: {e}")
+            self.last_list_error = exception_details(e, credential_values(self))
+            logger.error("Listing objects exception: %s", self.last_list_error)
             return []
 
     def head_object(self, obs_path: str, bucket_name: str = None) -> Optional[Dict[str, Any]]:
