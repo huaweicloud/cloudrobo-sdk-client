@@ -46,6 +46,7 @@ dependencies = [
     "hw-cloudrobo-robot==0.1.0",
     "hw-cloudrobo-r2c==0.1.0",
     "hw-cloudrobo-ingestion==0.1.0",
+    "hw-cloudrobo-model==0.1.0",
 ]
 
 [project.urls]
