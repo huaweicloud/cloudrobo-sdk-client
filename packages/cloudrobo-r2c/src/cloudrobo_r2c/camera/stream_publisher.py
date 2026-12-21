@@ -2,10 +2,12 @@
 
 基于 livekit-rtc Python SDK：连接 LiveKit Room（1 个 wss 连接），逐路
 发布相机 VideoSource/LocalVideoTrack，管理 Track 生命周期与 Room 事件
-回调（断连/重连/被服务端踢除）。
+回调（断连/重连/被服务端移除）。
 
-被服务端踢除（码率超限等）时通过 ``on_kicked`` 回调通知上层（CameraManager）
-做交叉验证上报（event + alarm）。
+房间断开时把 LiveKit 提供的真实 ``DisconnectReason`` 名称传给上层
+（CameraManager），由上层按原因上报对应告警。LiveKit 的
+``PARTICIPANT_REMOVED`` 仅表示服务端调用了 RemoveParticipant，并不等价于
+码率超限；不能据此推断 ``BITRATE_EXCEEDED``。
 """
 
 from __future__ import annotations
@@ -104,13 +106,37 @@ def endpoint_key(url: str) -> str:
         return url
 
 
+def disconnect_reason_name(reason) -> str:
+    """把 LiveKit ``DisconnectReason`` 枚举值规范化为协议名称。
+
+    livekit-rtc 的 ``disconnected`` 事件只提供枚举值，不携带额外文字原因。
+    字符串输入原样标准化，便于上层或未来协议扩展显式传入
+    ``BITRATE_EXCEEDED`` 等真实原因。
+    """
+    if isinstance(reason, str):
+        reason = reason.strip()
+        if reason.startswith("DisconnectReason."):
+            reason = reason.split(".", 1)[1]
+        return reason.upper() if reason else "UNKNOWN_REASON"
+    if reason is None:
+        return "UNKNOWN_REASON"
+    if DisconnectReason is not None:
+        try:
+            return str(DisconnectReason.Name(reason))
+        except Exception:
+            pass
+    return str(reason)
+
+
 class StreamPublisher:
     """LiveKit WebRTC 推流管理器。
 
     Args:
         max_framerate: TrackPublishOptions 最大帧率。
         max_bitrate: TrackPublishOptions 最大码率（配合 SFU max_bitrate REMB）。
-        on_kicked: 被服务端踢除回调（参数: camera_ids 列表）。
+        on_kicked: 被服务端移除回调（参数: camera_ids 列表、原因名称）。
+        on_disconnected: 其它断连回调（参数: camera_ids 列表、原因名称）。
+        on_reconnected: 重连成功回调（参数: camera_ids 列表）。
     """
 
     def __init__(
@@ -277,7 +303,7 @@ class StreamPublisher:
     def reset_local_tracks(self, camera_ids: List[str]) -> None:
         """清理指定相机的本地 track/source/publication 记录（不操作 Room）。
 
-        用于被服务端踢除后清理残留发布记录（Room 已被服务端移除，无需
+        用于被服务端移除后清理残留发布记录（Room 已被服务端移除，无需
         再向 SDK 发起 unpublish）；仅从本地字典移除，避免后续复用失效资源。
         """
         for cid in camera_ids:
@@ -370,27 +396,26 @@ class StreamPublisher:
             return
         self._connected = False
         self._cancel_ice_poll()
-        reason_name = "unknown"
-        if DisconnectReason is not None:
-            try:
-                reason_name = DisconnectReason.Name(reason)
-            except Exception:
-                reason_name = str(reason)
+        reason_name = disconnect_reason_name(reason)
         logger.warning("LiveKit Room disconnected, reason=%s", reason_name)
 
-        # 被服务端踢除（码率超限等）→ 通知上层做交叉验证上报
-        if reason == DisconnectReason.PARTICIPANT_REMOVED:
+        # PARTICIPANT_REMOVED 是服务端主动移除（RemoveParticipant），不自动
+        # 重连；具体告警类型由上层按真实原因区分，不能固定为码率超限。
+        if reason_name == "PARTICIPANT_REMOVED":
             camera_ids = list(self._sources.keys())
             logger.warning(
-                "Removed by LiveKit server (PARTICIPANT_REMOVED), "
-                "cameras=%s",
+                "Removed by LiveKit server (PARTICIPANT_REMOVED), cameras=%s",
                 camera_ids,
             )
             if self._on_kicked is not None:
-                self._on_kicked(camera_ids)
+                self._on_kicked(camera_ids, reason_name)
         elif self._on_disconnected_cb is not None:
-            # 非踢除断连（网络故障等）→ 通知上层激活 wss 断连告警
-            self._on_disconnected_cb(list(self._sources.keys()))
+            # 其它断连（网络故障、服务端关闭等）同样携带真实原因，由上层
+            # 决定告警类型及是否进入自愈。
+            self._on_disconnected_cb(
+                list(self._sources.keys()),
+                reason_name,
+            )
 
     def _on_reconnecting(self) -> None:
         logger.info("LiveKit Room reconnecting...")

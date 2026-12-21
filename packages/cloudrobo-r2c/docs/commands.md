@@ -133,7 +133,9 @@ camera_streaming:
 - **短时断连**：先由 LiveKit 内建重连处理（复用建连时的 URL）；成功则自动重发布 Track 并清除告警。
 - **永久断连**（内建重连最终失败）：宽限期后进入应用层自愈——先用缓存中的最新凭据重连；失败则通过 `device/token_renew_request` 请求续签，等待 `RTC_TOKEN_RENEW` 返回轮换后的 `url`+`token` 并立即重试；按指数退避持续尝试，直至成功 / `CAMERA_STOP` / 新的 `CAMERA_START` / 清理。
 - 推流健康期间收到的新 URL 只更新缓存，不中断当前连接；下次重连时使用最新 URL。
-- 被服务端踢除（`PARTICIPANT_REMOVED`，如码率超限）**不会**自动重连，等待服务端重新下发 `CAMERA_START`。
+- LiveKit `disconnected` 事件只提供 `DisconnectReason` 枚举。SDK 按真实原因上报同名告警（如 `DUPLICATE_IDENTITY`、`SERVER_SHUTDOWN`、`PARTICIPANT_REMOVED`、`ROOM_DELETED`、`CONNECTION_TIMEOUT`、`MEDIA_FAILURE`）；未知原因回退为 `WSS_CONNECT_FAILED`。
+- `PARTICIPANT_REMOVED` 仅表示服务端调用了 RemoveParticipant，不等价于码率超限，因此上报 `PARTICIPANT_REMOVED` 告警；只有上游明确提供 `BITRATE_EXCEEDED` 真实原因时才上报码率超限。
+- 被服务端移除（`PARTICIPANT_REMOVED`）**不会**自动重连，等待服务端重新下发 `CAMERA_START`。
 
 ### 数据面转发（`--forwarder-config`）
 
