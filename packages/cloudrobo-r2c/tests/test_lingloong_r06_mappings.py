@@ -2,7 +2,8 @@
 
 - Observations and the model reply keep grippers in 0..1 (the running r06
   service validates state grippers in 0..1 and already returns 0..1 actions);
-  the robot binarises at 0.5 before dispatch.
+  the robot binarises at the configured threshold (0.6, field-tuned) before
+  dispatch.
 - Observations carry the three-camera intrinsics as separate extension
   sub-items (``intrinsics_<cam>_<field>``: numeric arrays and strings) and the
   cloud config assembles them into the request ``calibrations``.
@@ -221,12 +222,15 @@ def test_missing_intrinsics_subitem_is_reported():
 
 @pytest.mark.parametrize(
     ("value", "expected"),
-    [(0.0, 0.0), (0.4, 0.0), (0.5, 1.0), (0.6, 1.0), (1.0, 1.0)],
+    [(0.0, 0.0), (0.4, 0.0), (0.5, 0.0), (0.6, 1.0), (0.75, 1.0), (1.0, 1.0)],
 )
-def test_robot_side_binarises_grippers_at_half(value, expected):
-    """The model reply is already 0..1; the robot binarises at 0.5 before dispatch."""
+def test_robot_side_binarises_grippers_at_configured_threshold(value, expected):
+    """The model reply is already 0..1; the robot binarises at the configured threshold."""
     result = _translator().model_output_to_r2c(_reply([value], [value]))
     robot_cfg = yaml.safe_load(ROBOT_CONFIG.read_text(encoding="utf-8"))
+    for mapping in robot_cfg["r2c_to_device"]["mappings"]:
+        if mapping["target"] in ("left_gripper", "right_gripper"):
+            assert mapping["transforms"][0]["threshold_binary"]["threshold"] == pytest.approx(0.6)
     device = ConfigurableDeviceTranslator(robot_cfg)
     step = {
         "joint_states": {
