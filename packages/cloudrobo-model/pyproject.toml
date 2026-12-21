@@ -37,5 +37,8 @@ dev = [
     "pytest>=7.0",
 ]
 
+[project.entry-points."cloudrobo.groups"]
+model-package = "cloudrobo_model.cloud.cli:model_package"
+
 [tool.setuptools.packages.find]
 where = ["src"]
