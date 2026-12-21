@@ -1,12 +1,16 @@
+import json
+import logging
 import os
 import time
-import logging
-import json
 from pathlib import Path
 from typing import Any, Dict, Optional
+
 from rich.progress import (
-    Progress, BarColumn, TextColumn, TaskProgressColumn,
-    TimeRemainingColumn
+    BarColumn,
+    Progress,
+    TaskProgressColumn,
+    TextColumn,
+    TimeRemainingColumn,
 )
 
 try:

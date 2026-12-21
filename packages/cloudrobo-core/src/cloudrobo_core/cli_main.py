@@ -9,21 +9,20 @@ from importlib.metadata import version as get_pkg_version
 import click
 import requests
 
-from cloudrobo_core.plugins import PluginGroup
+from cloudrobo_core.cli.config_cmd import config
 from cloudrobo_core.cli.config_utils import ensure_user_config
 from cloudrobo_core.cli.self_cmd import self
-from cloudrobo_core.cli.config_cmd import config
 from cloudrobo_core.cli.skill_cmd import skill
+from cloudrobo_core.plugins import PluginGroup
 from cloudrobo_core.sdk.exceptions import (
     AuthenticationError,
+    BadParameterError,
     CloudRoboError,
     RateLimitError,
     ResourceConflictError,
     ResourceNotFoundError,
-    BadParameterError,
     ServiceError,
 )
-
 
 logger = logging.getLogger("cloudrobo")
 
@@ -52,8 +51,9 @@ def _is_verbose() -> bool:
         if parsed is not None:
             return parsed
     try:
-        from cloudrobo_core.cli.config_utils import USER_CONFIG_PATH
         import yaml
+
+        from cloudrobo_core.cli.config_utils import USER_CONFIG_PATH
         if USER_CONFIG_PATH.exists():
             with open(USER_CONFIG_PATH, "r", encoding="utf-8") as f:
                 user_data = yaml.safe_load(f) or {}
@@ -129,7 +129,7 @@ def _handle_error(e: Exception) -> int:
         return 1
 
     if isinstance(e, RateLimitError):
-        click.echo(f"错误: 请求过于频繁，请稍后重试", err=True)
+        click.echo("错误: 请求过于频繁，请稍后重试", err=True)
         if verbose:
             click.echo(f"详情: {e}", err=True)
             traceback.print_exc()
