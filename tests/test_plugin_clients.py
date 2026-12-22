@@ -94,11 +94,19 @@ class TestDatasetClient:
 class TestTrainClient:
     def setup_method(self):
         self.mock_http = _make_mock_client()
+        self.mock_http.config.workspace_id = "ws-test"
         self.client = TrainClient(self.mock_http)
 
     def test_create_train_task(self):
         self.mock_http.post.return_value = {"id": "train1"}
-        result = self.client.create_train_task({"name": "finetune-job"})
+        result = self.client.create_train_task(
+            {
+                "name": "finetune-job",
+                "algorithm": {"algorithm_asset_id": "a1"},
+                "spec": "Ascend: 1 * SNT9B2",
+                "train_mode": "MODEL_TUNING",
+            }
+        )
         assert result["id"] == "train1"
 
     def test_stop_train_task(self):
@@ -108,8 +116,33 @@ class TestTrainClient:
 
     def test_save_draft(self):
         self.mock_http.post.return_value = {"id": "draft1"}
-        result = self.client.save_draft({"name": "my-draft"})
+        result = self.client.save_draft(
+            {
+                "name": "my-draft",
+                "algorithm": {"algorithm_asset_id": "a1"},
+                "spec": "Ascend: 1 * SNT9B2",
+                "train_mode": "MODEL_TUNING",
+            }
+        )
         assert result["id"] == "draft1"
+
+    def test_restart_train_task_with_flat_detail(self):
+        self.mock_http.get.return_value = {
+            "task_id": "train1",
+            "name": "finetune-job",
+            "algorithm": {"algorithm_asset_id": "a1"},
+            "spec": "Ascend: 1 * SNT9B2",
+            "train_mode": "MODEL_TUNING",
+            "status": "DRAFT",
+        }
+        self.mock_http.post.return_value = {"task_id": "train2"}
+        result = self.client.restart_train_task("train1")
+        assert result["task_id"] == "train2"
+        posted = self.mock_http.post.call_args.kwargs["json"]
+        assert posted["name"] == "finetune-job"
+        assert posted["workspace_id"] == "ws-test"
+
+
 class TestRobotClient:
     def setup_method(self):
         self.mock_http = _make_mock_client()
