@@ -220,7 +220,7 @@ eval_events = client.get_eval_task_events(task_id)
 client.update_task(task_id, {"description": "updated"})
 
 # 批量删除任务
-client.delete_tasks(["id1", "id2"])
+client.delete_tasks(["id1", "id2"], workspace_id="<workspace-id>")
 
 # 查看帧数据（支持分页：max_keys 每页数量，next_marker 为翻页标志）
 frames = client.get_task_frames(task_id, prefix="proc-task/", max_keys=50)
