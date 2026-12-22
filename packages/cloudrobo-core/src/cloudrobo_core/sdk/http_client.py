@@ -70,6 +70,9 @@ def _log_response(method: str, url: str, resp: requests.Response) -> None:
 
 def _format_error_detail(err: Any, fallback: str) -> str:
     detail = err.error_msg or fallback
+    error_code = getattr(err, "error_code", "")
+    if error_code:
+        detail = f"[{error_code}] {detail}" if detail else f"[{error_code}]"
     if err.error_context is not None:
         context = json.dumps(err.error_context, ensure_ascii=False, default=str)
         detail = f"{detail}; error_context: {context}" if detail else f"error_context: {context}"

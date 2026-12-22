@@ -15,11 +15,42 @@ cloudrobo train create-task --config-file train-config.json
   "name": "my-finetune",
   "train_mode": "MODEL_TUNING",
   "train_method": "LORA",
-  "input_models": [{"model_asset_id": "a9b0c1d2-e3f4-5678-abcd-789012345678"}],
+  "algorithm": {
+    "algorithm_asset_id": "c1d2e3f4-a5b6-7890-cdef-901234567890",
+    "algorithm_version_id": "v0.0.1"
+  },
+  "input_models": [
+    {
+      "model_asset_id": "a9b0c1d2-e3f4-5678-abcd-789012345678",
+      "model_name": "my-base-model",
+      "version_id": "b1c2d3e4-f5a6-7890-bcde-012345678901",
+      "version_name": "v0.0.1"
+    }
+  ],
   "datasets": [{"dataset_asset_id": "b0c1d2e3-f4a5-6789-bcde-890123456789"}],
+  "inputs": [
+    {
+      "source_type": "SFS_TURBO",
+      "cache_id": "cache-123",
+      "name": "turbo-mount",
+      "local_dir": "/mnt/turbo",
+      "access_method": "RW"
+    }
+  ],
+  "output_models": [
+    {
+      "save_mode": "NEW_MODEL",
+      "model_name": "my-finetune-output",
+      "version_name": "v0.0.1"
+    }
+  ],
+  "checkpoint_max_keep": 10,
+  "output_retention_days": 14,
   "spec": "Ascend: 1 * SNT9B2 | 24 vCPUs | 192 GiB"
 }
 ```
+
+> `source_type=SFS_TURBO` 时 `cache_id` 与 `sfs_relative_path` 二选一；`inputs` 的其余字段（如 `asset_id`、`url_path`、`local_dir`、`access_method`）会整体透传给服务端。`checkpoint_max_keep` 取值 1-50，`output_retention_days` 取值 1-9999。
 
 ### 创建仿真强化学习任务
 
@@ -63,18 +94,24 @@ cloudrobo train stop-task --sim-rl --task-id b8c9d0e1-f2a3-4567-bcde-67890123456
 ### 重启/续训任务
 
 ```bash
-# 使用原配置重启
+# 仅 DRAFT 草稿可提交（语义=编辑草稿并提交）；非 DRAFT 会报错
 cloudrobo train restart-task --task-id b8c9d0e1-f2a3-4567-bcde-678901234567
 
-# 重启并修改配置（非草稿状态不能修改 name/train_mode/train_method）
+# 修改配置后提交草稿（草稿状态不能修改 name）
 cloudrobo train restart-task --task-id b8c9d0e1-f2a3-4567-bcde-678901234567 \
   --config '{"description":"updated","spec":"Ascend: 2 * SNT9B2 | 48 vCPUs | 384 GiB"}'
 
-# 使用配置文件修改后重启
+# 使用配置文件修改后提交草稿
 cloudrobo train restart-task --task-id b8c9d0e1-f2a3-4567-bcde-678901234567 \
   --config-file restart-config.json
 
+# 续训（算法支持续训时；空 body 兼容旧行为）
 cloudrobo train resume-task --task-id b8c9d0e1-f2a3-4567-bcde-678901234567
+
+# 指定 checkpoint 目录与输出发布方式
+cloudrobo train resume-task --task-id b8c9d0e1-f2a3-4567-bcde-678901234567 \
+  --resume-ckpt-dir checkpoint_1000 \
+  --output-model '{"save_mode":"NEW_MODEL","model_name":"out1","version_name":"v0.0.2"}'
 ```
 
 `restart-config.json` 示例：
@@ -105,8 +142,23 @@ cloudrobo train delete-tasks --sim-rl --task-id b8c9d0e1-f2a3-4567-bcde-67890123
 ### 保存草稿
 
 ```bash
-cloudrobo train save-draft --config '{"name":"my-draft","method":"lora"}'
+cloudrobo train save-draft --config '{"name":"my-draft","train_mode":"MODEL_TUNING","algorithm":{"algorithm_asset_id":"<algorithm-asset-id>"},"spec":"Ascend: 1 * SNT9B2"}'
 cloudrobo train save-draft --sim-rl --config '{"name":"sim-draft"}'
+```
+
+### 查看 checkpoint / 注册产物
+
+```bash
+# 仅普通训练任务；status 仅 UNREGISTERED/PROCESSING/SUCCESS/FAILED
+cloudrobo train list-checkpoints --task-id <task-id> --order DESC --status SUCCESS
+
+# 注册 checkpoint（save_mode 缺省 NEW_VERSION；可选 NEW_MODEL/NEW_VERSION）
+cloudrobo train register-checkpoint --task-id <task-id> --checkpoint-name checkpoint_1000 \
+  --save-mode NEW_VERSION --version-name 0.0.2
+
+# 注册训练产物（仅终态任务；支持 --sim-rl）
+cloudrobo train register-output --task-id <task-id> --save-mode NEW_MODEL --model-name my-output
+cloudrobo train register-output --sim-rl --task-id <sim-task-id> --save-mode NEW_MODEL --model-name my-sim-output
 ```
 
 ### 查看训练阶段
@@ -156,19 +208,33 @@ config = Config()
 http = HttpClient(config)
 client = TrainClient(http)
 
-task = client.create_train_task({
-    "name": "my-finetune",
-    "base_model_asset_id": "a9b0c1d2-e3f4-5678-abcd-789012345678",
-    "dataset_asset_id": "b0c1d2e3-f4a5-6789-bcde-890123456789",
-    "method": "lora",
-    "spec": {"gpu": "A100"}
-})
+task = client.create_train_task(
+    {
+        "name": "my-finetune",
+        "train_mode": "MODEL_TUNING",
+        "algorithm": {"algorithm_asset_id": "c1d2e3f4-a5b6-7890-cdef-901234567890"},
+        "input_models": [
+            {
+                "model_asset_id": "a9b0c1d2-e3f4-5678-abcd-789012345678",
+                "model_name": "my-base-model",
+                "version_id": "b1c2d3e4-f5a6-7890-bcde-012345678901",
+                "version_name": "v0.0.1",
+            }
+        ],
+        "datasets": [{"dataset_asset_id": "b0c1d2e3-f4a5-6789-bcde-890123456789"}],
+        "output_models": [{"save_mode": "NEW_MODEL", "model_name": "my-finetune-output"}],
+        "spec": "Ascend: 1 * SNT9B2 | 24 vCPUs | 192 GiB",
+    }
+)
 print(f"Training started: {task['task_id']}")
 
+# 终态包含 FINISHED/STOPPED/FAILED/RUN_FAILED/ABNORMAL/DELETED 等
+TERMINAL_STATES = {"FINISHED", "STOPPED", "FAILED", "RUN_FAILED", "ABNORMAL", "DELETED"}
 while True:
-    status = client.show_train_task(task["task_id"])
-    print(f"Status: {status.get('status')}")
-    if status.get("status") in ["completed", "failed"]:
+    detail = client.show_train_task(task["task_id"])
+    state = detail.get("status")
+    print(f"Status: {state}")
+    if state in TERMINAL_STATES:
         break
     time.sleep(30)
 ```
@@ -180,9 +246,10 @@ tasks = client.list_train_tasks(status="RUNNING")
 
 client.stop_train_task("b8c9d0e1-f2a3-4567-bcde-678901234567")
 
+# 仅 DRAFT 草稿可提交
 client.restart_train_task("b8c9d0e1-f2a3-4567-bcde-678901234567")
 
-# 重启并修改配置
+# 提交草稿并修改配置
 client.restart_train_task(
     "b8c9d0e1-f2a3-4567-bcde-678901234567",
     req={"description": "updated", "spec": "Ascend: 2 * SNT9B2"},
@@ -190,7 +257,13 @@ client.restart_train_task(
 
 client.batch_delete_train_tasks(["b8c9d0e1-f2a3-4567-bcde-678901234567", "d0e1f2a3-b4c5-6789-defa-890123456789"])
 
+# 续训：空 body（旧行为）或提供 checkpoint / output_model
 client.resume_train_task("b8c9d0e1-f2a3-4567-bcde-678901234567")
+client.resume_train_task(
+    "b8c9d0e1-f2a3-4567-bcde-678901234567",
+    resume_ckpt_dir="checkpoint_1000",
+    output_model={"save_mode": "NEW_MODEL", "model_name": "out1"},
+)
 
 client.count_train_tasks_by_status("<workspace-id>")
 ```
@@ -198,7 +271,14 @@ client.count_train_tasks_by_status("<workspace-id>")
 ### 草稿和监控
 
 ```python
-draft = client.save_draft({"name": "my-draft", "method": "lora"})
+draft = client.save_draft(
+    {
+        "name": "my-draft",
+        "train_mode": "MODEL_TUNING",
+        "algorithm": {"algorithm_asset_id": "<algorithm-asset-id>"},
+        "spec": "Ascend: 1 * SNT9B2",
+    }
+)
 
 stages = client.list_train_stages("b8c9d0e1-f2a3-4567-bcde-678901234567")
 
@@ -230,16 +310,58 @@ signed = client.get_log_signed_url(
 client.update_train_task("b8c9d0e1-f2a3-4567-bcde-678901234567", {"description": "updated"})
 ```
 
+### checkpoint 与产物注册
+
+```python
+# 仅普通训练任务
+checkpoints = client.list_train_checkpoints(
+    "b8c9d0e1-f2a3-4567-bcde-678901234567",
+    status="SUCCESS",
+    order="DESC",
+    limit=10,
+)
+client.register_train_checkpoint(
+    "b8c9d0e1-f2a3-4567-bcde-678901234567",
+    {
+        "checkpoint_name": "checkpoint_1000",
+        "save_mode": "NEW_VERSION",
+        "model_asset_id": "<model-asset-id>",
+        "model_type": "vla",
+        "version_name": "0.0.2",
+    },
+)
+
+# 仅终态任务可注册产物；异步完成后通过 show_train_task 查看
+# output_models[0].output_register_status（UNREGISTERED/PROCESSING/SUCCESS/FAILED）
+client.register_train_output(
+    "b8c9d0e1-f2a3-4567-bcde-678901234567",
+    {"save_mode": "NEW_MODEL", "model_name": "my-output-model"},
+)
+```
+
 ### 仿真强化学习任务
 
 ```python
-sim_task = client.create_sim_rl_task({"name": "sim-job"})
+sim_task = client.create_sim_rl_task(
+    {
+        "name": "sim-job",
+        "config_mode": "SIMPLE",
+        "spec": "Ascend: 1 * SNT9B2",
+        "input_models": [{"model_asset_id": "<model-asset-id>"}],
+        "output_models": [{"save_mode": "NEW_MODEL", "model_name": "sim-output"}],
+    }
+)
 
+# SimRL 查询：run_id 须为 1-21 位数字；execution_id 须为 UUID
 client.list_sim_rl_tasks(status="RUNNING")
 client.show_sim_rl_task(sim_task["task_id"])
 client.stop_sim_rl_task(sim_task["task_id"])
 client.copy_sim_rl_task(sim_task["task_id"])
 client.delete_sim_rl_task(sim_task["task_id"])
+client.register_sim_rl_train_output(
+    sim_task["task_id"],
+    {"save_mode": "NEW_MODEL", "model_name": "my-sim-output-model"},
+)
 
 client.count_sim_rl_tasks_by_status("<workspace-id>")
 ```

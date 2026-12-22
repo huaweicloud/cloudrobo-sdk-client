@@ -2,8 +2,8 @@ import functools
 import json
 
 import click
-
 from cloudrobo_core.cli.cli_utils import get_client, out
+
 from .client import TrainClient
 
 
@@ -15,7 +15,9 @@ def train():
 
 _SIMRL_FLAG = click.option("--sim-rl", is_flag=True, help="操作仿真强化学习任务而非普通训练任务")
 _VERBOSE_FLAG = click.option("--verbose", "-v", is_flag=True, help="展示提交内容详情")
-_WORKSPACE_ID_FLAG = click.option("--workspace-id", default=None, help="工作空间ID，不提供则使用默认配置")
+_WORKSPACE_ID_FLAG = click.option(
+    "--workspace-id", default=None, help="工作空间ID，不提供则使用默认配置"
+)
 
 
 def _show_submit_details(req, task_type="训练任务"):
@@ -46,8 +48,12 @@ def _load_config(task_config, config_file):
 
 
 _CONFIG_FLAG = click.option("--config", "task_config", default=None, help="任务配置(JSON字符串)")
-_CONFIG_FILE_FLAG = click.option("--config-file", default=None, type=click.Path(),
-                                 help="任务配置文件路径（与 --config 二选一，PowerShell 推荐）")
+_CONFIG_FILE_FLAG = click.option(
+    "--config-file",
+    default=None,
+    type=click.Path(),
+    help="任务配置文件路径（与 --config 二选一，PowerShell 推荐）",
+)
 
 
 def _build_params(**kwargs):
@@ -64,59 +70,16 @@ def _build_params(**kwargs):
     return result
 
 
-def _increment_version(version_name):
-    """递增版本号，如 v0.0.33 → v0.0.34"""
-    import re
-    m = re.match(r"^(v?)(\d+)\.(\d+)\.(\d+)$", version_name)
-    if not m:
-        return version_name + ".1"
-    prefix, major, minor, patch = m.groups()
-    return f"{prefix}{major}.{minor}.{int(patch) + 1}"
-
-
-def _handle_output_models_for_restart(task_detail, user_config):
-    """重训时处理 output_models：换基模型时自动将 NEW_MODEL 转为 NEW_VERSION"""
-    original_output = task_detail.get("output_models", [])
-    if not original_output:
-        return
-    if "output_models" in user_config:
-        user_output = user_config["output_models"]
-        if isinstance(user_output, list) and user_output:
-            if any("model_asset_id" not in om for om in user_output):
-                return
-        effective = user_output
-    else:
-        effective = original_output
-    if not isinstance(effective, list):
-        return
-    converted = False
-    for om in effective:
-        if not isinstance(om, dict):
-            continue
-        save_mode = om.get("save_mode")
-        if save_mode == "NEW_MODEL":
-            om["save_mode"] = "NEW_VERSION"
-            om.pop("version_id", None)
-            if om.get("version_name"):
-                om["version_name"] = _increment_version(om["version_name"])
-            converted = True
-        elif save_mode == "NEW_VERSION":
-            om.pop("version_id", None)
-            if om.get("version_name"):
-                om["version_name"] = _increment_version(om["version_name"])
-            converted = True
-    if converted and "output_models" not in user_config:
-        user_config["output_models"] = effective
-
-
 def _catch_sdk_errors(fn):
     """捕获 SDK 层 ValueError 并转为 click.UsageError"""
+
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         try:
             return fn(*args, **kwargs)
         except ValueError as e:
             raise click.UsageError(str(e))
+
     return wrapper
 
 
@@ -134,7 +97,9 @@ _STATUS_ZH = {
     "CREATE_FAILED": ("创建失败", "red"),
     "RUN_FAILED": ("运行失败", "red"),
     "STOP_FAILED": ("停止失败", "red"),
+    "SUBMIT_FAILED": ("提交失败", "red"),
     "DELETE_FAILED": ("删除失败", "red"),
+    "DELETED": ("已删除", "dim"),
     "NOT_EXIST": ("不存在", "dim"),
     "UNKNOWN": ("未知", "dim"),
 }
@@ -142,19 +107,22 @@ _STATUS_ZH = {
 
 def _fmt_status(status):
     from rich.text import Text
+
     label, color = _STATUS_ZH.get(status, (status, "white"))
     return Text(label, style=color)
 
 
 def _fmt_spec(spec):
     import re
+
     if not spec:
         return "-"
     return re.sub(r"^(?:Ascend|ASCEND):\s*", "", spec)
 
 
 def _fmt_time_ms(ts_ms):
-    from datetime import datetime, timezone, timedelta
+    from datetime import datetime, timedelta, timezone
+
     if not ts_ms:
         return "-"
     tz = timezone(timedelta(hours=8))
@@ -212,10 +180,10 @@ def _render_task_table(payload, sim_rl=False):
             table.add_row(name_id, status, source_model, spec, user, ctime)
         else:
             mode = t.get("train_mode")
-            if mode == "TRAIN_FROM_SCRATCH":
-                mode_zh = "无基模型训练"
-            elif mode == "MODEL_TUNING":
-                mode_zh = "模型调优"
+            if mode == "MODEL_TUNING":
+                mode_zh = "快速训练"
+            elif mode == "CUSTOM_TRAINING":
+                mode_zh = "自定义训练"
             else:
                 mode_zh = mode or "-"
             rec = t.get("record_num")
@@ -230,7 +198,12 @@ def _render_task_table(payload, sim_rl=False):
 
 @train.command("list-tasks")
 @click.option("--workspace-id", default=None, help="工作空间ID")
-@click.option("--train-mode", "train_mode", multiple=True, help="训练模式（可重复）：TRAIN_FROM_SCRATCH/MODEL_TUNING")
+@click.option(
+    "--train-mode",
+    "train_mode",
+    multiple=True,
+    help="训练模式（可重复）：MODEL_TUNING/CUSTOM_TRAINING",
+)
 @click.option("--status", multiple=True, help="任务状态过滤（可重复）")
 @click.option("--offset", type=int, default=None, help="分页偏移量")
 @click.option("--limit", type=int, default=None, help="每页数量")
@@ -252,9 +225,30 @@ def _render_task_table(payload, sim_rl=False):
 @_SIMRL_FLAG
 @_catch_sdk_errors
 @click.pass_context
-def list_tasks(ctx, workspace_id, train_mode, status, offset, limit, order, name, group_id,
-               user_name, run_id, execution_id, include_archived, include_history,
-               only_total, exact_name, order_time, order_by, display_type, type_, as_json, sim_rl):
+def list_tasks(
+    ctx,
+    workspace_id,
+    train_mode,
+    status,
+    offset,
+    limit,
+    order,
+    name,
+    group_id,
+    user_name,
+    run_id,
+    execution_id,
+    include_archived,
+    include_history,
+    only_total,
+    exact_name,
+    order_time,
+    order_by,
+    display_type,
+    type_,
+    as_json,
+    sim_rl,
+):
     """列出训练任务"""
     client = get_client(ctx, TrainClient)
     params = _build_params(
@@ -283,6 +277,7 @@ def list_tasks(ctx, workspace_id, train_mode, status, offset, limit, order, name
         out(result)
     else:
         _render_task_table(result, sim_rl=sim_rl)
+
 
 @train.command("create-task")
 @_CONFIG_FLAG
@@ -400,36 +395,36 @@ def restart_task(ctx, task_id, task_config, config_file, sim_rl, verbose, worksp
         status = task_detail.get("status")
         if status != "DRAFT":
             raise click.UsageError(
-                f"仿真强化学习任务只能在草稿状态时重启，当前状态: {status}"
+                f"仿真强化学习任务仅 DRAFT 状态可重启（语义为编辑草稿并提交），当前状态: {status}。"
+                "算法支持续训时请使用 resume-task；否则请新建任务"
+                "（仿真强化学习也可使用 clone-task 复制配置）。"
             )
         result = client.restart_sim_rl_task(
-            task_id, req=user_config if user_config else None, workspace_id=workspace_id, task_detail=task_detail
+            task_id,
+            req=user_config if user_config else None,
+            workspace_id=workspace_id,
+            task_detail=task_detail,
         )
         if verbose and user_config:
             _show_submit_details(user_config, "重训配置修改")
     else:
         task_detail = client.show_train_task(task_id)
         status = task_detail.get("status")
-        allowed = {"DRAFT", "FAILED", "STOPPED", "FINISHED", "CREATE_FAILED"}
-        if status not in allowed:
+        if status != "DRAFT":
             raise click.UsageError(
-                f"训练任务只能在失败、已停止、已完成或草稿状态时重启，当前状态: {status}"
+                f"训练任务仅 DRAFT 状态可重启（语义为编辑草稿并提交），当前状态: {status}。"
+                "如需继续训练，请使用 resume-task（算法支持续训时）；否则请新建任务。"
             )
 
-        if user_config:
-            if status != "DRAFT":
-                forbidden = {"name", "train_mode", "train_method"}
-                violations = forbidden & set(user_config.keys())
-                if violations:
-                    raise click.UsageError(
-                        f"非草稿状态重训时不能修改以下字段: {', '.join(sorted(violations))}"
-                    )
-            else:
-                if "name" in user_config:
-                    raise click.UsageError("草稿状态重训时不能修改作业名称")
+        if user_config and "name" in user_config:
+            raise click.UsageError("草稿状态重训时不能修改作业名称")
 
-        _handle_output_models_for_restart(task_detail, user_config)
-        result = client.restart_train_task(task_id, req=user_config if user_config else None, workspace_id=workspace_id, task_detail=task_detail)
+        result = client.restart_train_task(
+            task_id,
+            req=user_config if user_config else None,
+            workspace_id=workspace_id,
+            task_detail=task_detail,
+        )
 
         if verbose and user_config:
             _show_submit_details(user_config, "重训配置修改")
@@ -456,7 +451,9 @@ def clone_task(ctx, task_id, task_config, config_file, verbose, workspace_id):
         user_config["workspace_id"] = workspace_id
 
     task_detail = client.show_sim_rl_task(task_id)
-    result = client.copy_sim_rl_task(task_id, req=user_config if user_config else None, task_detail=task_detail)
+    result = client.copy_sim_rl_task(
+        task_id, req=user_config if user_config else None, task_detail=task_detail
+    )
     if verbose and user_config:
         _show_submit_details(user_config, "克隆配置修改")
     out(result)
@@ -489,11 +486,30 @@ def save_draft(ctx, task_config, config_file, sim_rl, verbose, workspace_id):
 
 @train.command("resume-task")
 @click.option("--task-id", required=True, help="任务ID")
+@click.option(
+    "--resume-ckpt-dir", default=None, help="续训使用的 checkpoint 目录，如 checkpoint_1000"
+)
+@click.option(
+    "--output-model", default=None, help='产物发布方式(JSON对象)，如 \'{"save_mode":"NEW_MODEL"}\''
+)
+@_catch_sdk_errors
 @click.pass_context
-def resume_task(ctx, task_id):
+def resume_task(ctx, task_id, resume_ckpt_dir, output_model):
     """续训训练任务（仅普通训练任务）"""
+    output_model_obj = None
+    if output_model is not None:
+        try:
+            output_model_obj = json.loads(output_model)
+        except json.JSONDecodeError as e:
+            raise click.BadParameter(f"Invalid JSON: {e}", param_hint="'--output-model'")
+        if not isinstance(output_model_obj, dict):
+            raise click.BadParameter(
+                "--output-model 必须为 JSON 对象", param_hint="'--output-model'"
+            )
     client = get_client(ctx, TrainClient)
-    result = client.resume_train_task(task_id)
+    result = client.resume_train_task(
+        task_id, resume_ckpt_dir=resume_ckpt_dir, output_model=output_model_obj
+    )
     out(result)
 
 
@@ -535,7 +551,11 @@ def get_resource_usage(ctx, task_id, metric, start, end, worker_index, step, sim
 @train.command("get-logs")
 @click.option("--task-id", required=True, help="任务ID")
 @click.option("--file-name", default=None, help="日志文件名称，和 --log-name-pre 必须提供一个")
-@click.option("--log-name-pre", default=None, help="日志文件名前缀，和 --file-name 必须提供一个（file_name 优先）")
+@click.option(
+    "--log-name-pre",
+    default=None,
+    help="日志文件名前缀，和 --file-name 必须提供一个（file_name 优先）",
+)
 @click.option("--work-num", type=int, default=None, help="多机训练节点序号")
 @click.option("--catalog", required=True, help="文件目录类型：logs/metrics")
 @click.option("--start-byte", type=int, default=0, help="起始字节")
@@ -544,7 +564,19 @@ def get_resource_usage(ctx, task_id, metric, start, end, worker_index, step, sim
 @click.option("--limit", type=int, default=None, help="每页数量")
 @_SIMRL_FLAG
 @click.pass_context
-def get_logs(ctx, task_id, file_name, log_name_pre, work_num, catalog, start_byte, end_byte, offset, limit, sim_rl):
+def get_logs(
+    ctx,
+    task_id,
+    file_name,
+    log_name_pre,
+    work_num,
+    catalog,
+    start_byte,
+    end_byte,
+    offset,
+    limit,
+    sim_rl,
+):
     """获取训练日志内容"""
     if not file_name and not log_name_pre:
         raise click.UsageError("必须提供 --file-name 或 --log-name-pre 之一")
@@ -587,7 +619,9 @@ def get_signed_url(ctx, task_id, file_source, file_name, catalog, sim_rl):
     if catalog:
         params["catalog"] = catalog
     if sim_rl:
-        result = client.show_sim_rl_task_observations_signed_url(task_id, file_source, file_name, **params)
+        result = client.show_sim_rl_task_observations_signed_url(
+            task_id, file_source, file_name, **params
+        )
     else:
         result = client.get_log_signed_url(task_id, file_source, file_name, **params)
     out(result)
@@ -605,7 +639,19 @@ def get_signed_url(ctx, task_id, file_source, file_name, catalog, sim_rl):
 @click.option("--order", default=None, help="排序方式：DESC/ASC")
 @_SIMRL_FLAG
 @click.pass_context
-def get_events(ctx, task_id, start_time, end_time, level, event_source, event_pattern, offset, limit, order, sim_rl):
+def get_events(
+    ctx,
+    task_id,
+    start_time,
+    end_time,
+    level,
+    event_source,
+    event_pattern,
+    offset,
+    limit,
+    order,
+    sim_rl,
+):
     """获取训练事件"""
     client = get_client(ctx, TrainClient)
     params = {}
@@ -649,7 +695,7 @@ def stats(ctx, workspace_id, user_id, sim_rl):
 @click.option("--offset", type=int, default=None, help="分页偏移量")
 @click.option("--limit", type=int, default=None, help="每页数量")
 @click.option("--order", default=None, help="排序方式：DESC/ASC")
-@click.option("--status", default=None, help="注册状态：UNREGISTERED/PENDING/PROCESSING/SUCCESS/FAILED/EXPIRED")
+@click.option("--status", default=None, help="注册状态：UNREGISTERED/PROCESSING/SUCCESS/FAILED")
 @click.option("--name", default=None, help="checkpoint 名称模糊搜索")
 @click.pass_context
 def list_checkpoints(ctx, task_id, offset, limit, order, status, name):
@@ -673,21 +719,86 @@ def list_checkpoints(ctx, task_id, offset, limit, order, status, name):
 @train.command("register-checkpoint")
 @click.option("--task-id", required=True, help="任务ID")
 @click.option("--checkpoint-name", required=True, help="checkpoint 名称")
-@click.option("--save-mode", default="NEW_VERSION", help="保存方式：NEW_VERSION/NEW_MODEL")
-@click.option("--version-name", default=None, help="版本标签（NEW_VERSION 模式可选）")
+@click.option(
+    "--save-mode",
+    type=click.Choice(["NEW_MODEL", "NEW_VERSION"]),
+    default="NEW_VERSION",
+    help="保存方式：NEW_VERSION/NEW_MODEL，默认 NEW_VERSION",
+)
+@click.option("--version-name", default=None, help="版本标签（可选，缺省由服务端自动分配）")
 @click.option("--model-name", default=None, help="模型名称（NEW_MODEL 模式必填）")
+@click.option("--model-asset-id", default=None, help="模型资产ID")
+@click.option("--model-type", default=None, help="模型类型")
 @_VERBOSE_FLAG
 @_catch_sdk_errors
 @click.pass_context
-def register_checkpoint(ctx, task_id, checkpoint_name, save_mode, version_name, model_name, verbose):
+def register_checkpoint(
+    ctx,
+    task_id,
+    checkpoint_name,
+    save_mode,
+    version_name,
+    model_name,
+    model_asset_id,
+    model_type,
+    verbose,
+):
     """注册 checkpoint 为模型资产版本（仅普通训练任务）"""
     client = get_client(ctx, TrainClient)
-    req = {"save_mode": save_mode, "checkpoint_name": checkpoint_name}
+    req = {"checkpoint_name": checkpoint_name}
+    if save_mode:
+        req["save_mode"] = save_mode
     if version_name:
         req["version_name"] = version_name
     if model_name:
         req["model_name"] = model_name
+    if model_asset_id:
+        req["model_asset_id"] = model_asset_id
+    if model_type:
+        req["model_type"] = model_type
     if verbose:
         _show_submit_details(req, "checkpoint 注册")
     result = client.register_train_checkpoint(task_id, req)
+    out(result)
+
+
+@train.command("register-output")
+@click.option("--task-id", required=True, help="任务ID")
+@click.option(
+    "--save-mode",
+    type=click.Choice(["NEW_MODEL", "NEW_VERSION"]),
+    default="NEW_VERSION",
+    help="保存方式：NEW_VERSION/NEW_MODEL，默认 NEW_VERSION",
+)
+@click.option("--model-asset-id", default=None, help="模型资产ID")
+@click.option("--model-name", default=None, help="模型名称（NEW_MODEL 模式必填）")
+@click.option("--version-name", default=None, help="版本标签（不传由服务端自动分配）")
+@_SIMRL_FLAG
+@_VERBOSE_FLAG
+@_catch_sdk_errors
+@click.pass_context
+def register_output(
+    ctx, task_id, save_mode, model_asset_id, model_name, version_name, sim_rl, verbose
+):
+    """注册训练产物为模型资产版本（仅终态任务可用，支持 --sim-rl）
+
+    异步语义：建版本成功即同步返回资产/版本信息，产物拷贝在后台异步执行；
+    通过 show-task 查看 output_models[0].output_register_status 轮询进度。
+    """
+    client = get_client(ctx, TrainClient)
+    req = {}
+    if save_mode:
+        req["save_mode"] = save_mode
+    if model_asset_id:
+        req["model_asset_id"] = model_asset_id
+    if model_name:
+        req["model_name"] = model_name
+    if version_name:
+        req["version_name"] = version_name
+    if verbose:
+        _show_submit_details(req, "训练产物注册")
+    if sim_rl:
+        result = client.register_sim_rl_train_output(task_id, req)
+    else:
+        result = client.register_train_output(task_id, req)
     out(result)
