@@ -14,7 +14,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import yaml
 
@@ -533,6 +533,9 @@ class Forwarder:
         self._route_meta: Dict[str, Tuple[str, str, Any, int]] = {}
         # 每条启用缓存的 route 注册一个"门开即冲刷"闭包
         self._cache_flushers: List[Any] = []
+        # (session, topic) pairs whose publisher matching indicates a remote
+        # subscriber for forwarded observations (the actual cloud uplink).
+        self._observation_publish_targets: List[Tuple[R2CSession, str]] = []
         self._resolvers: Dict[str, TopicResolver] = {}
         for name_, session in sessions.items():
             self._resolvers[name_] = TopicResolver(session.project_id, session.device_id)
@@ -768,12 +771,40 @@ class Forwarder:
         self._cache_flushers.append(runtime.flush_if_due)
 
         from_session.transport.subscribe(from_topic, runtime.handle)
+        if (
+            to_topic == "inference/observations"
+            or to_topic.endswith("/inference/observations")
+        ) and to_session is not from_session:
+            self._observation_publish_targets.append((to_session, to_topic))
         logger.info(
             "forwarding %s -> %s%s",
             from_topic,
             to_topic,
             " (source rewritten)" if rewrite is not None else "",
         )
+
+    def subscribe_observation_subscriber_matching(
+        self, callback: Callable[[bool], None]
+    ) -> None:
+        """Report matching of remote subscribers on forwarded observation topics.
+
+        Observation frames are republished by the destination session, so a new
+        cloud subscriber is visible as publisher matching on that session's
+        output topic, not on the robot's own session.
+        """
+        if not self._observation_publish_targets:
+            logger.warning(
+                "No forwarded observation route found; new observation subscribers "
+                "will not trigger an immediate publish."
+            )
+            return
+        for session, topic in self._observation_publish_targets:
+            subscribe = getattr(
+                session.transport, "subscribe_publisher_matching", None
+            )
+            if subscribe is None:
+                continue
+            subscribe(topic, callback)
 
     @staticmethod
     def _rewrite_source(

@@ -86,6 +86,19 @@ class R2CSession:
         default=None, init=False, repr=False
     )
 
+    @property
+    def observation_topic(self) -> str:
+        return f"{self.project_id}/{self.device_id}/inference/observations"
+
+    def subscribe_observation_subscriber_matching(
+        self, callback: Callable[[bool], None]
+    ) -> None:
+        """Watch whether a remote subscriber matches this device's observation topic."""
+        subscribe = getattr(self.transport, "subscribe_publisher_matching", None)
+        if subscribe is None:
+            return
+        subscribe(self.observation_topic, callback)
+
     def publish_observations(
         self,
         observation: Union[Observations, ObservationsH264, Dict[str, Any], bytes],
@@ -93,7 +106,7 @@ class R2CSession:
         preset: Optional[str] = None,
     ) -> None:
         """Publish Observation to {project_id}/{device_id}/inference/observations."""
-        topic = f"{self.project_id}/{self.device_id}/inference/observations"
+        topic = self.observation_topic
         start = time.perf_counter()
 
         if isinstance(observation, dict):

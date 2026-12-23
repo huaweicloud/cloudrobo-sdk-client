@@ -330,6 +330,9 @@ def _parse_runtime_scalars(
         "skip_initial_observations": int(
             runtime_cfg.get("skip_initial_observations", 1)
         ),
+        "observation_max_publish_hz": float(
+            runtime_cfg.get("observation_max_publish_hz", 5.0)
+        ),
         "dry_run": bool(runtime_cfg.get("dry_run", False)),
     }
 
@@ -459,6 +462,7 @@ class SyncRobotClient:
         fusion_window_size: int = 10,
         fusion_max_catchup_ratio: float = _DEFAULT_MAX_CATCHUP_RATIO,
         skip_initial_observations: int = 1,
+        observation_max_publish_hz: float = 5.0,
         state_types: Optional[List[str]] = None,
         state_type_order: Optional[Dict[str, str]] = None,
         teleop_enabled: bool = False,
@@ -477,6 +481,8 @@ class SyncRobotClient:
             raise ValueError("publish_trigger_threshold must be >= 0")
         if skip_initial_observations < 0:
             raise ValueError("skip_initial_observations must be >= 0")
+        if observation_max_publish_hz < 0:
+            raise ValueError("observation_max_publish_hz must be >= 0")
         self._fusion_engine = FusionEngine(
             state_types=state_types,
             state_type_order=state_type_order,
@@ -508,6 +514,14 @@ class SyncRobotClient:
             maxsize=max_action_backlog
         )
         self._awaiting_action = threading.Event()
+        # Set when a new remote subscriber starts matching the observation
+        # topic; cleared only after a successful observation publish.  Used to
+        # push an observation immediately while the action queue is empty.
+        self._pending_subscriber_push = threading.Event()
+        self._observation_subscriber_binder: Optional[
+            Callable[[Callable[[bool], None]], None]
+        ] = None
+        self._observation_subscriber_listener_bound = False
         self._paused = threading.Event()
         # Set while fusion is draining+blending+re-enqueuing so the
         # control loop does not observe a briefly empty queue and
@@ -543,6 +557,12 @@ class SyncRobotClient:
 
         self.publish_trigger_threshold = int(publish_trigger_threshold)
         self.skip_initial_observations = int(skip_initial_observations)
+        self.observation_max_publish_hz = float(observation_max_publish_hz)
+        self._observation_min_publish_interval = (
+            1.0 / self.observation_max_publish_hz
+            if self.observation_max_publish_hz > 0
+            else 0.0
+        )
         self._skipped_initial_observations: int = 0
         self.latest_action_timestep = -1
         self.latest_observation: Optional[Union[Observations, Mapping[str, Any]]] = None
@@ -628,6 +648,7 @@ class SyncRobotClient:
             fusion_window_size=a["fusion_window_size"],
             fusion_max_catchup_ratio=a["fusion_max_catchup_ratio"],
             skip_initial_observations=r["skip_initial_observations"],
+            observation_max_publish_hz=r["observation_max_publish_hz"],
             state_types=a["state_types"],
             state_type_order=a["state_type_order"],
             teleop_enabled=teleop_enabled,
@@ -642,6 +663,52 @@ class SyncRobotClient:
     def running(self) -> bool:
         return self._running.is_set()
 
+    def set_observation_subscriber_binder(
+        self,
+        binder: Optional[Callable[[Callable[[bool], None]], None]],
+    ) -> None:
+        """Override how remote observation subscribers are detected.
+
+        By default the client watches publisher matching on its own session's
+        observation topic.  When observation publishes are forwarded through
+        another session (e.g. the in-process forwarder), the caller supplies a
+        binder that reports matching on the actual publishing session.
+        """
+        self._observation_subscriber_binder = binder
+        self._observation_subscriber_listener_bound = False
+
+    def _on_observation_subscriber_change(self, matching: bool) -> None:
+        if not matching:
+            return
+        self._pending_subscriber_push.set()
+        logger.debug(
+            "Observation subscriber appeared; immediate publish pending"
+            " (queue depth=%d).",
+            self._action_queue.qsize(),
+        )
+
+    def _bind_observation_subscriber_listener(self) -> None:
+        if self._observation_subscriber_listener_bound:
+            return
+        binder = self._observation_subscriber_binder
+        try:
+            if binder is not None:
+                binder(self._on_observation_subscriber_change)
+            else:
+                subscribe = getattr(
+                    self.session, "subscribe_observation_subscriber_matching", None
+                )
+                if subscribe is None:
+                    return
+                subscribe(self._on_observation_subscriber_change)
+            self._observation_subscriber_listener_bound = True
+        except Exception as exc:
+            logger.warning(
+                "Failed to watch observation subscribers; immediate publish on new "
+                "subscriber is disabled: %s",
+                exc,
+            )
+
     def _log_config_summary(self) -> None:
         """Log a summary of key runtime configuration at startup."""
         lines = [
@@ -650,6 +717,7 @@ class SyncRobotClient:
             f"(dt={self.environment_dt:.3f}s)",
             f"  Dry run:                {self.dry_run}",
             f"  Skip initial obs:       {self.skip_initial_observations}",
+            f"  Obs push max rate:      {self.observation_max_publish_hz:g} Hz",
             f"  Keyboard control:       {self.keyboard_control_enabled}",
             f"  Action queue backlog:   {self.max_action_backlog}",
             f"  Chunk alignment:        {self.enable_action_chunk_alignment}",
@@ -690,6 +758,7 @@ class SyncRobotClient:
         self._running.set()
         self._subscribe_actions()
         self._subscribe_commands()
+        self._bind_observation_subscriber_listener()
         if self.teleop_enabled:
             self._subscribe_teleop_actions()
         if self.keyboard_control_enabled:
@@ -1418,9 +1487,29 @@ class SyncRobotClient:
             if self._observation_publish_enabled():
                 self._check_and_publish()
 
+    def _subscriber_push_allowed(self) -> bool:
+        """Return whether the max observation publish rate allows another push."""
+        if self._observation_min_publish_interval <= 0:
+            return True
+        if self._last_observation_publish_monotonic is None:
+            return True
+        return (
+            time.perf_counter() - self._last_observation_publish_monotonic
+            >= self._observation_min_publish_interval
+        )
 
     def _check_and_publish(self) -> None:
         queue_depth = self._action_queue.qsize()
+        if self._pending_subscriber_push.is_set() and queue_depth == 0:
+            # A new subscriber appeared while the action queue is empty.  Push
+            # an observation right away (retry next tick if the publish fails
+            # or the max publish rate has not elapsed yet).
+            if self._subscriber_push_allowed():
+                logger.debug(
+                    "New observation subscriber with empty queue — publishing immediately."
+                )
+                self._publish_latest_observation()
+            return
         if queue_depth <= self.publish_trigger_threshold:
             if not self._awaiting_action.is_set():
                 if self._async_enabled:
@@ -1439,9 +1528,9 @@ class SyncRobotClient:
                 )
                 self._publish_latest_observation()
 
-    def _publish_latest_observation(self) -> None:
+    def _publish_latest_observation(self) -> bool:
         if not self._observation_publish_enabled():
-            return
+            return False
         try:
             raw_observation = self.hardware_adapter.get_observation()
             raw_bytes = _estimate_raw_size(raw_observation)
@@ -1457,14 +1546,14 @@ class SyncRobotClient:
                 exc,
                 exc_info=True,
             )
-            return
+            return False
 
         # The translator returns None when required source fields are not
         # ready (e.g. during startup, camera frames not yet available).
         # It already logs a single-line WARNING listing the missing fields,
         # so we just skip this tick without publishing.
         if observation is None:
-            return
+            return False
 
         if self._skipped_initial_observations < self.skip_initial_observations:
             self._skipped_initial_observations += 1
@@ -1473,7 +1562,7 @@ class SyncRobotClient:
                 self._skipped_initial_observations,
                 self.skip_initial_observations,
             )
-            return
+            return False
 
         try:
             if self._recorder is not None:
@@ -1490,7 +1579,7 @@ class SyncRobotClient:
                 exc,
                 exc_info=True,
             )
-            return
+            return False
 
         self._last_observation_publish_monotonic = time.perf_counter()
         obs_id = _try_get_id(observation)
@@ -1499,6 +1588,8 @@ class SyncRobotClient:
                 self._latest_observation_id = obs_id
             self._awaiting_action.set()
             self._actions_consumed_since_publish = 0
+        self._pending_subscriber_push.clear()
+        return True
 
     def _observation_publish_enabled(self) -> bool:
         return not self._paused.is_set()

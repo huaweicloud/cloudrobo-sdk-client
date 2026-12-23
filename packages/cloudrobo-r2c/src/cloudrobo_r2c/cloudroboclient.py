@@ -640,6 +640,12 @@ def run_edge_client(args: argparse.Namespace) -> None:
         translator_class=args.translator_class,
         recorder=recorder,
     )
+    if inprocess_forwarder is not None:
+        # Observations leave through the forwarder session, so a new cloud
+        # subscriber is detected there rather than on the robot's own session.
+        robot_client.set_observation_subscriber_binder(
+            inprocess_forwarder.subscribe_observation_subscriber_matching
+        )
     _log_translator_summary(robot_client.translator, logger)
 
     logger.info(

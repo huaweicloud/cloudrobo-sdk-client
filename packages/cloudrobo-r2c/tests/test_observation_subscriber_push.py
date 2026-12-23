@@ -1,0 +1,236 @@
+"""Immediate observation push when a new subscriber appears and the queue is empty."""
+
+from __future__ import annotations
+
+import time
+from typing import Any, List, Optional
+
+from cloudrobo_r2c.client.session import R2CSession
+from cloudrobo_r2c.forwarder import Forwarder, RouteSpec
+from cloudrobo_r2c.sync_client import SyncRobotClient, _parse_runtime_scalars
+
+
+class _FakeSession:
+    def __init__(self) -> None:
+        self.published: List[Any] = []
+        self.matching_callback = None
+        self.matching_topic: Optional[str] = None
+
+    def publish_observations(self, observation: Any) -> None:
+        self.published.append(observation)
+
+    def subscribe_observation_subscriber_matching(self, callback) -> None:
+        self.matching_callback = callback
+        self.matching_topic = (
+            f"{self.project_id}/{self.device_id}/inference/observations"
+        )
+        callback(False)
+
+
+class _StubAdapter:
+    def get_observation(self) -> dict:
+        return {"raw": 1}
+
+
+class _StubTranslator:
+    def device_to_r2c(self, raw: Any) -> dict:
+        return {"id": 7, "x": raw["raw"]}
+
+
+def _make_client(
+    *, skip_initial_observations: int = 0, max_hz: float = 5.0
+) -> SyncRobotClient:
+    session = _FakeSession()
+    session.project_id = "p"
+    session.device_id = "d"
+    client = SyncRobotClient(
+        session=session,
+        hardware_adapter=_StubAdapter(),
+        translator=_StubTranslator(),
+        target_fps=30,
+        skip_initial_observations=skip_initial_observations,
+        observation_max_publish_hz=max_hz,
+    )
+    return client
+
+
+def test_new_subscriber_empty_queue_publishes_immediately():
+    client = _make_client()
+    session = client.session
+
+    client._on_observation_subscriber_change(True)
+    assert client._pending_subscriber_push.is_set()
+
+    client._check_and_publish()
+
+    assert len(session.published) == 1
+    assert client._awaiting_action.is_set()
+    assert not client._pending_subscriber_push.is_set()
+
+
+def test_new_subscriber_push_respects_max_hz():
+    client = _make_client(max_hz=5.0)
+    session = client.session
+
+    client._on_observation_subscriber_change(True)
+    client._check_and_publish()
+    assert len(session.published) == 1
+
+    # A second subscriber arrives right away; the 5 Hz gate blocks the push.
+    client._on_observation_subscriber_change(True)
+    client._check_and_publish()
+    client._check_and_publish()
+    assert len(session.published) == 1
+    assert client._pending_subscriber_push.is_set()
+
+    # Once the 0.2 s window has elapsed, the pending push goes out.
+    client._last_observation_publish_monotonic = time.perf_counter() - 0.25
+    client._check_and_publish()
+    assert len(session.published) == 2
+    assert not client._pending_subscriber_push.is_set()
+
+
+def test_new_subscriber_does_not_bypass_nonempty_queue():
+    client = _make_client()
+    session = client.session
+    client._action_queue.put(object())
+
+    client._on_observation_subscriber_change(True)
+    client._check_and_publish()
+    assert len(session.published) == 0
+    assert client._pending_subscriber_push.is_set()
+
+    client._action_queue.get_nowait()
+    client._check_and_publish()
+    assert len(session.published) == 1
+    assert not client._pending_subscriber_push.is_set()
+
+
+def test_matching_false_does_not_schedule_push():
+    client = _make_client()
+    client._awaiting_action.set()
+    client._on_observation_subscriber_change(False)
+    assert not client._pending_subscriber_push.is_set()
+    client._check_and_publish()
+    assert len(client.session.published) == 0
+
+
+def test_start_binds_listener_once(monkeypatch):
+    client = _make_client()
+    calls: List[Any] = []
+
+    def _binder(callback):
+        calls.append(callback)
+
+    client.set_observation_subscriber_binder(_binder)
+    client._bind_observation_subscriber_listener()
+    client._bind_observation_subscriber_listener()
+    assert len(calls) == 1
+
+    client._bind_observation_subscriber_listener()
+    assert len(calls) == 1
+
+
+def test_start_uses_session_matching_by_default():
+    client = _make_client()
+    client._bind_observation_subscriber_listener()
+    assert client.session.matching_callback is not None
+    assert client.session.matching_topic == "p/d/inference/observations"
+
+
+def test_runtime_parses_observation_max_publish_hz():
+    parsed = _parse_runtime_scalars({"observation_max_publish_hz": 2.5}, 100)
+    assert parsed["observation_max_publish_hz"] == 2.5
+    assert _parse_runtime_scalars({}, 100)["observation_max_publish_hz"] == 5.0
+
+
+class _RouteTransport:
+    def __init__(self) -> None:
+        self.subscriptions = []
+        self.matching = []
+
+    def subscribe(self, topic: str, handler: Any) -> None:
+        self.subscriptions.append((topic, handler))
+
+    def subscribe_publisher_matching(self, topic: str, callback: Any) -> None:
+        self.matching.append((topic, callback))
+
+
+class _FakePublisher:
+    def __init__(self) -> None:
+        self.matching = False
+        self.listeners = []
+
+    @property
+    def matching_status(self):
+        return type("Status", (), {"matching": self.matching})()
+
+    def declare_matching_listener(self, callback):
+        self.listeners.append(callback)
+
+        class _Listener:
+            def undeclare(self):
+                pass
+
+        return _Listener()
+
+
+class _FakeZenohSession:
+    def __init__(self) -> None:
+        self.publishers = []
+
+    def declare_publisher(self, topic_ref):
+        pub = _FakePublisher()
+        self.publishers.append((topic_ref, pub))
+        return pub
+
+
+def test_zenoh_transport_reports_publisher_matching():
+    from cloudrobo_r2c.transport.zenoh import ZenohTransport
+
+    transport = ZenohTransport()
+    fake_session = _FakeZenohSession()
+    transport._session = fake_session
+    seen: List[bool] = []
+    topic = "p/d/inference/observations"
+
+    transport.subscribe_publisher_matching(topic, seen.append)
+
+    assert seen == [False]
+    _, publisher = fake_session.publishers[0]
+    publisher.matching = True
+    publisher.listeners[0](type("Status", (), {"matching": True})())
+    assert seen == [False, True]
+    publisher.listeners[0](type("Status", (), {"matching": False})())
+    assert seen == [False, True, False]
+
+    transport.close()
+
+
+def test_forwarder_binds_matching_on_observation_uplink_session():
+    main_transport = _RouteTransport()
+    fwd_transport = _RouteTransport()
+    main = R2CSession(
+        transport=main_transport, client_id="main", project_id="p", device_id="d"
+    )
+    fwd = R2CSession(
+        transport=fwd_transport, client_id="fwd", project_id="p", device_id="d2"
+    )
+    route = RouteSpec(
+        from_topic="{project_id}/{device_id}/inference/observations",
+        to_topic="{project_id}/{device_id}/inference/observations",
+        from_session="main",
+        to_session="fwd",
+    )
+    forwarder = Forwarder([route], {"main": main, "fwd": fwd})
+    forwarder._start_route(route)
+
+    seen: List[bool] = []
+    forwarder.subscribe_observation_subscriber_matching(seen.append)
+
+    assert [topic for topic, _ in main_transport.matching] == []
+    assert [topic for topic, _ in fwd_transport.matching] == [
+        "p/d2/inference/observations"
+    ]
+    fwd_transport.matching[0][1](True)
+    assert seen == [True]
