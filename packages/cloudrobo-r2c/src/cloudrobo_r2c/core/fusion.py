@@ -540,7 +540,10 @@ class FusionEngine:
         euler_dims = self._typed_dims(groups, dims, (StateType.EULER,))
 
         if M == 0:
-            assert anchor is not None  # apply() only calls with an anchor
+            if anchor is None:
+                # apply() only calls with an anchor for an empty queue; without
+                # one there is no old plan to fade from, so start from the new one.
+                anchor = list(new_positions[0])
             increment = self._wrap_dims(
                 self._median_signed_step(new_positions, dims), euler_dims
             )
