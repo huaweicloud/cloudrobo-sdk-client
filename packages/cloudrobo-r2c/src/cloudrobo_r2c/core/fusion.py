@@ -6,6 +6,7 @@ Extracted from ``SyncRobotClient`` so fusion logic is testable in isolation.
 from __future__ import annotations
 
 import math
+import statistics
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Dict, List, Optional
@@ -36,6 +37,10 @@ _QUAT_ORDER_MAP: Dict[str, List[int]] = {
 
 _VALID_STRATEGIES = frozenset({"replace", "weighted_average", "nearest_neighbor"})
 
+_DEFAULT_MAX_CATCHUP_RATIO = 0.5
+# Below this magnitude a per-dimension lead/step-size is treated as zero.
+_LEAD_EPS = 1e-9
+
 
 # ---------------------------------------------------------------------------
 # Domain types
@@ -62,6 +67,12 @@ class StateType(Enum):
     QUATERNION = "quaternion"
     JOINT_DELTA = "joint_delta"
     EULER_DELTA = "euler_delta"
+
+
+# State types whose reference plan is held (not extrapolated) past the end of
+# the residual queue: quaternion components have no per-component increment,
+# and deltas already are per-step increments.
+_HOLD_TYPES = frozenset({StateType.QUATERNION, StateType.JOINT_DELTA, StateType.EULER_DELTA})
 
 
 @dataclass
@@ -104,7 +115,10 @@ class FusionEngine:
     Supports three strategies:
 
     - ``"replace"`` — new chunk replaces the old queue entirely (no-op).
-    - ``"weighted_average"`` — cross-fade between old and new over a window.
+    - ``"weighted_average"`` — cross-fade between the old plan and the
+      new chunk.  The fade length is at least ``window_size`` steps and
+      grows with the lead of the old plan over the new chunk so late
+      chunks never blend into backwards-moving commands.
     - ``"nearest_neighbor"`` — find the best-matching step in the new chunk.
 
     When *state_types* is configured, each contiguous group of elements
@@ -139,11 +153,15 @@ class FusionEngine:
         state_type_order: Optional[Dict[str, str]] = None,
         strategy: str = "replace",
         window_size: int = 10,
+        max_catchup_ratio: float = _DEFAULT_MAX_CATCHUP_RATIO,
     ) -> None:
-        _validate_fusion_config(state_types, state_type_order, strategy, window_size)
+        _validate_fusion_config(
+            state_types, state_type_order, strategy, window_size, max_catchup_ratio
+        )
 
         self.strategy = strategy
         self.window_size = window_size
+        self.max_catchup_ratio = float(max_catchup_ratio)
         self.state_types: Optional[List[str]] = (
             list(state_types) if state_types is not None else None
         )
@@ -169,25 +187,33 @@ class FusionEngine:
         new_steps: List[ScheduledActionStep],
         *,
         current_position: Optional[List[float]] = None,
+        anchor_position: Optional[List[float]] = None,
     ) -> List[ScheduledActionStep]:
         """Fuse *old* queue snapshot with incoming *new_steps*.
 
         Args:
             old: Snapshot of the current (old) action queue.
-            new_steps: Incoming action steps to fuse.
-            current_position: Current robot joint position, used as the
-                reference anchor by ``nearest_neighbor`` strategy.  When
+            new_steps: Incoming action steps to fuse.  When empty, the old
+                queue is returned untouched (an empty chunk never discards
+                steps that are still pending).
+            current_position: Last published observation position, used as
+                the reference anchor by ``nearest_neighbor`` strategy.  When
                 ``None``, falls back to ``old.positions[0]``.
+            anchor_position: Last executed command position.  Used by
+                ``weighted_average`` as the starting point of the old
+                trajectory when the old queue is empty, so a late chunk is
+                still blended from where the robot actually is instead of
+                being appended raw.
         """
         if not new_steps:
-            return []
+            return list(old.steps)
 
         if self.strategy == "replace":
             return list(new_steps)
         elif self.strategy == "weighted_average":
-            if not old.steps:
+            if not old.steps and anchor_position is None:
                 return list(new_steps)
-            return self._fusion_weighted_average(old, new_steps)
+            return self._fusion_weighted_average(old, new_steps, anchor_position=anchor_position)
         elif self.strategy == "nearest_neighbor":
             return self._fusion_nearest_neighbor(
                 old, new_steps, current_position=current_position
@@ -371,45 +397,229 @@ class FusionEngine:
         self,
         old: _QueueJointSnapshot,
         new_steps: List[ScheduledActionStep],
+        *,
+        anchor_position: Optional[List[float]] = None,
     ) -> List[ScheduledActionStep]:
+        """Cross-fade from the old plan to the new chunk without pulling back.
+
+        The old plan is what the robot was about to execute: the residual
+        queue steps, extrapolated beyond them when the queue is shorter
+        than the fade, or the last executed command when the queue is
+        empty.  The new chunk starts from where the robot was when the
+        observation was taken, so the old plan leads it by ``lead`` (the
+        distance the robot covered during inference + observation latency).
+
+        A fixed-length fade has to absorb ``lead`` in ``window_size``
+        steps; once ``lead`` exceeds what one step of travel can give up
+        (``lead > window * step``) the blended commands move backwards.
+        Here the fade length grows with the lead so that no more than
+        ``max_catchup_ratio`` of the new plan's per-step travel is spent
+        on catching up, and never shrinks below ``window_size``::
+
+            fade_steps = max(window_size, ceil(1.5 * lead / (ratio * step)))
+
+        The old weight follows a smoothstep from 1 (first fused step is
+        exactly the old plan, so it joins the last executed command) to 0
+        with zero slope at both ends, which removes the hard switch at the
+        end of the window.  The smoothstep descends by at most ``1.5 /
+        fade_steps`` per step, hence the factor 1.5 above: the catch-up
+        correction then never exceeds ``ratio * step`` per step and the
+        command speed stays within ``[1 - ratio, 1 + ratio]`` of the new
+        plan's speed, so it never reverses.  Orientation groups measure
+        lead and step as angular distances and still blend through SLERP.
+        """
         W = self.window_size
         M = len(old.steps)
         N = len(new_steps)
-        W_actual = min(W, M, N)
-        if W_actual == 0:
+        if W <= 0 or N == 0:
             return list(new_steps)
 
-        new_positions = [
-            step.payload.get("joint_states", {}).get("position", [])
-            for step in new_steps
+        new_positions = [self._step_position(step) for step in new_steps]
+        dims = min(len(p) for p in new_positions)
+        if M:
+            dims = min(dims, min(len(p) for p in old.positions))
+        if dims <= 0:
+            return list(new_steps)
+
+        groups = self._type_groups or [
+            _TypeGroup(start_index=0, end_index=dims, state_type=StateType.JOINT_ANGLE)
         ]
+        refs = self._old_reference_positions(
+            groups, old, new_positions, anchor_position=anchor_position
+        )
+
+        # Per-group fade length: at least window_size steps, long enough
+        # that catching up the lead never costs more than ratio * step of
+        # forward travel per step (the smoothstep descends at most 1.5 /
+        # fade per step).  A stationary new plan cannot be caught up by
+        # travelling, so spread the correction over the whole chunk.
+        fades: List[int] = []
+        for group in groups:
+            lead = math.sqrt(self._group_distance(group, refs[0], new_positions[0]))
+            if lead < _LEAD_EPS:
+                fades.append(W)
+                continue
+            step = self._group_step_size(group, new_positions)
+            if step < _LEAD_EPS:
+                fades.append(max(W, N))
+                continue
+            fades.append(max(W, math.ceil(1.5 * lead / (self.max_catchup_ratio * step))))
 
         result: List[ScheduledActionStep] = []
-        for i in range(W_actual):
-            alpha = 1.0 - i / W_actual
-            beta = i / W_actual
+        for i in range(N):
+            alphas = [self._fade_weight(i, fade) for fade in fades]
+            if max(alphas, default=0.0) <= 0.0:
+                result.append(new_steps[i])
+                continue
 
-            if self._type_groups:
-                blended: List[float] = []
-                for group in self._type_groups:
-                    blended.extend(
-                        self._interpolate_group(
-                            group,
-                            old.positions[i],
-                            new_positions[i],
-                            alpha,
-                            beta,
-                        )
-                    )
-            else:
-                blended = [
-                    alpha * old.positions[i][j] + beta * new_positions[i][j]
-                    for j in range(min(len(old.positions[i]), len(new_positions[i])))
-                ]
-            result.append(self._build_fused_step(old.steps[i], blended))
+            blended = list(new_positions[i])
+            for group, alpha in zip(groups, alphas):
+                if alpha <= 0.0:
+                    continue
+                segment = self._interpolate_group(
+                    group, refs[i], new_positions[i], alpha, 1.0 - alpha
+                )
+                if segment:
+                    blended[group.start_index : group.start_index + len(segment)] = segment
 
-        result.extend(new_steps[W_actual:])
+            # Inside the residual queue keep the old step's payload and
+            # timestep (only the position is blended), as before.
+            base = old.steps[i] if i < M else new_steps[i]
+            result.append(self._build_fused_step(base, blended))
         return result
+    @staticmethod
+    def _step_position(step: ScheduledActionStep) -> List[float]:
+        position = step.payload.get("joint_states", {}).get("position", [])
+        return position if isinstance(position, list) else []
+    @staticmethod
+    def _fade_weight(index: int, fade_steps: int) -> float:
+        """Old-plan weight for step *index* of a *fade_steps*-long fade.
+
+        Smoothstep from 1 at the first step to 0 at ``fade_steps`` with
+        zero slope at both ends.  Its steepest descent is ``1.5 /
+        fade_steps`` per step, which bounds the catch-up speed.
+        """
+        if fade_steps <= 0:
+            return 0.0
+        u = 1.0 - index / fade_steps
+        if u <= 0.0:
+            return 0.0
+        if u >= 1.0:
+            return 1.0
+        return u * u * (3.0 - 2.0 * u)
+    def _group_step_size(self, group: _TypeGroup, positions: List[List[float]]) -> float:
+        """Median per-step travel of *positions* within *group*."""
+        sizes = []
+        for a, b in zip(positions, positions[1:]):
+            sizes.append(math.sqrt(max(self._group_distance(group, a, b), 0.0)))
+        return float(statistics.median(sizes)) if sizes else 0.0
+
+    def _old_reference_positions(
+        self,
+        groups: List[_TypeGroup],
+        old: _QueueJointSnapshot,
+        new_positions: List[List[float]],
+        *,
+        anchor_position: Optional[List[float]],
+    ) -> List[List[float]]:
+        """Old-plan position for every index of the new chunk.
+
+        Residual queue steps are used as they are.  Beyond the queue the
+        plan is extrapolated: scalar groups (angles, positions, Euler
+        angles) continue with their last per-step increment (or the new
+        plan's increment when the queue is too short to estimate one),
+        while quaternion and delta groups hold their last value.  With an
+        empty queue the plan starts at *anchor_position* (the last executed
+        command) and follows the new plan's increment.  Dimensions the plan
+        cannot cover take the new value, i.e. a zero lead.
+        """
+        M = len(old.steps)
+        N = len(new_positions)
+        dims = min(len(p) for p in new_positions)
+        anchor = list(anchor_position) if anchor_position is not None else None
+        euler_dims = self._typed_dims(groups, dims, (StateType.EULER,))
+
+        if M == 0:
+            if anchor is None:
+                # apply() only calls with an anchor for an empty queue; without
+                # one there is no old plan to fade from, so start from the new one.
+                anchor = list(new_positions[0])
+            increment = self._wrap_dims(
+                self._median_signed_step(new_positions, dims), euler_dims
+            )
+            refs: List[List[float]] = []
+            for i in range(N):
+                ref = [
+                    anchor[j] + (i + 1) * increment[j] if j < len(anchor) else new_positions[i][j]
+                    for j in range(dims)
+                ]
+                self._hold_orientation(groups, ref, anchor)
+                refs.append(ref)
+            return refs
+
+        last = old.positions[M - 1]
+        if M >= 2:
+            prev = old.positions[M - 2]
+            increment = [last[j] - prev[j] if j < len(prev) else 0.0 for j in range(dims)]
+        else:
+            increment = self._median_signed_step(new_positions, dims)
+        increment = self._wrap_dims(increment, euler_dims)
+
+        refs = []
+        for i in range(N):
+            if i < M:
+                refs.append(old.positions[i])
+                continue
+            ref = [last[j] if j < len(last) else new_positions[i][j] for j in range(dims)]
+            k = i - M + 1
+            for group in groups:
+                if group.state_type in _HOLD_TYPES:
+                    continue
+                for j in range(group.start_index, min(group.end_index, dims)):
+                    ref[j] = last[j] + k * increment[j]
+            refs.append(ref)
+        return refs
+
+    @staticmethod
+    def _typed_dims(groups: List[_TypeGroup], dims: int, types) -> List[bool]:
+        """Mask of dimensions belonging to a group whose type is in *types*."""
+        mask = [False] * dims
+        for group in groups:
+            if group.state_type in types:
+                for j in range(group.start_index, min(group.end_index, dims)):
+                    mask[j] = True
+        return mask
+
+    @staticmethod
+    def _wrap_dims(increment: List[float], mask: List[bool]) -> List[float]:
+        """Wrap selected angle increments into (-pi, pi] (Euler wrap-around)."""
+        two_pi = 2.0 * math.pi
+        return [
+            ((value + math.pi) % two_pi) - math.pi if j < len(mask) and mask[j] else value
+            for j, value in enumerate(increment)
+        ]
+
+    @staticmethod
+    def _hold_orientation(groups: List[_TypeGroup], ref: List[float], source: List[float]) -> None:
+        """Copy quaternion and delta groups from *source* into *ref* in place."""
+        for group in groups:
+            if group.state_type not in _HOLD_TYPES:
+                continue
+            for j in range(group.start_index, min(group.end_index, len(ref), len(source))):
+                ref[j] = source[j]
+
+    @staticmethod
+    def _median_signed_step(positions: List[List[float]], dims: int) -> List[float]:
+        """Per-dimension median signed increment between consecutive steps."""
+        increments: List[float] = []
+        for j in range(dims):
+            diffs = [
+                float(b[j]) - float(a[j])
+                for a, b in zip(positions, positions[1:])
+                if len(a) > j and len(b) > j
+            ]
+            increments.append(float(statistics.median(diffs)) if diffs else 0.0)
+        return increments
 
     def _fusion_nearest_neighbor(
         self,
@@ -480,6 +690,7 @@ def _validate_fusion_config(
     state_type_order: Optional[Dict[str, str]],
     strategy: str,
     window_size: int,
+    max_catchup_ratio: float = _DEFAULT_MAX_CATCHUP_RATIO,
 ) -> None:
     if strategy not in _VALID_STRATEGIES:
         raise ValueError(
@@ -488,6 +699,10 @@ def _validate_fusion_config(
         )
     if window_size < 0:
         raise ValueError("fusion_window_size must be >= 0")
+    if not 0.0 < max_catchup_ratio < 1.0:
+        raise ValueError(
+            f"fusion max_catchup_ratio must be within (0, 1), got {max_catchup_ratio!r}"
+        )
 
     _VALID_STATE_TYPES = {e.value for e in StateType}
     if state_types is not None:
