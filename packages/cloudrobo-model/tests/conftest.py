@@ -16,7 +16,7 @@ from cloudrobo_model.common.package import (
 
 TEST_ROBOT_ID = "robot-01"
 TEST_DEVICE_ID = "a" * 64
-TEST_ROBOT_SN = "Z200-SN-0001"
+TEST_ROBOT_SN = "Z200-SN-00001"
 TEST_ASSET_ID = "car-pose-ik"
 TEST_VERSION_ID = "0.1.3"
 TEST_EXPIRES_AT = "2027-03-31T00:00:00Z"

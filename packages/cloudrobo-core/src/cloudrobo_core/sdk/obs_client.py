@@ -3,7 +3,6 @@ import logging
 import os
 import ssl
 import time
-
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -35,8 +34,13 @@ _OBS_ENDPOINT_ENV_KEY = "CLOUDROBO_OBS_ENDPOINT"
 
 class OBSClient:
 
-    def __init__(self, config: Optional[Config] = None, bucket_name: str = None,
-                 timeout: Optional[float] = None):
+    def __init__(
+        self,
+        config: Optional[Config] = None,
+        bucket_name: str = None,
+        timeout: Optional[float] = None,
+        endpoint: Optional[str] = None,
+    ):
         """
         Initialize OBS client
 
@@ -44,13 +48,14 @@ class OBSClient:
             config: Config instance, creates a default one if not provided
             bucket_name: Default bucket name
             timeout: Optional OBS SDK socket timeout in seconds
+            endpoint: Optional explicit OBS endpoint override
         """
         self.config = config or Config()
         self.bucket_name = bucket_name
 
         self.access_key = self.config.ak
         self.secret_key = self.config.sk
-        self.endpoint = self._resolve_endpoint()
+        self.endpoint = self._resolve_endpoint(endpoint)
         self.last_upload_error = None
         self.last_download_error = None
         self.last_list_error = None
@@ -58,8 +63,8 @@ class OBSClient:
         # Create OBS client instance
         try:
             options = {"timeout": timeout} if timeout is not None else {}
-            ca_bundle = self.config.ca_bundle
-            verify_ssl = bool(ca_bundle) or self.config.verify_ssl
+            ca_bundle = getattr(self.config, "ca_bundle", "") or ""
+            verify_ssl = bool(ca_bundle) or getattr(self.config, "verify_ssl", True)
             self.client = ObsClient(
                 access_key_id=self.access_key,
                 secret_access_key=self.secret_key,
@@ -72,18 +77,28 @@ class OBSClient:
                 self.client.context = ssl.create_default_context(cafile=ca_bundle or None)
             logger.info("OBS client initialized successfully")
         except Exception as e:
-            logger.error("OBS client initialization failed: %s", exception_details(e, credential_values(self)))
+            logger.error(
+                "OBS client initialization failed: %s",
+                exception_details(e, credential_values(self)),
+            )
             raise
 
-    def _resolve_endpoint(self) -> str:
-        """Resolve OBS endpoint from environment variable or config."""
-        endpoint = os.environ.get(_OBS_ENDPOINT_ENV_KEY, "")
-        if endpoint:
-            return endpoint
-        endpoint = self.config.endpoints.get("cloudrobo-obs", "")
-        if "{region}" in endpoint:
-            endpoint = endpoint.replace("{region}", self.config.region)
-        return endpoint
+    def _resolve_endpoint(self, endpoint: Optional[str] = None) -> str:
+        """Resolve OBS endpoint from explicit argument, environment variable, or config."""
+        for candidate in (
+            endpoint,
+            os.environ.get(_OBS_ENDPOINT_ENV_KEY, ""),
+            os.environ.get("CLOUDROBO_ENDPOINT_CLOUDROBO_OBS", ""),
+        ):
+            if candidate and candidate.strip():
+                resolved = candidate.strip()
+                if "{region}" in resolved:
+                    resolved = resolved.replace("{region}", self.config.region)
+                return resolved
+        resolved = self.config.endpoints.get("cloudrobo-obs", "")
+        if "{region}" in resolved:
+            resolved = resolved.replace("{region}", self.config.region)
+        return resolved
 
     def set_bucket(self, bucket_name: str):
         """
