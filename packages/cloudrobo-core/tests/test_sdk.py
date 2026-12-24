@@ -83,3 +83,40 @@ class TestHttpClient:
         assert "Robot SN SN-Z200-004 already issued." in msg
         assert "Duplicate issuance for robot SN" in msg
         assert "Reuse cached download or contact ops" in msg
+
+
+class TestOBSClientEndpointAndSSL:
+    def test_explicit_endpoint_and_env_precedence_and_real_config_tls(self, monkeypatch):
+        import importlib
+        import sys
+        import types
+
+        sdk_calls = []
+
+        class _FakeSdkObsClient:
+            def __init__(self, **kwargs):
+                sdk_calls.append(kwargs)
+                self.context = MagicMock()
+
+        fake_obs_pkg = types.ModuleType("obs")
+        fake_obs_pkg.ObsClient = _FakeSdkObsClient
+        monkeypatch.setitem(sys.modules, "obs", fake_obs_pkg)
+        sys.modules.pop("cloudrobo_core.sdk.obs_client", None)
+        obs_mod = importlib.import_module("cloudrobo_core.sdk.obs_client")
+
+        cfg = MagicMock(spec=Config)
+        cfg.ak = "ak"
+        cfg.sk = "sk"
+        cfg.region = "cn-southwest-2"
+        cfg.endpoints = {"cloudrobo-obs": "https://obs.{region}.cloud.example.org"}
+        cfg.ca_bundle = ""
+        cfg.verify_ssl = False
+
+        monkeypatch.setenv("CLOUDROBO_ENDPOINT_CLOUDROBO_OBS", "https://obs.env2.example.org")
+        monkeypatch.delenv("CLOUDROBO_OBS_ENDPOINT", raising=False)
+        c1 = obs_mod.OBSClient(cfg, bucket_name="bkt")
+        assert c1.endpoint == "https://obs.env2.example.org"
+        assert sdk_calls[-1]["ssl_verify"] is False
+
+        c2 = obs_mod.OBSClient(cfg, bucket_name="bkt", endpoint="https://obs.cli.example.org")
+        assert c2.endpoint == "https://obs.cli.example.org"

@@ -250,6 +250,27 @@ def _extract_region_from_endpoint(
     return m.group(1) if m else None
 
 
+def _extract_obs_endpoint_from_presigned_url(url: Optional[str]) -> Optional[str]:
+    """Infer OBS service endpoint (scheme://obs.<domain>[:port]) from a presigned OBS URL."""
+    if not url:
+        return None
+    try:
+        parsed = urlparse(str(url).strip())
+        host = (parsed.hostname or "").lower()
+    except Exception:
+        return None
+    if parsed.scheme not in ("http", "https") or not host:
+        return None
+    if ".obs." in host:
+        obs_host = "obs." + host.split(".obs.", 1)[1]
+    elif host.startswith("obs.") and host.count(".") >= 3:
+        obs_host = host
+    else:
+        return None
+    port = ":{0}".format(parsed.port) if parsed.port else ""
+    return "{0}://{1}{2}".format(parsed.scheme, obs_host, port)
+
+
 def _safe_extract_tar(archive_path: Path, dest_dir: Path) -> None:
     dest_resolved = dest_dir.resolve()
     with tarfile.open(archive_path, "r:*") as tf:
@@ -632,7 +653,11 @@ class ModelPackageDownloader:
             return cfg.ca_bundle
         return getattr(cfg, "verify_ssl", True)
 
-    def _get_obs_client(self, bucket_name: str) -> Tuple[Any, bool]:
+    def _get_obs_client(
+        self,
+        bucket_name: str,
+        presigned_urls: Tuple[Optional[str], ...] = (),
+    ) -> Tuple[Any, bool]:
         """Return (obs_client, should_close) for downloading obs:// asset directories."""
         if self._obs_client is not None:
             return self._obs_client, False
@@ -641,52 +666,38 @@ class ModelPackageDownloader:
 
         cfg = getattr(self.http, "config", None)
         endpoints_map = getattr(cfg, "endpoints", None) if cfg is not None else None
-        obs_tpl = endpoints_map.get("cloudrobo-obs", "") if isinstance(endpoints_map, dict) else ""
-        inferred_region = (
-            _extract_region_from_endpoint(self._endpoint, cfg) if self._endpoint else None
+        obs_tpl = (
+            endpoints_map.get("cloudrobo-obs", "").strip()
+            if isinstance(endpoints_map, dict)
+            and isinstance(endpoints_map.get("cloudrobo-obs"), str)
+            else ""
         )
+        api_ep = self._endpoint or os.environ.get("CLOUDROBO_ENDPOINT_PILOT_MANAGER", "").strip()
+        inferred_region = _extract_region_from_endpoint(api_ep, cfg) if api_ep else None
+        cfg_region = getattr(cfg, "region", "") if cfg is not None else ""
+        target_region = inferred_region or (cfg_region if isinstance(cfg_region, str) else "")
 
         override_ep = (
-            self._obs_endpoint
+            (self._obs_endpoint or "").strip()
             or os.environ.get("CLOUDROBO_OBS_ENDPOINT", "").strip()
             or os.environ.get("CLOUDROBO_ENDPOINT_CLOUDROBO_OBS", "").strip()
         )
+        if not override_ep and obs_tpl and "{region}" not in obs_tpl:
+            override_ep = obs_tpl
+        if not override_ep:
+            for purl in presigned_urls:
+                inferred_ep = _extract_obs_endpoint_from_presigned_url(purl)
+                if not inferred_ep:
+                    continue
+                ep_region = _extract_region_from_endpoint(inferred_ep)
+                if not target_region or not ep_region or ep_region == target_region:
+                    override_ep = inferred_ep
+                    break
         if not override_ep and inferred_region and obs_tpl and "{region}" in obs_tpl:
             override_ep = obs_tpl.replace("{region}", inferred_region)
 
-        if override_ep and cfg is not None:
-            # Build a lightweight config proxy so OBSClient picks up the resolved endpoint
-            class _ObsConfigProxy:
-                def __init__(self, base: Any, ep: str, region_override: Optional[str]) -> None:
-                    self._base = base
-                    self._ep = ep
-                    self._region_override = region_override
-
-                @property
-                def ak(self) -> str:
-                    return self._base.ak
-
-                @property
-                def sk(self) -> str:
-                    return self._base.sk
-
-                @property
-                def region(self) -> str:
-                    return self._region_override or self._base.region
-
-                @property
-                def endpoints(self) -> Dict[str, str]:
-                    merged = dict(getattr(self._base, "endpoints", {}) or {})
-                    merged["cloudrobo-obs"] = self._ep
-                    return merged
-
-            return (
-                OBSClient(
-                    _ObsConfigProxy(cfg, override_ep, inferred_region), bucket_name=bucket_name
-                ),
-                True,
-            )
-
+        if override_ep:
+            return OBSClient(cfg, bucket_name=bucket_name, endpoint=override_ep), True
         return OBSClient(cfg, bucket_name=bucket_name), True
 
     def _map_api_error(
@@ -846,9 +857,14 @@ class ModelPackageDownloader:
         os.replace(tmp_file, cache_file)
         return cache_file
 
-    def _download_obs_asset_dir(self, obs_url: str, dest_dir: Path) -> Path:
+    def _download_obs_asset_dir(
+        self,
+        obs_url: str,
+        dest_dir: Path,
+        presigned_urls: Tuple[Optional[str], ...] = (),
+    ) -> Path:
         bucket, prefix = parse_obs_url(obs_url)
-        obs_client, should_close = self._get_obs_client(bucket)
+        obs_client, should_close = self._get_obs_client(bucket, presigned_urls=presigned_urls)
         try:
             objects = obs_client.list_objects(prefix=prefix, max_keys=1000, bucket_name=bucket)
             list_err = getattr(obs_client, "last_list_error", None)
@@ -1173,7 +1189,11 @@ class ModelPackageDownloader:
 
         try:
             if asset_is_obs:
-                self._download_obs_asset_dir(str(asset_url), asset_cache_dir)
+                self._download_obs_asset_dir(
+                    str(asset_url),
+                    asset_cache_dir,
+                    presigned_urls=(str(so_url), str(wbbin_url)),
+                )
             else:
                 if not archive_path.is_file():
                     download_presigned_file(

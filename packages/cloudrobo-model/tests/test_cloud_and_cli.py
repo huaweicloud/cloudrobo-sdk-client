@@ -996,9 +996,9 @@ def test_obs_endpoint_resolved_from_config_template_without_hardcoded_domain(mon
     captured = {}
 
     class _DummyOBSClient:
-        def __init__(self, cfg, bucket_name=None):
-            captured["region"] = cfg.region
-            captured["obs_ep"] = cfg.endpoints.get("cloudrobo-obs")
+        def __init__(self, cfg, bucket_name=None, endpoint=None):
+            captured["cfg"] = cfg
+            captured["obs_ep"] = endpoint
             captured["bucket"] = bucket_name
 
     fake_obs_mod = types.ModuleType("cloudrobo_core.sdk.obs_client")
@@ -1013,6 +1013,73 @@ def test_obs_endpoint_resolved_from_config_template_without_hardcoded_domain(mon
     )
     _, should_close = downloader._get_obs_client("my-bucket")
     assert should_close is True
-    assert captured["region"] == "cn-north-4"
+    assert captured["cfg"] is mock_http.config
     assert captured["obs_ep"] == "https://obs.cn-north-4.cloud.example.org"
     assert captured["bucket"] == "my-bucket"
+
+
+def test_obs_endpoint_inferred_from_presigned_url_without_proxy(monkeypatch):
+    import sys
+    import types
+
+    from cloudrobo_model.cloud.downloader import _extract_obs_endpoint_from_presigned_url
+
+    assert (
+        _extract_obs_endpoint_from_presigned_url(
+            "https://bkt-1.obs.cn-north-7.private.example.org/lib/liblicense_runtime.so?Expires=1"
+        )
+        == "https://obs.cn-north-7.private.example.org"
+    )
+    assert (
+        _extract_obs_endpoint_from_presigned_url(
+            "https://obs.cn-north-7.private.example.org/bkt-1/lib/liblicense_runtime.so?Expires=1"
+        )
+        == "https://obs.cn-north-7.private.example.org"
+    )
+
+    mock_http = MagicMock()
+    mock_http.config = MagicMock(
+        ak="ak",
+        sk="sk",
+        region="cn-southwest-2",
+        ca_bundle="/tmp/ca.pem",
+        verify_ssl=True,
+        endpoints={"cloudrobo-obs": "https://obs.{region}.cloud.example.org"},
+    )
+    captured = {}
+
+    class _DummyOBSClient:
+        def __init__(self, cfg, bucket_name=None, endpoint=None):
+            captured["cfg"] = cfg
+            captured["endpoint"] = endpoint
+
+    fake_obs_mod = types.ModuleType("cloudrobo_core.sdk.obs_client")
+    fake_obs_mod.OBSClient = _DummyOBSClient
+    monkeypatch.setitem(sys.modules, "cloudrobo_core.sdk.obs_client", fake_obs_mod)
+    monkeypatch.delenv("CLOUDROBO_OBS_ENDPOINT", raising=False)
+    monkeypatch.delenv("CLOUDROBO_ENDPOINT_CLOUDROBO_OBS", raising=False)
+
+    downloader = ModelPackageDownloader(
+        http_client=mock_http,
+        endpoint="https://gallery.cn-north-7.cloud.example.org",
+    )
+    downloader._get_obs_client(
+        "bkt-1",
+        presigned_urls=(
+            "https://bkt-1.obs.cn-north-7.private.example.org/lib/liblicense_runtime.so?Expires=1",
+        ),
+    )
+    # Passes real Config directly (no _ObsConfigProxy) and prefers actual OBS domain from presigned URL
+    assert captured["cfg"] is mock_http.config
+    assert captured["cfg"].ca_bundle == "/tmp/ca.pem"
+    assert captured["endpoint"] == "https://obs.cn-north-7.private.example.org"
+
+    # Cross-region presigned URL (e.g. central bucket in cn-north-4) does NOT hijack cn-north-7 asset bucket
+    captured.clear()
+    downloader._get_obs_client(
+        "bkt-1",
+        presigned_urls=(
+            "https://central.obs.cn-north-4.cloud.example.org/lib/liblicense_runtime.so?Expires=1",
+        ),
+    )
+    assert captured["endpoint"] == "https://obs.cn-north-7.cloud.example.org"
