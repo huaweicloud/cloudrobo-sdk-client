@@ -507,6 +507,43 @@ class _RouteRuntime:
             self._last_fwd = send_t
 
 
+class _ObservationMatchingAggregator:
+    """OR-gate over the per-uplink publisher matching streams.
+
+    Zenoh reports matching per publisher, so a forwarder with several
+    observation uplinks gets one stream per branch while the robot needs a
+    single "is any cloud consumer subscribed" signal.  ``True`` is reported on
+    the rising edge of the union and ``False`` only when the last branch
+    loses its subscriber; the callback is invoked outside the lock.
+    """
+
+    def __init__(self, callback: Callable[[bool], None]) -> None:
+        self._callback = callback
+        self._lock = threading.Lock()
+        self._states: Dict[object, bool] = {}
+        self._reported = False
+
+    def target_handler(self) -> Callable[[bool], None]:
+        """Return a matching callback bound to one uplink."""
+        key: object = object()
+        with self._lock:
+            self._states[key] = False
+
+        def _on_matching(matching: bool) -> None:
+            self._update(key, bool(matching))
+
+        return _on_matching
+
+    def _update(self, key: object, matching: bool) -> None:
+        with self._lock:
+            self._states[key] = matching
+            active = any(self._states.values())
+            if active == self._reported:
+                return
+            self._reported = active
+        self._callback(active)
+
+
 class Forwarder:
     """Subscribe configurable topics on one session, republish on another.
 
@@ -786,11 +823,13 @@ class Forwarder:
     def subscribe_observation_subscriber_matching(
         self, callback: Callable[[bool], None]
     ) -> None:
-        """Report matching of remote subscribers on forwarded observation topics.
+        """Report whether any remote subscriber consumes forwarded observations.
 
         Observation frames are republished by the destination session, so a new
         cloud subscriber is visible as publisher matching on that session's
-        output topic, not on the robot's own session.
+        output topic, not on the robot's own session.  With several uplinks
+        the branches are OR-ed: ``True`` when the first branch gains a
+        subscriber, ``False`` only when the last branch loses theirs.
         """
         if not self._observation_publish_targets:
             logger.warning(
@@ -798,13 +837,14 @@ class Forwarder:
                 "will not trigger an immediate publish."
             )
             return
+        aggregate = _ObservationMatchingAggregator(callback)
         for session, topic in self._observation_publish_targets:
             subscribe = getattr(
                 session.transport, "subscribe_publisher_matching", None
             )
             if subscribe is None:
                 continue
-            subscribe(topic, callback)
+            subscribe(topic, aggregate.target_handler())
 
     @staticmethod
     def _rewrite_source(

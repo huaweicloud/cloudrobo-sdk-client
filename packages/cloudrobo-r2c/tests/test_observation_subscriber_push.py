@@ -234,3 +234,139 @@ def test_forwarder_binds_matching_on_observation_uplink_session():
     ]
     fwd_transport.matching[0][1](True)
     assert seen == [True]
+
+
+def _make_branched_forwarder():
+    main_transport = _RouteTransport()
+    transports = {"a": _RouteTransport(), "b": _RouteTransport()}
+    main = R2CSession(
+        transport=main_transport, client_id="main", project_id="p", device_id="d"
+    )
+    sessions = {
+        name: R2CSession(
+            transport=transport, client_id=name, project_id="p", device_id=name
+        )
+        for name, transport in transports.items()
+    }
+    routes = [
+        RouteSpec(
+            from_topic="{project_id}/{device_id}/inference/observations",
+            to_topic="{project_id}/{device_id}/inference/observations",
+            from_session="main",
+            to_session=name,
+        )
+        for name in sessions
+    ]
+    forwarder = Forwarder(routes, {"main": main, **sessions})
+    for route in routes:
+        forwarder._start_route(route)
+    return forwarder, transports
+
+
+def test_forwarder_or_serves_matching_across_branches():
+    forwarder, transports = _make_branched_forwarder()
+    seen: List[bool] = []
+    forwarder.subscribe_observation_subscriber_matching(seen.append)
+
+    # Each transport reports its initial state, which is "no subscriber".
+    for transport in transports.values():
+        assert len(transport.matching) == 1
+        transport.matching[0][1](False)
+    assert seen == []
+
+    # The first branch gaining a subscriber is the rising edge.
+    transports["a"].matching[0][1](True)
+    assert seen == [True]
+    transports["b"].matching[0][1](True)
+    assert seen == [True]
+
+    # One branch losing its subscriber is not the falling edge while the
+    # other still consumes observations.
+    transports["a"].matching[0][1](False)
+    assert seen == [True]
+
+    # Only the last branch losing its subscriber reports the consumer gone.
+    transports["b"].matching[0][1](False)
+    assert seen == [True, False]
+
+    # A subscriber returning after that is a new rising edge.
+    transports["a"].matching[0][1](True)
+    assert seen == [True, False, True]
+
+
+def _queue_steps(client: SyncRobotClient, count: int) -> List[Any]:
+    steps = [object() for _ in range(count)]
+    for step in steps:
+        client._action_queue.put(step)
+    return steps
+
+
+def _drain(client: SyncRobotClient) -> List[Any]:
+    drained = []
+    while not client._action_queue.empty():
+        drained.append(client._action_queue.get_nowait())
+    return drained
+
+
+def test_consumer_gone_keeps_next_step_and_drops_backlog():
+    client = _make_client()
+    steps = _queue_steps(client, 3)
+    client._on_observation_subscriber_change(True)
+
+    client._on_observation_subscriber_change(False)
+
+    # The step about to execute survives; only the stale backlog is dropped.
+    assert _drain(client) == steps[:1]
+    # Leaving also cancels the immediate push that was still pending.
+    assert not client._pending_subscriber_push.is_set()
+    assert not client._awaiting_action.is_set()
+
+
+def test_consumer_gone_keeps_awaiting_action_untouched():
+    client = _make_client()
+    session = client.session
+    client._on_observation_subscriber_change(True)
+    client._check_and_publish()
+    assert len(session.published) == 1
+    assert client._awaiting_action.is_set()
+    _queue_steps(client, 2)
+
+    client._on_observation_subscriber_change(False)
+
+    # The response-timeout path keeps re-publishing observations, so a newly
+    # started cloud flow still receives them.
+    assert client._awaiting_action.is_set()
+    assert client._action_queue.qsize() == 1
+
+
+def test_consumer_gone_without_prior_subscriber_keeps_queue():
+    client = _make_client()
+    steps = _queue_steps(client, 2)
+
+    # The initial "no subscriber" report at startup is not a consumer leaving.
+    client._on_observation_subscriber_change(False)
+
+    assert _drain(client) == steps
+
+
+def test_consumer_gone_with_empty_queue_is_noop():
+    client = _make_client()
+    client._on_observation_subscriber_change(True)
+    client._on_observation_subscriber_change(False)
+
+    assert client._action_queue.empty()
+    assert not client._pending_subscriber_push.is_set()
+
+
+def test_consumer_gone_only_trims_once_per_edge():
+    client = _make_client()
+    _queue_steps(client, 3)
+    client._on_observation_subscriber_change(True)
+    client._on_observation_subscriber_change(False)
+    assert client._action_queue.qsize() == 1
+
+    # New actions arrive from a flow that no longer has a subscriber; a
+    # repeated "gone" report without a new subscriber must not touch them.
+    _queue_steps(client, 2)
+    client._on_observation_subscriber_change(False)
+    assert client._action_queue.qsize() == 3

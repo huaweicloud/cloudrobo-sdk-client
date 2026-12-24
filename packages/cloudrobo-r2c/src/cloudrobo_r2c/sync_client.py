@@ -522,6 +522,10 @@ class SyncRobotClient:
             Callable[[Callable[[bool], None]], None]
         ] = None
         self._observation_subscriber_listener_bound = False
+        # Last matching state reported for the observation topic.  Only the
+        # True→False edge ("the cloud consumer went away") trims the action
+        # queue; the bind-time initial False must not clear anything.
+        self._observation_subscriber_active = False
         self._paused = threading.Event()
         # Set while fusion is draining+blending+re-enqueuing so the
         # control loop does not observe a briefly empty queue and
@@ -679,12 +683,47 @@ class SyncRobotClient:
 
     def _on_observation_subscriber_change(self, matching: bool) -> None:
         if not matching:
+            self._trim_action_queue_on_consumer_gone()
             return
+        self._observation_subscriber_active = True
         self._pending_subscriber_push.set()
         logger.debug(
             "Observation subscriber appeared; immediate publish pending"
             " (queue depth=%d).",
             self._action_queue.qsize(),
+        )
+
+    def _trim_action_queue_on_consumer_gone(self) -> None:
+        """Drop queued action steps beyond the next one when the cloud stops.
+
+        The observation subscriber going away is the observable proxy for
+        "nobody publishes actions anymore" (the cloud consumer that publishes
+        actions unsubscribes from observations).  Keep the next pending step
+        so a just-received chunk still executes, and drop the stale backlog
+        behind it so the robot does not keep replaying old motion after the
+        cloud flow ended.  A push that was still waiting for the rate window
+        is cancelled as well: nobody is left to receive it.
+        """
+        if not self._observation_subscriber_active:
+            return
+        self._observation_subscriber_active = False
+        self._pending_subscriber_push.clear()
+        kept = 0
+        with self._action_state_lock:
+            try:
+                head = self._action_queue.get_nowait()
+            except queue.Empty:
+                head = None
+            dropped = self._action_queue.qsize()
+            self._drain_action_queue()
+            if head is not None:
+                self._push_action_step(head)
+                kept = 1
+        logger.info(
+            "Observation subscriber gone (cloud stopped publishing actions); "
+            "kept %d pending action step(s), dropped %d queued step(s).",
+            kept,
+            dropped,
         )
 
     def _bind_observation_subscriber_listener(self) -> None:
