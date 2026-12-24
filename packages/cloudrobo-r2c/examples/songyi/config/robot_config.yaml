@@ -37,8 +37,12 @@ runtime:
     publish_trigger_threshold: 15
     fusion:
       strategy: replace
-      # 融合窗口大小 (用于 weighted_average / nearest_neighbor)
+      # 融合窗口大小：最小过渡步数 (用于 weighted_average / nearest_neighbor)
       window_size: 5
+      # 追赶系数 (0, 1)，仅 weighted_average 生效：action 晚到、旧计划领先新
+      # 计划时，每步最多用这个比例的新计划步长去追平落后的量；过渡步数按需
+      # 自动加长，保证过渡期间命令不倒退
+      max_catchup_ratio: 0.5
       # 类型感知融合 (Type-Aware Fusion)：仅声明前 7 维（左臂）——
       # nearest_neighbor 匹配距离只计算左臂 7 关节，右臂不参与
       state_types:  # 示例 (按实际 DOF 修改):
