@@ -98,6 +98,7 @@ AUTO_WRAPPERS = [
     "cloudrobo_r2c.common.models:CameraCapabilityReport",
     "cloudrobo_r2c.common.models:CameraCommand",
     "cloudrobo_r2c.common.models:TokenRenewRequest",
+    "cloudrobo_r2c.common.models:RtcStatsReport",
 ]
 
 # 话题名后缀 → wrapper 类名（auto 模式的预匹配表）。
@@ -120,6 +121,7 @@ TOPIC_SUFFIX_WRAPPERS = {
     # 相机控制面话题（设备/云两侧同名后缀）
     "camera_capability": "CameraCapabilityReport",
     "token_renew_request": "TokenRenewRequest",
+    "rtc_stats": "RtcStatsReport",
     # job/command 承载两类载荷：R2C 通用 CommandMessage 与相机命令
     # CameraCommand（CAMERA_START/STOP/RTC_TOKEN_RENEW）；预匹配 CameraCommand
     # 后由 handler 校验 command 取值，非相机命令回退试解析（见 _CAMERA_COMMANDS）。

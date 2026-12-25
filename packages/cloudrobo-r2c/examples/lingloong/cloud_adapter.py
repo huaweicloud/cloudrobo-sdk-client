@@ -39,22 +39,30 @@ chassis 模式（底盘速度演示）:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import logging
 import os
 import struct
-import sys
 import time
 import uuid
 from typing import Any, Dict, List, Sequence
 
-# _cloud_adapter_common 位于 examples/（本脚本上一级目录）；直接运行脚本
-# 时把上一级目录补进 sys.path，保证各种启动目录下都能导入。
+# _cloud_adapter_common 位于 examples/（本脚本上一级目录）。直接运行脚本时用
+# 文件路径显式加载，避免在运行时修改 sys.path（导入内省）。
 try:
     from _cloud_adapter_common import build_parser, normalize_for_logging
 except ImportError:  # pragma: no cover - 仅直接脚本运行时触发
-    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    from _cloud_adapter_common import build_parser, normalize_for_logging
+    _COMMON_FILE = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "_cloud_adapter_common.py"
+    )
+    _COMMON_SPEC = importlib.util.spec_from_file_location("_cloud_adapter_common", _COMMON_FILE)
+    if _COMMON_SPEC is None or _COMMON_SPEC.loader is None:  # pragma: no cover - 共享模块缺失
+        raise
+    _COMMON_MODULE = importlib.util.module_from_spec(_COMMON_SPEC)
+    _COMMON_SPEC.loader.exec_module(_COMMON_MODULE)
+    build_parser = _COMMON_MODULE.build_parser
+    normalize_for_logging = _COMMON_MODULE.normalize_for_logging
 
 logger = logging.getLogger(__name__)
 
@@ -74,12 +82,12 @@ CHUNK_SIZE = 60                     # 30Hz × 2s（publish_hz × 2）
 # 关节 A → 关节 B → 关节 C → 末端 C → 末端 B → 末端 A →
 # 末端 A → 末端 B → 末端 C → 关节 C → 关节 B → 关节 A → 循环。
 # B = 观测到的当前位姿（首次观测快照）；A = B + Δ；C = B − Δ。
-SEQ6_STEPS: List[tuple] = (
+SEQ6_STEPS: List[tuple] = [
     ("joint", +1), ("joint", 0), ("joint", -1),
     ("eef", -1), ("eef", 0), ("eef", +1),
     ("eef", +1), ("eef", 0), ("eef", -1),
     ("joint", -1), ("joint", 0), ("joint", +1),
-)
+]
 SEQ6_JOINT_DELTA_RAD = 0.1          # 关节偏移 ±0.1 rad（约 5.7°）
 SEQ6_EEF_POS_DELTA_M = 0.02         # 末端位置偏移 ±2cm
 SEQ6_EEF_RPY_DELTA_RAD = 0.03       # 末端姿态偏移 ±0.03 rad

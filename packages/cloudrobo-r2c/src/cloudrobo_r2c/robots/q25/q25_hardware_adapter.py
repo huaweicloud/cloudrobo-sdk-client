@@ -812,39 +812,3 @@ class Q25HardwareAdapter(IRobotHardwareAdapter, ICameraFrameSource):
     def is_connected(self) -> bool:
         """检查是否已连接."""
         return self._connected
-
-
-def create_q25_adapter(
-    robot_ip: str = DEFAULT_ROBOT_IP,
-    robot_port: int = DEFAULT_ROBOT_PORT,
-    camera_enabled: bool = True,
-    camera_locations: list = None,
-    rtsp_port: int = DEFAULT_RTSP_PORT,
-    speed_limit: float = 0.6,
-) -> Q25HardwareAdapter:
-    """创建 Q25 硬件适配器的便捷函数.
-
-    Args:
-        robot_ip: 机器人 IP 地址
-        robot_port: 机器人端口
-        camera_enabled: 是否启用摄像头
-        camera_locations: 启用的摄像头列表 (main, front, back)
-        rtsp_port: RTSP 流端口
-        speed_limit: 速度限制因子 (0.0 - 1.0)，降低此值可减少机器人移动速度
-
-    Returns:
-        Q25HardwareAdapter 实例
-    """
-    if camera_locations is None:
-        camera_locations = Q25_CAMERA_LOCATIONS
-    config = Q25HardwareConfig(
-        robot_ip=robot_ip,
-        robot_port=robot_port,
-        camera_enabled=camera_enabled,
-        camera_locations=camera_locations,
-        rtsp_port=rtsp_port,
-        speed_limit=speed_limit,
-    )
-    adapter = Q25HardwareAdapter(config)
-    adapter.connect()
-    return adapter

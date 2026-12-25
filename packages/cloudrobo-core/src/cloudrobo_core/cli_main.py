@@ -9,21 +9,20 @@ from importlib.metadata import version as get_pkg_version
 import click
 import requests
 
-from cloudrobo_core.plugins import PluginGroup
+from cloudrobo_core.cli.config_cmd import config
 from cloudrobo_core.cli.config_utils import ensure_user_config
 from cloudrobo_core.cli.self_cmd import self
-from cloudrobo_core.cli.config_cmd import config
 from cloudrobo_core.cli.skill_cmd import skill
+from cloudrobo_core.plugins import PluginGroup
 from cloudrobo_core.sdk.exceptions import (
     AuthenticationError,
+    BadParameterError,
     CloudRoboError,
     RateLimitError,
     ResourceConflictError,
     ResourceNotFoundError,
-    BadParameterError,
     ServiceError,
 )
-
 
 logger = logging.getLogger("cloudrobo")
 
@@ -52,8 +51,9 @@ def _is_verbose() -> bool:
         if parsed is not None:
             return parsed
     try:
-        from cloudrobo_core.cli.config_utils import USER_CONFIG_PATH
         import yaml
+
+        from cloudrobo_core.cli.config_utils import USER_CONFIG_PATH
         if USER_CONFIG_PATH.exists():
             with open(USER_CONFIG_PATH, "r", encoding="utf-8") as f:
                 user_data = yaml.safe_load(f) or {}
@@ -129,7 +129,7 @@ def _handle_error(e: Exception) -> int:
         return 1
 
     if isinstance(e, RateLimitError):
-        click.echo(f"错误: 请求过于频繁，请稍后重试", err=True)
+        click.echo("错误: 请求过于频繁，请稍后重试", err=True)
         if verbose:
             click.echo(f"详情: {e}", err=True)
             traceback.print_exc()
@@ -150,7 +150,7 @@ def _handle_error(e: Exception) -> int:
     if isinstance(e, requests.ConnectionError):
         click.echo("错误: 网络连接失败，请检查网络或代理设置", err=True)
         click.echo("提示: 可设置环境变量 CLOUDROBO_HTTP_PROXY / CLOUDROBO_HTTPS_PROXY 配置代理", err=True)
-        click.echo("提示: 如遇 SSL 证书问题，可设置 CLOUDROBO_VERIFY_SSL=false（不推荐）或 CLOUDROBO_CA_BUNDLE=/path/to/ca.pem", err=True)
+        click.echo("提示: 如遇 SSL 证书问题，请核对服务域名和证书链。使用私有 CA 时可设置 CLOUDROBO_CA_BUNDLE=/path/to/ca.pem", err=True)
         click.echo("提示: 设置 CLOUDROBO_LOG_TRAFFIC=true 可记录 HTTP 请求详情", err=True)
         if verbose:
             click.echo(f"详情: {e}", err=True)
@@ -202,7 +202,27 @@ cloudrobo.add_command(config)
 cloudrobo.add_command(skill)
 
 
+def _ensure_utf8_console() -> None:
+    """Configure UTF-8 console encoding on Windows to avoid GBK garbled Chinese output."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        if hasattr(sys.stdout, "isatty") and sys.stdout.isatty():
+            ctypes.windll.kernel32.SetConsoleOutputCP(65001)
+            ctypes.windll.kernel32.SetConsoleCP(65001)
+    except (ImportError, AttributeError, OSError) as e:
+        logger.debug("Failed to set Windows UTF-8 console code page: %s", e)
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError, ValueError) as e:
+            logger.debug("Failed to reconfigure console stream to UTF-8: %s", e)
+
+
 def main():
+    _ensure_utf8_console()
     ensure_user_config()
     try:
         cloudrobo(obj={})

@@ -117,7 +117,8 @@ def main() -> int:
             allow_full_input=wants_full_input,
         )
         adapter = RobotFactory.create_hardware_adapter(config)
-        assert isinstance(adapter, GenisomL1Adapter)
+        if not isinstance(adapter, GenisomL1Adapter):
+            raise TypeError(f"Expected GenisomL1Adapter, got {type(adapter).__name__}")
         adapter.connect()
         try:
             state = wait_for_state(

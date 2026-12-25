@@ -209,17 +209,17 @@ class TestExtMetadataAlgorithm:
         assert any("inputs exceeds max items 10" in e for e in errors)
 
     def test_outputs_exceed_max(self, validator):
-        outputs = [{"name": f"out{i}", "access_method": "parameter"} for i in range(6)]
+        outputs = [{"name": f"out{i}", "access_method": "param"} for i in range(6)]
         errors = validator.validate_ext_metadata("algorithm", None, {**ALGO_BASE, "outputs": outputs})
         assert any("outputs exceeds max items 5" in e for e in errors)
 
     def test_input_duplicate_name(self, validator):
-        inputs = [{"name": "same", "access_method": "env"}, {"name": "same", "access_method": "parameter"}]
+        inputs = [{"name": "same", "access_method": "env"}, {"name": "same", "access_method": "param"}]
         errors = validator.validate_ext_metadata("algorithm", None, {**ALGO_BASE, "inputs": inputs})
         assert any("inputs has duplicate name" in e for e in errors)
 
     def test_input_invalid_access_method(self, validator):
-        inputs = [{"name": "in1", "access_method": "invalid"}]
+        inputs = [{"name": "in1", "access_method": "parameter"}]
         errors = validator.validate_ext_metadata("algorithm", None, {**ALGO_BASE, "inputs": inputs})
         assert any("access_method must be one of" in e for e in errors)
 

@@ -211,6 +211,7 @@ class CameraStreamingConfig(_PermissiveModel):
     max_bitrate: int = Field(
         default=300_000,
         ge=0,
+        le=2_147_483_647,
         description="Per-track max bitrate in bps (LiveKit REMB)",
     )
     max_framerate: int = Field(
@@ -219,6 +220,32 @@ class CameraStreamingConfig(_PermissiveModel):
     connect_timeout: float = Field(
         default=5.0, ge=0.0, description="wss connect timeout in seconds"
     )
+    first_frame_timeout_s: float = Field(
+        default=5.0,
+        ge=0.0,
+        description=(
+            "Wait for the first frame before reporting CAMERA_START success; "
+            "0 disables first-frame readiness checking"
+        ),
+    )
+    start_connect_attempts: int = Field(
+        default=2,
+        ge=1,
+        description=(
+            "Initial CAMERA_START connection attempts, including attempts "
+            "after RTC_TOKEN_RENEW rotates the SFU endpoint"
+        ),
+    )
+    start_retry_backoff_s: float = Field(
+        default=1.0,
+        ge=0.0,
+        description="Delay before retrying an initial CAMERA_START connection",
+    )
+    start_total_timeout_s: float = Field(
+        default=20.0,
+        ge=0.1,
+        description="Overall timeout for the initial CAMERA_START connection",
+    )
     dynacast: bool = Field(default=True, description="Enable LiveKit dynacast")
     jwt_renewal_min_window: int = Field(
         default=60, ge=0, description="Minimum JWT renewal window in seconds"
@@ -226,6 +253,17 @@ class CameraStreamingConfig(_PermissiveModel):
     auto_stop_on_no_viewer: bool = Field(
         default=True,
         description="Stop streaming when cloud notifies no-viewer timeout",
+    )
+    rtc_stats_report_enabled: bool = Field(
+        default=True,
+        description=(
+            "Publish measured per-camera outgoing bitrate to device/rtc_stats"
+        ),
+    )
+    rtc_stats_report_interval_s: float = Field(
+        default=5.0,
+        ge=1.0,
+        description="Per-camera RTC bitrate sampling/report interval in seconds",
     )
     reconnect_enabled: bool = Field(
         default=True,

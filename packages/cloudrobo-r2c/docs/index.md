@@ -81,6 +81,7 @@ cloudrobo r2c client --bundle config/<cert-config.zip> \
 | Job | Command / Action | `{project}/{device}/job/command`、`{project}/{device}/job/action` |
 | Job | TaskProcess | `{project}/{device}/job/task` |
 | Camera | CameraCapability / CameraCommand | `{project}/{device}/device/camera_capability`、`{project}/{device}/job/command` |
+| Camera | RtcStatsReport | `{project}/{device}/device/rtc_stats` |
 | Token | TokenRenewRequest | `{project}/{device}/device/token_renew_request` |
 | Ingestion | DataUploadProgress | `{project}/{device}/data_ingestion/upload_status` |
 

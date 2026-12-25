@@ -46,6 +46,7 @@ from .event import EventMessage, EventMetadata
 from .camera_command import CameraCommand
 from .camera_capability import CameraCapability, CameraCapabilityReport
 from .token_renew import TokenRenewRequest
+from .rtc_stats import RtcStatsReport, VideoRtcStats
 from .task_process import (
     TaskProcessMessage,
     TaskNodeInfo,
@@ -95,6 +96,8 @@ __all__ = [
     "CameraCapability",
     "CameraCapabilityReport",
     "TokenRenewRequest",
+    "RtcStatsReport",
+    "VideoRtcStats",
     "TaskProcessMessage",
     "TaskNodeInfo",
     "TaskStepInfo",

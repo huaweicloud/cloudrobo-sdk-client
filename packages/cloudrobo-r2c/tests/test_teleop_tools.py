@@ -19,6 +19,7 @@ extensions = 13``，键名按 ``<hand>.btn.primary`` / ``<hand>.btn.thumbstick``
 from __future__ import annotations
 
 import json
+import logging
 
 import pytest
 from cloudrobo_r2c.common.models import TeleopFrame
@@ -29,6 +30,8 @@ try:
     from cloudrobo_r2c.common.models.generated import teleop_pb2  # type: ignore
 except Exception:  # pragma: no cover - pb2 not built yet
     teleop_pb2 = None
+
+logger = logging.getLogger(__name__)
 
 pytestmark = pytest.mark.skipif(teleop_pb2 is None, reason="teleop_pb2 not generated")
 
@@ -310,7 +313,9 @@ def _best_wrapper_name(payload: bytes):
         try:
             obj = cls.from_protobuf(payload)
             reser = obj.serialize()
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - 候选 wrapper 与 payload 不匹配属预期
+            # 记录不匹配原因后继续尝试下一个候选（不做静默忽略）
+            logger.debug("wrapper %s cannot decode payload: %s", name, exc)
             continue
         cand = (abs(len(reser) - len(payload)), -_score(obj), name)
         if best is None or cand[:2] < best[:2]:

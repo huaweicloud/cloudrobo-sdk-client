@@ -249,12 +249,13 @@ def copy_task(ctx, task_id, name, output_name, task_config, wait_for_result, tim
 
 @proc_group.command("delete-task")
 @click.option("--task-id", required=True, help="任务ID")
+@click.option("--workspace-id", required=True, help="工作空间ID")
 @click.pass_context
 @handle_dataset_error
-def delete_task(ctx, task_id):
+def delete_task(ctx, task_id, workspace_id):
     """删除数据处理任务"""
     client = get_client(ctx, DatasetClient)
-    result = client.delete_tasks([task_id])
+    result = client.delete_tasks([task_id], workspace_id=workspace_id)
     click.echo("已删除")
 
 
@@ -631,12 +632,13 @@ def eval_update_task(ctx, task_id, task_config):
 
 @eval_group.command("delete-task")
 @click.option("--task-id", required=True, help="任务ID")
+@click.option("--workspace-id", required=True, help="工作空间ID")
 @click.pass_context
 @handle_dataset_error
-def eval_delete_task(ctx, task_id):
+def eval_delete_task(ctx, task_id, workspace_id):
     """删除评测任务"""
     client = get_client(ctx, DatasetClient)
-    result = client.delete_eval_task(task_id)
+    result = client.delete_eval_task(task_id, workspace_id=workspace_id)
     click.echo("已删除")
 
 

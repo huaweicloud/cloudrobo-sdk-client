@@ -24,6 +24,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 BLOCK_LEVEL, WARN_LEVEL, INFO_LEVEL = "阻断级", "警告级", "提示"
 
@@ -258,7 +259,21 @@ def main():
         tool_check("black", ["black", "--check", "--quiet", *py_files], parse=lambda ln: _parse_generic(ln, r"^would reformat ([^\s]+).*$", 1))
     reqs = [f for f in files if os.path.basename(f) in ("requirements.txt", "pyproject.toml") and os.path.isfile(f)]
     if reqs:
-        tool_check("pip-audit", ["pip-audit", "--no-deps", "-r", reqs[0]], parse=lambda ln: _parse_generic(ln, r"^([^\s:]+):(\d+): (.*)$", 1))
+        # pip-audit 的 -r 仅接受 requirements 格式（pyproject.toml 只在项目模式 pip-audit <dir>
+        # 下支持，会触发完整构建 + 依赖求解，门禁不采用）；先提取 [project] dependencies
+        # 生成临时 requirements 再审计，提取失败时降级 SKIP，避免把解析报错刷成误导性警告
+        audit_input, tmp_reqs = reqs[0], None
+        if os.path.basename(reqs[0]) == "pyproject.toml":
+            tmp_reqs = _pyproject_to_requirements(reqs[0])
+            if tmp_reqs:
+                audit_input = tmp_reqs
+            else:
+                audit_input = None
+                skips.append("pip-audit: pyproject.toml 无法提取依赖（需 Python 3.11+ tomllib），SKIP")
+        if audit_input:
+            tool_check("pip-audit", ["pip-audit", "--no-deps", "-r", audit_input], parse=lambda ln: _parse_generic(ln, r"^([^\s:]+):(\d+): (.*)$", 1))
+        if tmp_reqs:
+            os.unlink(tmp_reqs)
     md_files = [f for f in files if f.endswith(".md") and not skip(f) and os.path.isfile(f)]
     if md_files and shutil.which("mdl"):
         tool_check("mdl", ["mdl", *md_files], parse=lambda ln: _parse_generic(ln, r"^([^\s:]+):(\d+): (.*)$"))
@@ -321,6 +336,29 @@ def main():
         return 1
     print("\n✅ 门禁通过：无阻断级问题；警告/提示见 annotation 与汇总。")
     return 0
+
+
+def _pyproject_to_requirements(pyproject):
+    """提取 pyproject.toml 的 [project] dependencies 写入临时 requirements 文件（供 pip-audit -r）。
+
+    tomllib 不可用（Python < 3.11）、解析失败或无依赖时返回 None，调用方降级 SKIP。
+    """
+    try:
+        import tomllib
+    except ImportError:
+        return None
+    try:
+        with open(pyproject, "rb") as fh:
+            deps = tomllib.load(fh).get("project", {}).get("dependencies") or []
+    except Exception:  # noqa: BLE001
+        return None
+    deps = [d.strip() for d in deps if isinstance(d, str) and d.strip()]
+    if not deps:
+        return None
+    fd, path = tempfile.mkstemp(suffix=".txt", prefix="pr_gate_audit_")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(deps) + "\n")
+    return path
 
 
 def _parse_generic(ln, pattern, msg_group=3):

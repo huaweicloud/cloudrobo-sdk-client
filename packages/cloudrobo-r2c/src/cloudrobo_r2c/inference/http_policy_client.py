@@ -14,6 +14,7 @@ from typing import Any, Dict, Optional
 
 from cloudrobo_r2c.core.interfaces import IPolicyClient
 from cloudrobo_r2c.inference.route_config import ProtocolConfig
+from cloudrobo_r2c.inference.tls import ca_bundle
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +111,7 @@ class HTTPPolicyClient(IPolicyClient):
                 url=endpoint,
                 json=payload,
                 timeout=timeout,
-                verify=False
+                verify=ca_bundle() or True,
             )
             response.raise_for_status()
         except Exception as exc:

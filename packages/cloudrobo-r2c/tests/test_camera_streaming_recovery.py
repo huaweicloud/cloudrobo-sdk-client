@@ -374,3 +374,43 @@ def test_recovery_cancelled_generation_does_not_connect():
 
     assert [p for p in FakeStreamPublisher.instances if p.connect_calls] == []
     assert manager._recovering is False
+
+
+def test_initial_start_retries_with_renewed_sfu_url():
+    manager = make_manager(
+        start_connect_attempts=2,
+        start_total_timeout_s=1.0,
+        start_retry_backoff_s=0.01,
+    )
+    manager._control_generation = 1
+    manager._desired_state = "running"
+    manager._current_url = "wss://old"
+    manager._current_jwt = _jwt("old-jti")
+    manager._current_room = "room"
+
+    def fake_request_credentials(camera_id):
+        manager.on_token_renewed(
+            make_cmd(token=_jwt("new-jti"), url="wss://rotated")
+        )
+        return True
+
+    manager._request_latest_credentials = fake_request_credentials
+
+    asyncio.run(
+        manager._do_start_streaming(
+            make_cmd(url="wss://old"),
+            ["front"],
+            generation=1,
+            rebuild=True,
+        )
+    )
+
+    urls = [
+        publisher.connect_calls[0][0]
+        for publisher in FakeStreamPublisher.instances
+        if publisher.connect_calls
+    ]
+    assert urls == ["wss://old", "wss://rotated"]
+    assert manager._publisher.connected is True
+    assert manager._publisher.published == ["front"]
+    assert manager._active_cameras == {"front"}

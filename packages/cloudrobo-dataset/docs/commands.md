@@ -71,7 +71,7 @@ cloudrobo dataset eval create-task --name <name> --task-config <json> [--workspa
 | `dataset_name` | string | 是 | 数据集名称 |
 | `dataset_path` | string | 是 | 数据集OBS路径，如 `obs://bucket/path/` |
 | `image` | string | 是 | 容器镜像地址 |
-| `inputs` | string | 否 | 配置文件挂载，JSON 数组字符串。元素取自算子 `ext_metadata.inputs`，仅将 `url_path` 设为 OBS 目录（如机器人描述 `ROBOT_CONFIG_PATH`），必须为 `obs://` 绝对路径且位于工作空间默认 OBS 路径下；`local_path`（容器本地路径）/`method_type`（获取方式）/`path_type`（路径类型）仅 proc 任务支持，eval 任务省略。不需要自定义配置时省略 |
+| `inputs` | string | 否 | 配置文件挂载，JSON 数组字符串。元素取自算子 `ext_metadata.inputs`，仅将 `url_path` 设为 OBS 目录（如机器人描述 `ROBOT_CONFIG_PATH`），必须为 `obs://` 绝对路径且位于工作空间默认 OBS 路径下；eval 任务也接受 `local_path`/`access_method`/`path_type` 字段，其中 `access_method` 仅可取 `env`（默认）/`param`（传其他值如 `parameter` 返回 400），但 `param` 在 eval 任务没有实际命令行传参效果，eval 任务一般省略 `local_path`/`path_type` 并保持 `access_method=env`。不需要自定义配置时省略 |
 | `backflow` | string | 否 | 是否为数据回流调用（运行大屏内部使用的标识），取值 `"true"` / `"false"`，正则 `^(true\|false)$` 校验，缺省按 `"false"` 处理。使用 SDK 时无需设置 |
 | `worker_spec` | object | 是 | worker规格，如 `{"cpu":2,"memory":4}` |
 | `resource_pool_type` | string | 是 | 资源池类型（PUBLIC_POOL / DEDICATED_POOL） |
@@ -175,12 +175,13 @@ cloudrobo dataset eval update-task --task-id <id> --task-config <json>
 ### eval delete-task
 
 ```bash
-cloudrobo dataset eval delete-task --task-id <id>
+cloudrobo dataset eval delete-task --task-id <id> --workspace-id <workspace-id>
 ```
 
 | 选项 | 必填 | 说明 |
 |------|------|------|
 | `--task-id` | 是 | 任务ID |
+| `--workspace-id` | 是 | 工作空间ID |
 
 ---
 
@@ -278,12 +279,14 @@ cloudrobo dataset proc create-task --name <name> --algo-type <type> --task-confi
 | `--timeout` | 否 | 等待超时秒数，默认1800（配合 `--wait` 使用） |
 | `--dry-run` | 否 | 仅预览 |
 
-**inputs 字段（可选）**：配置文件挂载，JSON 数组字符串。每个元素取自算子 `ext_metadata.inputs` 中的对应输入项，除下列字段外保持算子声明的原样：
+**inputs 字段（可选）**：配置文件挂载，JSON 数组字符串，最多 10 个元素（超过返回 400，错误码 `02200026`）。每个元素取自算子 `ext_metadata.inputs` 中的对应输入项，除下列字段外保持算子声明的原样：
 
-- `url_path`：设置为 OBS 目录，`obs://` 绝对路径或工作空间内相对路径（相对路径自动补全 `obs://<工作空间桶>/` 前缀）
-- `local_path`（可选）：容器本地路径，优先于默认挂载路径；同一任务内不允许重复
-- `method_type`（可选）：获取方式，`env`（默认，以环境变量注入容器）/ `param`（超参，以 `--<name> <local_path>` 追加到任务入口命令，不注入环境变量）
-- `path_type`（可选）：路径类型，`BUILD_IN_ASSET`（空间资产）/ `UDF_OBS_ASSET`（OBS）
+- `name`：输入名称，仅允许英文字母/数字/下划线/连字符，长度 2-64
+- `url_path`：设置为 OBS 目录。`obs://` 绝对路径须位于工作空间默认 OBS 路径下；相对路径（不以 `obs://` 开头）的输入必须与算子资产 `ext_metadata.inputs` 中声明的输入同名，后端会改用算子资产声明的 `url_path` 并拼接资产中心桶前缀，资产未声明的输入名返回 400（`the input xxx is not configured in the algorithm asset`）
+- `local_path`：容器本地路径，格式以 `/` 开头、总长 ≤1023、路径段仅限字母/数字/`.`/`_`/`-`（正则 `^/(?=.{0,1023}$)(?:[a-zA-Z0-9._-]+/)*[a-zA-Z0-9._-]*$`），优先于默认挂载路径；同一任务内不允许重复。预置资产算子（`algo_type=PRESET_ASSETS`）可选，缺省按 `url_path` 推导默认挂载路径，传了则覆盖；其他算子资产类型（`WORKSPACE_ASSETS`、`OBS_ASSETS` 等）需要挂载的输入必须显式指定 `local_path`，否则该输入不挂载、不注入环境变量（被静默跳过，不报错）
+- `access_method`（可选）：获取方式，取值仅 `env`（默认，以环境变量注入容器）/ `param`（以 `--<name> <local_path>` 追加到任务入口命令，不注入环境变量），传其他值（包括 `parameter`）返回 400；`param` 必须搭配非空 `local_path`，否则该输入被跳过（无命令行参数），且 `param` 的实际命令行传参行为仅在 proc 任务生效
+- `path_type`（可选）：路径类型，枚举值：`BUILD_IN_ASSET`（空间资产）/ `UDF_OBS_ASSET`（OBS）
+- `asset_name`（可选）：空间资产名称，`path_type=BUILD_IN_ASSET` 时填写来源资产名称；后端透传保存并在任务查询中回显
 
 不需要自定义配置时省略 inputs 字段。
 
@@ -394,12 +397,13 @@ cloudrobo dataset proc copy-task --task-id <task-id> --name copy-task --output-n
 ### delete-task
 
 ```bash
-cloudrobo dataset proc delete-task --task-id <id>
+cloudrobo dataset proc delete-task --task-id <id> --workspace-id <workspace-id>
 ```
 
 | 选项 | 必填 | 说明 |
 |------|------|------|
 | `--task-id` | 是 | 任务ID |
+| `--workspace-id` | 是 | 工作空间ID |
 
 ---
 
