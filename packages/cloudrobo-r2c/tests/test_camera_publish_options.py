@@ -50,6 +50,17 @@ def test_publish_options_use_single_layer_and_configured_caps(monkeypatch):
     }
 
 
+def test_publisher_clamps_max_bitrate_to_int32(monkeypatch):
+    monkeypatch.setattr(stream_publisher, "rtc", _FakeRtc)
+
+    publisher = stream_publisher.StreamPublisher(
+        max_framerate=20,
+        max_bitrate=3_000_000_000,
+    )
+
+    assert publisher._max_bitrate == 2_147_483_647
+
+
 def test_camera_fps_is_clamped_to_max_framerate():
     manager = CameraManager(
         session=object(),

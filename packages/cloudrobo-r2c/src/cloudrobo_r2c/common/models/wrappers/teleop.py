@@ -25,6 +25,7 @@ custom_topic_publisher 通过 ``cloudrobo_r2c.common.models:TeleopFrame``
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional
 
@@ -70,6 +71,8 @@ class RawInputs:
         "thumbstick_x_right": "right.stick.x",
         "thumbstick_y_right": "right.stick.y",
     }
+    # 浮点零值判定容差：摇杆有效行程远大于该值，避免用 == 直接比较浮点
+    _ZERO_TOL = 1e-12
 
     @classmethod
     def from_extensions(
@@ -102,7 +105,8 @@ class RawInputs:
                 extensions[key] = ExtensionValue.from_scalar(value)
         for attr, key in self._FLOAT_KEYS.items():
             value = getattr(self, attr)
-            if value != 0.0:
+            # 浮点不使用 == 直接比较：按容差判断"是否为零"（摇杆抖动级别不计）
+            if not math.isclose(value, 0.0, rel_tol=0.0, abs_tol=self._ZERO_TOL):
                 extensions[key] = ExtensionValue.from_scalar(value)
         return extensions
 

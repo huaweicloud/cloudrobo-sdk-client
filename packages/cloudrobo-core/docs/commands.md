@@ -102,7 +102,7 @@ cloudrobo:
 | `CLOUDROBO_NO_PROXY` | `cloudrobo.proxy.no_proxy` | 不走代理的地址（优先级高于标准变量） |
 | `CLOUDROBO_PROXY_USERNAME` | `cloudrobo.proxy.username` | 代理认证用户名 |
 | `CLOUDROBO_PROXY_PASSWORD` | `cloudrobo.proxy.password` | 代理认证密码 |
-| `CLOUDROBO_VERIFY_SSL` | `debug.verify_ssl` | SSL 验证开关（true/false） |
+| `CLOUDROBO_VERIFY_SSL` | `debug.verify_ssl` | TLS 证书校验开关（默认 true） |
 | `CLOUDROBO_CA_BUNDLE` | `debug.ca_bundle` | CA 证书包路径 |
 | `CLOUDROBO_LOG_TRAFFIC` | `debug.log_traffic` | 流量日志开关（true/false） |
 | `CLOUDROBO_VERBOSE` | `debug.verbose` | 详细日志开关（true/false），等同于 `-v` |

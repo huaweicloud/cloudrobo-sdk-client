@@ -9,5 +9,6 @@
 -e packages/cloudrobo-dispatch
 -e packages/cloudrobo-r2c
 -e packages/cloudrobo-ingestion
+-e packages/cloudrobo-model
 -e tools/ingestion-mock[test]
 -e ./

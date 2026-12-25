@@ -166,7 +166,7 @@ EXT_METADATA_RULES: Dict[str, Dict] = {
                 "item_fields": {
                     "name": {"type": "string", "pattern": INPUT_OUTPUT_NAME_PATTERN, "required": True,
                              "pattern_desc": "1-64 chars: English, digits, hyphen, underscore"},
-                    "access_method": {"type": "string", "enum": {"env", "parameter"}, "required": True},
+                    "access_method": {"type": "string", "enum": {"env", "param"}, "required": True},
                     "description": {"type": "string", "pattern": INPUT_OUTPUT_DESC_PATTERN,
                                     "pattern_desc": "0-512 chars"},
                 },
@@ -178,7 +178,7 @@ EXT_METADATA_RULES: Dict[str, Dict] = {
                 "item_fields": {
                     "name": {"type": "string", "pattern": INPUT_OUTPUT_NAME_PATTERN, "required": True,
                              "pattern_desc": "1-64 chars: English, digits, hyphen, underscore"},
-                    "access_method": {"type": "string", "enum": {"env", "parameter"}, "required": True},
+                    "access_method": {"type": "string", "enum": {"env", "param"}, "required": True},
                     "description": {"type": "string", "pattern": INPUT_OUTPUT_DESC_PATTERN,
                                     "pattern_desc": "0-512 chars"},
                 },

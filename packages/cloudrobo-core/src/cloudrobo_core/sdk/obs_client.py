@@ -1,12 +1,17 @@
-import os
-import time
-import logging
 import json
+import logging
+import os
+import ssl
+import time
 from pathlib import Path
 from typing import Any, Dict, Optional
+
 from rich.progress import (
-    Progress, BarColumn, TextColumn, TaskProgressColumn,
-    TimeRemainingColumn
+    BarColumn,
+    Progress,
+    TaskProgressColumn,
+    TextColumn,
+    TimeRemainingColumn,
 )
 
 try:
@@ -29,8 +34,13 @@ _OBS_ENDPOINT_ENV_KEY = "CLOUDROBO_OBS_ENDPOINT"
 
 class OBSClient:
 
-    def __init__(self, config: Optional[Config] = None, bucket_name: str = None,
-                 timeout: Optional[float] = None):
+    def __init__(
+        self,
+        config: Optional[Config] = None,
+        bucket_name: str = None,
+        timeout: Optional[float] = None,
+        endpoint: Optional[str] = None,
+    ):
         """
         Initialize OBS client
 
@@ -38,38 +48,57 @@ class OBSClient:
             config: Config instance, creates a default one if not provided
             bucket_name: Default bucket name
             timeout: Optional OBS SDK socket timeout in seconds
+            endpoint: Optional explicit OBS endpoint override
         """
         self.config = config or Config()
         self.bucket_name = bucket_name
 
         self.access_key = self.config.ak
         self.secret_key = self.config.sk
-        self.endpoint = self._resolve_endpoint()
+        self.endpoint = self._resolve_endpoint(endpoint)
         self.last_upload_error = None
+        self.last_download_error = None
+        self.last_list_error = None
 
         # Create OBS client instance
         try:
             options = {"timeout": timeout} if timeout is not None else {}
+            ca_bundle = getattr(self.config, "ca_bundle", "") or ""
+            verify_ssl = bool(ca_bundle) or getattr(self.config, "verify_ssl", True)
             self.client = ObsClient(
                 access_key_id=self.access_key,
                 secret_access_key=self.secret_key,
                 server=self.endpoint,
+                ssl_verify=verify_ssl,
                 **options,
             )
+            # The OBS SDK's ssl_verify flag alone does not check the hostname.
+            if verify_ssl and self.client.context is not None:
+                self.client.context = ssl.create_default_context(cafile=ca_bundle or None)
             logger.info("OBS client initialized successfully")
         except Exception as e:
-            logger.error("OBS client initialization failed: %s", exception_details(e, credential_values(self)))
+            logger.error(
+                "OBS client initialization failed: %s",
+                exception_details(e, credential_values(self)),
+            )
             raise
 
-    def _resolve_endpoint(self) -> str:
-        """Resolve OBS endpoint from environment variable or config."""
-        endpoint = os.environ.get(_OBS_ENDPOINT_ENV_KEY, "")
-        if endpoint:
-            return endpoint
-        endpoint = self.config.endpoints.get("cloudrobo-obs", "")
-        if "{region}" in endpoint:
-            endpoint = endpoint.replace("{region}", self.config.region)
-        return endpoint
+    def _resolve_endpoint(self, endpoint: Optional[str] = None) -> str:
+        """Resolve OBS endpoint from explicit argument, environment variable, or config."""
+        for candidate in (
+            endpoint,
+            os.environ.get(_OBS_ENDPOINT_ENV_KEY, ""),
+            os.environ.get("CLOUDROBO_ENDPOINT_CLOUDROBO_OBS", ""),
+        ):
+            if candidate and candidate.strip():
+                resolved = candidate.strip()
+                if "{region}" in resolved:
+                    resolved = resolved.replace("{region}", self.config.region)
+                return resolved
+        resolved = self.config.endpoints.get("cloudrobo-obs", "")
+        if "{region}" in resolved:
+            resolved = resolved.replace("{region}", self.config.region)
+        return resolved
 
     def set_bucket(self, bucket_name: str):
         """
@@ -241,6 +270,7 @@ class OBSClient:
         Returns:
             Return True if download succeeds, otherwise False
         """
+        self.last_download_error = None
         if bucket_name is None:
             bucket_name = self.bucket_name
 
@@ -270,15 +300,17 @@ class OBSClient:
                 kwargs['progressCallback'] = progressCallback
             response = self.client.downloadFile(**kwargs)
 
-            if response.status == 200:
+            if response is not None and response.status == 200:
                 if progressCallback is None:
                     logger.info(f"File downloaded successfully: {obs_path} -> {local_path}")
                 return True
             else:
-                logger.error(f"File download failed, status code: {response.status}")
+                self.last_download_error = response_details(response, credential_values(self))
+                logger.error("File download failed: %s", self.last_download_error)
                 return False
         except Exception as e:
-            logger.error(f"File download exception: {e}")
+            self.last_download_error = exception_details(e, credential_values(self))
+            logger.error("File download exception: %s", self.last_download_error)
             return False
 
     def upload_folder(self, local_folder: str, obs_prefix: str, bucket_name: str = None,
@@ -530,6 +562,7 @@ class OBSClient:
         Returns:
             Object list
         """
+        self.last_list_error = None
         if bucket_name is None:
             bucket_name = self.bucket_name
 
@@ -552,12 +585,15 @@ class OBSClient:
 
                 response = self.client.listObjects(**list_kwargs)
 
-                if response.status != 200:
-                    logger.error(f"Listing objects failed, status code: {response.status}")
+                if response is None or response.status != 200:
+                    self.last_list_error = response_details(response, credential_values(self))
+                    logger.error("Listing objects failed: %s", self.last_list_error)
                     return []
 
-                if response.body.contents:
-                    for obj in response.body.contents:
+                body = getattr(response, 'body', None)
+                contents = getattr(body, 'contents', None) if body is not None else None
+                if contents:
+                    for obj in contents:
                         objects.append({
                             'key': obj.key,
                             'size': obj.size,
@@ -565,14 +601,25 @@ class OBSClient:
                             'etag': obj.etag
                         })
 
-                if getattr(response, 'isTruncated', False) and getattr(response, 'nextMarker', None):
-                    marker = response.nextMarker
+                is_truncated = (
+                    getattr(body, 'is_truncated', None)
+                    or getattr(body, 'isTruncated', None)
+                    or getattr(response, 'isTruncated', False)
+                )
+                next_marker = (
+                    getattr(body, 'next_marker', None)
+                    or getattr(body, 'nextMarker', None)
+                    or getattr(response, 'nextMarker', None)
+                )
+                if is_truncated and next_marker:
+                    marker = next_marker
                 else:
                     break
 
             return objects
         except Exception as e:
-            logger.error(f"Listing objects exception: {e}")
+            self.last_list_error = exception_details(e, credential_values(self))
+            logger.error("Listing objects exception: %s", self.last_list_error)
             return []
 
     def head_object(self, obs_path: str, bucket_name: str = None) -> Optional[Dict[str, Any]]:

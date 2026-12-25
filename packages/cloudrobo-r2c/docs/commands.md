@@ -101,12 +101,18 @@ camera_streaming:
   default_width: 640
   default_height: 480
   default_fps: 20
-  max_bitrate: 300000
+  max_bitrate: 300000            # int32, <= 2147483647
   max_framerate: 20
   connect_timeout: 5.0
+  first_frame_timeout_s: 5.0      # 首帧就绪后才上报 CAMERA_START success；0 关闭
+  start_connect_attempts: 2       # 首次启动最多连接次数（含 SFU 凭据轮换）
+  start_retry_backoff_s: 1.0
+  start_total_timeout_s: 20.0
   dynacast: true
   jwt_renewal_min_window: 60
   auto_stop_on_no_viewer: true
+  rtc_stats_report_enabled: true
+  rtc_stats_report_interval_s: 5.0 # 每路视频实测码率采样/上报周期
   # 断连自愈（wss 永久断连后自动用最新 url/token 重建连接）
   reconnect_enabled: true
   reconnect_grace_s: 1.0              # 等待 LiveKit 内建重连收尾的宽限期
@@ -118,13 +124,18 @@ camera_streaming:
 
 帧源支持 `realsense` / `source`（V4L2）/ `video` / `file` / `h`+`w`+`c`（随机图）。云端下发 `CAMERA_START` 后开始推流，能力信息上报到 `device/camera_capability`。
 
+推流期间，SDK 周期读取 LiveKit outbound RTP 的累计 `bytes_sent`，按相邻采样差值计算每路相机的实测码率，并发布到 `{project_id}/{robot_id}/device/rtc_stats`。首次采样只建立字节基线，后续消息中的 `measured=true` 表示码率已由实际发送字节计算得出。
+
 **断连与 URL 轮换处理：**
 
 - 服务端可能在每次 `CAMERA_START` 或 `RTC_TOKEN_RENEW` 中下发不同的接入 `url`（LiveKit 节点轮换）；SDK 始终把最新 `url`/`token`/`room` 缓存为后续连接凭据。
+- 首次 `CAMERA_START` 连接失败时，SDK 会按 `start_connect_attempts` 重试；重试前发送 `token_renew_request`，跨 SFU 时服务端必须在 `RTC_TOKEN_RENEW` 中返回完整的新 `url`/`token`/`room`。
 - **短时断连**：先由 LiveKit 内建重连处理（复用建连时的 URL）；成功则自动重发布 Track 并清除告警。
 - **永久断连**（内建重连最终失败）：宽限期后进入应用层自愈——先用缓存中的最新凭据重连；失败则通过 `device/token_renew_request` 请求续签，等待 `RTC_TOKEN_RENEW` 返回轮换后的 `url`+`token` 并立即重试；按指数退避持续尝试，直至成功 / `CAMERA_STOP` / 新的 `CAMERA_START` / 清理。
 - 推流健康期间收到的新 URL 只更新缓存，不中断当前连接；下次重连时使用最新 URL。
-- 被服务端踢除（`PARTICIPANT_REMOVED`，如码率超限）**不会**自动重连，等待服务端重新下发 `CAMERA_START`。
+- LiveKit `disconnected` 事件只提供 `DisconnectReason` 枚举。SDK 按真实原因上报同名告警（如 `DUPLICATE_IDENTITY`、`SERVER_SHUTDOWN`、`PARTICIPANT_REMOVED`、`ROOM_DELETED`、`CONNECTION_TIMEOUT`、`MEDIA_FAILURE`）；未知原因回退为 `WSS_CONNECT_FAILED`。
+- `PARTICIPANT_REMOVED` 仅表示服务端调用了 RemoveParticipant，不等价于码率超限，因此上报 `PARTICIPANT_REMOVED` 告警；只有上游明确提供 `BITRATE_EXCEEDED` 真实原因时才上报码率超限。
+- 被服务端移除（`PARTICIPANT_REMOVED`）**不会**自动重连，等待服务端重新下发 `CAMERA_START`。
 
 ### 数据面转发（`--forwarder-config`）
 

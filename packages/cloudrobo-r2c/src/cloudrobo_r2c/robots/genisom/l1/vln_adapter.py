@@ -125,7 +125,7 @@ class GenisomVLNAdapter(GenisomL1Adapter):
         return WaypointFollower(yaw_encoding=self.encoding)
 
     def _open_terminal(self) -> None:
-        fd = os.open("/dev/tty", os.O_RDWR | os.O_NONBLOCK | os.O_NOCTTY)
+        fd = os.open("/dev/tty", os.O_RDWR | os.O_NONBLOCK | os.O_NOCTTY, 0o600)
         try:
             if os.tcgetpgrp(fd) != os.getpgrp():
                 raise RuntimeError("VLN execution requires the foreground local terminal")

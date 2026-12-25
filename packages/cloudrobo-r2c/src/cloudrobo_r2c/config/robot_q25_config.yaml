@@ -80,7 +80,7 @@ camera_streaming:
     front: "front"
   default_width: 224
   default_height: 224
-  default_fps: 20
+  default_fps: 15
   max_bitrate: 300000
   max_framerate: 20
 

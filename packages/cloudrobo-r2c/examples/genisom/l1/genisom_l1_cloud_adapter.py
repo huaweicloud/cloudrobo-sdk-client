@@ -148,12 +148,13 @@ class Review:
         ):
             raise ValueError("device has a different signed plan or aborted this review")
         if (
-            type(state.get("safety_index")) is not int
-            or type(state.get("safety_ready")) is not bool
+            not isinstance(state.get("safety_index"), int)
+            or isinstance(state.get("safety_index"), bool)
+            or not isinstance(state.get("safety_ready"), bool)
         ):
             raise ValueError("missing device-side safety review status")
         mode, armed = state.get("control_mode"), state.get("armed")
-        if type(mode) is not int or type(armed) is not bool:
+        if not isinstance(mode, int) or isinstance(mode, bool) or not isinstance(armed, bool):
             raise ValueError("missing control-mode or arming feedback")
         if (armed or state.get("arm_requested") is True) and not self.arm_sent:
             raise ValueError("edge already armed outside this review session")

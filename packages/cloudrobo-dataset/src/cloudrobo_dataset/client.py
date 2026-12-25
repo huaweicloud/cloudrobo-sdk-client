@@ -217,8 +217,11 @@ class DatasetClient(BaseClient):
         params["workspace_id"] = ws_id
         return self._client.get(self._url("/v1/data-eng/proc-tasks"), params=params)
 
-    def delete_tasks(self, task_ids: List[str]) -> Any:
-        return self._client.delete(self._url("/v1/data-eng/proc-tasks"), params={"ids": ",".join(task_ids)})
+    def delete_tasks(self, task_ids: List[str], workspace_id: str) -> Any:
+        return self._client.delete(
+            self._url("/v1/data-eng/proc-tasks"),
+            params={"ids": ",".join(task_ids), "workspace_id": workspace_id},
+        )
 
     def update_task(self, task_id: str, req: Dict) -> Dict:
         return self._client.patch(self._url(f"/v1/data-eng/proc-tasks/{task_id}"), json=req)
@@ -438,8 +441,11 @@ class DatasetClient(BaseClient):
     def update_eval_task(self, task_id: str, req: Dict) -> Dict:
         return self._client.patch(self._url(f"/v1/data-eng/eval-tasks/{task_id}"), json=req)
 
-    def delete_eval_task(self, task_id: str) -> Dict:
-        return self._client.delete(self._url(f"/v1/data-eng/eval-tasks/{task_id}"))
+    def delete_eval_task(self, task_id: str, workspace_id: str) -> Dict:
+        return self._client.delete(
+            self._url(f"/v1/data-eng/eval-tasks/{task_id}"),
+            params={"workspace_id": workspace_id},
+        )
 
     def list_eval_log_files(self, task_id: str, is_system: bool = True) -> Dict:
         return self._client.get(

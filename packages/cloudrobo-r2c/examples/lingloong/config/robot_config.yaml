@@ -18,15 +18,15 @@
 schema_version: "v2.1"
 
 runtime:
-  publish_hz: 16.0
+  publish_hz: 8.0
   max_duration_s: 0.0
   dry_run: true                     # 首次联调保持 true，验证后再改 false
   # 心跳自动发布（主 session {pid}/{did}/state/heartbeats）
   heartbeat: { enabled: true, interval_ms: 600, jitter_ms: 50,
                status: ONLINE, mode: AUTO }
-  action_response_timeout_s: 3.0
-  action_response_timeout_initial_s: 3.0
-  action_response_timeout_backoff: 3.0
+  action_response_timeout_s: 5.0
+  action_response_timeout_initial_s: 5.0
+  action_response_timeout_backoff: 5.0
   max_enqueue_actions_per_chunk: 60
   enable_action_chunk_alignment: false
   skip_initial_observations: 1
@@ -41,6 +41,39 @@ runtime:
       j: "robot_enable_down"    # 下使能
       n: "robot_normal_mode"    # 普通模式
       t: "robot_retract_mode"   # 收拢模式
+
+  # ── 异步请求 + 观测融合（灵龙真机现场值）──────────────────────────
+  # 动作队列剩余深度 <= publish_trigger_threshold 且未在等待动作时，
+  # 不等下一个发布周期、立即发下一观测（提前量需覆盖云端推理时延）；
+  # 新旧动作块按 window_size 加权交叉淡化衔接（灵龙不用
+  # nearest_neighbor）。state_types 必须写满动作 position 的 20 维。
+  async_request:
+    enabled: true
+    publish_trigger_threshold: 24
+    fusion:
+      strategy: weighted_average
+      window_size: 8
+      state_types:                     # 必须写满动作 position 的 20 维
+        - joint_angle                  # 0  left_arm_j1
+        - joint_angle                  # 1  left_arm_j2
+        - joint_angle                  # 2  left_arm_j3
+        - joint_angle                  # 3  left_arm_j4
+        - joint_angle                  # 4  left_arm_j5
+        - joint_angle                  # 5  left_arm_j6
+        - joint_angle                  # 6  left_arm_j7
+        - joint_angle                  # 7  left_gripper 0..1
+        - joint_angle                  # 8  right_arm_j1
+        - joint_angle                  # 9  right_arm_j2
+        - joint_angle                  # 10 right_arm_j3
+        - joint_angle                  # 11 right_arm_j4
+        - joint_angle                  # 12 right_arm_j5
+        - joint_angle                  # 13 right_arm_j6
+        - joint_angle                  # 14 right_arm_j7
+        - joint_angle                  # 15 right_gripper 0..1
+        - joint_angle                  # 16 waist_j1
+        - joint_angle                  # 17 waist_j2
+        - joint_angle                  # 18 waist_j3
+        - joint_angle                  # 19 waist_j4
 
 hardware:
   type: "lingloong"                  # entry point（r2c_sdk.adapters）
@@ -114,6 +147,8 @@ hardware:
     depth:
       enabled: true
       port: 16002
+      # 接收地址：默认仅本机（深度桥与适配器同机）；跨机部署时改为 0.0.0.0
+      bind: "127.0.0.1"
 
     # ── 动作解析 ───────────────────────────────────────────────────
     relative: false                 # true：动作组按叠加（增量）解析
@@ -310,13 +345,13 @@ r2c_to_device:
       source: "end_effector_states.position"
       source_name_ref: "left_gripper"
       transforms:
-        - threshold_binary: {threshold: 0.5, high: 1.0, low: 0.0}
+        - threshold_binary: {threshold: 0.6, high: 1.0, low: 0.0}
       required: false
     - target: "right_gripper"
       source: "end_effector_states.position"
       source_name_ref: "right_gripper"
       transforms:
-        - threshold_binary: {threshold: 0.5, high: 1.0, low: 0.0}
+        - threshold_binary: {threshold: 0.6, high: 1.0, low: 0.0}
       required: false
     # 底盘期望速度 [vx(m/s), w(rad/s)]：R2C 标准动作无底盘字段，走
     # extensions 通道——云端 payload 携带

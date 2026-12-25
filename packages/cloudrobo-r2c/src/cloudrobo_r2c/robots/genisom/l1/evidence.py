@@ -120,25 +120,28 @@ def queue_model_reset(directory: Path) -> None:
 
 
 def _plain(value: Any) -> Any:
+    """Render nested evidence values as JSON-safe primitives (single return point)."""
     if isinstance(value, Mapping):
-        return {str(k): _plain(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_plain(v) for v in value]
-    if isinstance(value, (bytes, bytearray, memoryview)):
-        return {"base64": base64.b64encode(value).decode("ascii")}
-    if hasattr(value, "ext_decode"):
+        result: Any = {str(k): _plain(v) for k, v in value.items()}
+    elif isinstance(value, (list, tuple)):
+        result = [_plain(v) for v in value]
+    elif isinstance(value, (bytes, bytearray, memoryview)):
+        result = {"base64": base64.b64encode(value).decode("ascii")}
+    elif hasattr(value, "ext_decode"):
         entry = {"dtype": value.dtype, "shape": list(value.shape), "mime_type": value.mime_type}
         try:
             entry["value"] = _plain(value.ext_decode())
         except Exception as exc:
             entry["decode_error"] = str(exc)
             entry["data"] = _plain(value.data)
-        return entry
-    if hasattr(value, "tolist"):
-        return _plain(value.tolist())
-    if isinstance(value, float) and not math.isfinite(value):
-        return str(value)
-    return value
+        result = entry
+    elif hasattr(value, "tolist"):
+        result = _plain(value.tolist())
+    elif isinstance(value, float) and not math.isfinite(value):
+        result = str(value)
+    else:
+        result = value
+    return result
 
 
 def _clock(stamp: int) -> str:
