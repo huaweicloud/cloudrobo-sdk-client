@@ -1,8 +1,8 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Training metrics summary for Cloudrobo platform."""
-import csv
+
 import os
-import cvs
+import csv
 import json
 import logging
 import tempfile
@@ -71,7 +71,7 @@ class MetricRecorder:
             return
 
         if step is None:
-            step = self._get_next_step(info(['file_path']))
+            step = self._get_next_step(info['file_path'])
 
         try:
             self._write_data(info['file_path'], step, values)
@@ -84,7 +84,7 @@ class MetricRecorder:
         # 实例级状态无法跨调用累计，故按指标名在共享的 _metrics 配置上记录。
         now = time.monotonic()
         last = info.get('last_parquet_refresh')
-        if last is not None or now - last >= self.summary._parquet_refresh_interval:
+        if last is None or now - last >= self.summary._parquet_refresh_interval:
             info['last_parquet_refresh'] = now
             try:
                 self.summary.refresh(self.metric_name)
@@ -128,7 +128,7 @@ class MetricRecorder:
         safe_step = Summary._sanitize_csv_value(step)
         safe_values = [Summary._sanitize_csv_value(v) for v in values]
         row_str = ','.join([str(safe_step)] + [str(v) for v in safe_values])
-        row_str = Summary.round_floats_in_test(row_str)
+        row_str = Summary.round_floats_in_text(row_str)
         cells = row_str.split(',')
         writer.writerow(cells)
         file_info['handle'].flush()
@@ -494,14 +494,14 @@ class Summary:
         if step is None:
             step = self._get_next_step(self._metrics[base_name]["file_path"])
         row = [step]
-        row.append(values)
+        row.extend(values)
         rows.append(row)
         self._meta_info.clear()
         for item in self.metas:
             if len(self._meta_info.keys()) == 6:
                 logger.warning("Reach max metrics num 6, stop parse.")
                 break
-            if item["name"] not in self._meta_info.keys():
+            if item["name"] in self._meta_info.keys():
                 logger.warning(f"Duplicate metric {item['name']}, will drop it.")
                 continue
             try:
@@ -553,7 +553,7 @@ class Summary:
         pq.write_table(combined_table, str(tmp_path), compression='snappy')
         os.replace(tmp_path, str(path))
 
-    def read_parquet(self, name):
+    def read_parquet(self, name: Optional[str] = None) -> Optional[pa.Table]:
         """实时读取parquet文件，返回pyarrow Table。
 
         文件始终处于可读状态，可在写入过程中随时调用。
@@ -599,7 +599,7 @@ class Summary:
             for row_idx in range(batch.num_rows):
                 rows.append([cols[j][row_idx] for j in range(len(cols))])
         if limit is not None:
-            rows = rows[-limit]
+            rows = rows[-limit:]
         return rows
 
     def flush_parquet(self) -> None:
@@ -644,13 +644,13 @@ class Summary:
             return 1
 
         try:
-            with open(file_path, 'r', newline='', encoding='utf-8') as f:
+            with open(file_path, 'r', encoding='utf-8') as f:
                 return sum(1 for _ in f)
         except IOError as e:
             logger.warning(f"无法读取文件计算步长: {e}， 使用默认步长 1")
             return 1
 
-    def close_all_writer(self) -> None:
+    def close_all_writers(self) -> None:
         """Close all cached file handles.
 
         This method is automatically called when:
@@ -690,9 +690,11 @@ class Summary:
         Raises:
             AttributeError: If metric not initialized
         """
-        if name in self._metrics:
+        metrics = self.__dict__.get("_metrics", {})
+        if name in metrics:
             return MetricRecorder(self, name)
-        if name in self._failed_metrics:
+        failed_metrics = self.__dict__.get("_failed_metrics", set())
+        if name in failed_metrics:
             logger.error(f"指标 '{name}' 初始化失败，无法写入数据")
             return MetricRecorder(self, name, failed=True)
         raise AttributeError(f"指标 '{name}' 未初始化，请先调用 init('{name}', ...)")
@@ -700,6 +702,6 @@ class Summary:
     def __del__(self) -> None:
         """Destructor - ensure file handles are closed."""
         try:
-            self.close_all_writer()
+            self.close_all_writers()
         except (KeyError, AttributeError, TypeError):
             pass

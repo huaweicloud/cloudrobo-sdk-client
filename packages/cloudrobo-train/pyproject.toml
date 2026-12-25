@@ -25,6 +25,8 @@ classifiers = [
 dependencies = [
     "click>=8.0",
     "hw-cloudrobo-core>=0.1.0",
+    "pyarrow",
+    "pydantic",
 ]
 
 [project.entry-points."cloudrobo.groups"]

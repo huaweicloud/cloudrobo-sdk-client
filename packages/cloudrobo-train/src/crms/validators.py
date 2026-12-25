@@ -56,9 +56,9 @@ if PYDANTIC_V2:
             with_timestamp: Whether to include timestamp
         """
         name: str = Field(..., pattern=NAME_PATTERN)
-        x: str = Field(..., pattern=DESC_PATTERN)
+        x: str = Field(..., pattern=NAME_PATTERN)
         ys: List[str] = Field(..., min_length=1)
-        series: Optional[List[str]] = Field(None, min_length=4)
+        series: Optional[List[str]] = Field(None, max_length=4)
         description: str = ""
         smooth: bool = False
         with_timestamp: bool = False
@@ -109,7 +109,7 @@ else:
             with_timestamp: Whether to include timestamp
         """
         name: str = Field(..., regex=NAME_PATTERN)
-        x: str = Field(..., regex=DESC_PATTERN)
+        x: str = Field(..., regex=NAME_PATTERN)
         ys: List[str] = Field(..., min_items=1)
         series: Optional[List[str]] = Field(None, max_items=4)
         description: str = ""
