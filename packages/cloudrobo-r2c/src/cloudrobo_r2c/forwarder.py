@@ -14,7 +14,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple, Union
 
 import yaml
 
@@ -85,6 +85,32 @@ class RouteSpec:
     # 时帧不丢弃而是入缓存（按收到时刻完成 source/timestamp 改写），
     # 门开后按序冲刷（旧帧在前）；缓存满则丢弃新帧
     cache_size: int = 0
+
+
+class SubscriberMatching(NamedTuple):
+    """Publisher-matching state of one route's send side (who consumes the output).
+
+    ``from_*`` is where the forwarder receives frames and ``to_*`` is where it
+    republishes them; ``matching`` is true while a remote subscriber consumes
+    ``to_topic`` on ``to_session``.  Every route is treated alike: the signal
+    is per direction and topic, not per topic kind.
+    """
+
+    from_session: str
+    from_topic: str
+    to_session: str
+    to_topic: str
+    matching: bool
+
+
+class _PublishTarget(NamedTuple):
+    """Registered send side of one cross-session route."""
+
+    from_session: str
+    from_topic: str
+    to_session: str
+    to_topic: str
+    session: R2CSession
 
 
 @dataclass
@@ -570,9 +596,10 @@ class Forwarder:
         self._route_meta: Dict[str, Tuple[str, str, Any, int]] = {}
         # 每条启用缓存的 route 注册一个"门开即冲刷"闭包
         self._cache_flushers: List[Any] = []
-        # (session, topic) pairs whose publisher matching indicates a remote
-        # subscriber for forwarded observations (the actual cloud uplink).
-        self._observation_publish_targets: List[Tuple[R2CSession, str]] = []
+        # Send side of every cross-session route. Publisher matching there
+        # tells whether a remote subscriber currently consumes the forwarded
+        # topic; all routes are registered alike and only differ by direction.
+        self._publish_targets: List[_PublishTarget] = []
         self._resolvers: Dict[str, TopicResolver] = {}
         for name_, session in sessions.items():
             self._resolvers[name_] = TopicResolver(session.project_id, session.device_id)
@@ -808,17 +835,73 @@ class Forwarder:
         self._cache_flushers.append(runtime.flush_if_due)
 
         from_session.transport.subscribe(from_topic, runtime.handle)
-        if (
-            to_topic == "inference/observations"
-            or to_topic.endswith("/inference/observations")
-        ) and to_session is not from_session:
-            self._observation_publish_targets.append((to_session, to_topic))
+        if to_session is not from_session:
+            # Watch every route's send side: matching reports whether anyone
+            # consumes what we republish, independent of the topic kind.
+            # Same-session routes are skipped because the forwarder's own
+            # receive subscription would keep that publisher matching true.
+            self._publish_targets.append(
+                _PublishTarget(
+                    from_session=route.from_session,
+                    from_topic=from_topic,
+                    to_session=route.to_session,
+                    to_topic=to_topic,
+                    session=to_session,
+                )
+            )
         logger.info(
             "forwarding %s -> %s%s",
             from_topic,
             to_topic,
             " (source rewritten)" if rewrite is not None else "",
         )
+
+    def subscribe_subscriber_matching(
+        self, callback: Callable[[SubscriberMatching], None]
+    ) -> None:
+        """Report who consumes the output of every forwarded route.
+
+        Every route gets the same treatment: ``callback`` receives one
+        :class:`SubscriberMatching` per route (its receive side and send side,
+        resolved topics, and whether a remote subscriber currently matches the
+        publisher), first with the current state and again on each change.
+        A transport that cannot watch publisher matching is skipped with a
+        warning.
+        """
+        for target in self._publish_targets:
+            subscribe = getattr(
+                target.session.transport, "subscribe_publisher_matching", None
+            )
+            if subscribe is None:
+                logger.warning(
+                    "Transport for %s does not support publisher matching; "
+                    "subscriber changes on %s are not reported.",
+                    target.to_session,
+                    target.to_topic,
+                )
+                continue
+
+            def _on_matching(
+                matching: bool, _target: _PublishTarget = target
+            ) -> None:
+                callback(
+                    SubscriberMatching(
+                        from_session=_target.from_session,
+                        from_topic=_target.from_topic,
+                        to_session=_target.to_session,
+                        to_topic=_target.to_topic,
+                        matching=bool(matching),
+                    )
+                )
+
+            try:
+                subscribe(target.to_topic, _on_matching)
+            except Exception:
+                logger.exception(
+                    "Failed to watch subscriber matching for %s on %s; skipped",
+                    target.to_topic,
+                    target.to_session,
+                )
 
     def subscribe_observation_subscriber_matching(
         self, callback: Callable[[bool], None]
@@ -829,22 +912,29 @@ class Forwarder:
         cloud subscriber is visible as publisher matching on that session's
         output topic, not on the robot's own session.  With several uplinks
         the branches are OR-ed: ``True`` when the first branch gains a
-        subscriber, ``False`` only when the last branch loses theirs.
+        subscriber, ``False`` only when the last branch loses theirs.  This is
+        the observation-topic view of :meth:`subscribe_subscriber_matching`.
         """
-        if not self._observation_publish_targets:
+        observation_targets = [
+            target
+            for target in self._publish_targets
+            if target.to_topic == "inference/observations"
+            or target.to_topic.endswith("/inference/observations")
+        ]
+        if not observation_targets:
             logger.warning(
                 "No forwarded observation route found; new observation subscribers "
                 "will not trigger an immediate publish."
             )
             return
         aggregate = _ObservationMatchingAggregator(callback)
-        for session, topic in self._observation_publish_targets:
+        for target in observation_targets:
             subscribe = getattr(
-                session.transport, "subscribe_publisher_matching", None
+                target.session.transport, "subscribe_publisher_matching", None
             )
             if subscribe is None:
                 continue
-            subscribe(topic, aggregate.target_handler())
+            subscribe(target.to_topic, aggregate.target_handler())
 
     @staticmethod
     def _rewrite_source(

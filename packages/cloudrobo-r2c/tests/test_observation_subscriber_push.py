@@ -6,7 +6,7 @@ import time
 from typing import Any, List, Optional
 
 from cloudrobo_r2c.client.session import R2CSession
-from cloudrobo_r2c.forwarder import Forwarder, RouteSpec
+from cloudrobo_r2c.forwarder import Forwarder, RouteSpec, SubscriberMatching
 from cloudrobo_r2c.sync_client import SyncRobotClient, _parse_runtime_scalars
 
 
@@ -370,3 +370,162 @@ def test_consumer_gone_only_trims_once_per_edge():
     _queue_steps(client, 2)
     client._on_observation_subscriber_change(False)
     assert client._action_queue.qsize() == 3
+
+
+class _InitialStateTransport(_RouteTransport):
+    def subscribe_publisher_matching(self, topic: str, callback: Any) -> None:
+        super().subscribe_publisher_matching(topic, callback)
+        callback(False)
+
+
+class _NoMatchingTransport:
+    def __init__(self) -> None:
+        self.subscriptions = []
+
+    def subscribe(self, topic: str, handler: Any) -> None:
+        self.subscriptions.append((topic, handler))
+
+
+def _make_mixed_forwarder(transport_cls=_RouteTransport):
+    main = R2CSession(
+        transport=transport_cls(), client_id="main", project_id="p", device_id="d"
+    )
+    fwd = R2CSession(
+        transport=transport_cls(), client_id="fwd", project_id="p", device_id="d2"
+    )
+    routes = [
+        # Uplink: robot -> cloud.
+        RouteSpec(
+            from_topic="{project_id}/{device_id}/inference/observations",
+            to_topic="{project_id}/{device_id}/inference/observations",
+            from_session="main",
+            to_session="fwd",
+        ),
+        RouteSpec(
+            from_topic="{project_id}/{device_id}/event",
+            to_topic="{project_id}/{device_id}/event",
+            from_session="main",
+            to_session="fwd",
+        ),
+        # Downlink: cloud -> robot.
+        RouteSpec(
+            from_topic="{project_id}/{device_id}/inference/actions",
+            to_topic="{project_id}/{device_id}/inference/actions",
+            from_session="fwd",
+            to_session="main",
+        ),
+        # Same-session route (never watched).
+        RouteSpec(
+            from_topic="{project_id}/{device_id}/local_only",
+            to_topic="{project_id}/{device_id}/local_only",
+            from_session="main",
+            to_session="main",
+        ),
+    ]
+    forwarder = Forwarder(routes, {"main": main, "fwd": fwd})
+    for route in routes:
+        forwarder._start_route(route)
+    return forwarder, main.transport, fwd.transport
+
+
+def test_forwarder_watches_every_cross_session_route_by_direction():
+    forwarder, main_transport, fwd_transport = _make_mixed_forwarder()
+    seen: List[SubscriberMatching] = []
+    forwarder.subscribe_subscriber_matching(seen.append)
+
+    # Uplink routes are watched on the cloud session with its resolved topics.
+    assert [topic for topic, _ in fwd_transport.matching] == [
+        "p/d2/inference/observations",
+        "p/d2/event",
+    ]
+    # Downlink routes are watched on the local session, not on the cloud one.
+    assert [topic for topic, _ in main_transport.matching] == [
+        "p/d/inference/actions"
+    ]
+    # Same-session route never registers (forwarder's own subscription would
+    # keep its publisher matching true).
+    assert len(fwd_transport.matching) + len(main_transport.matching) == 3
+
+    fwd_transport.matching[1][1](True)  # cloud subscribes to event
+    main_transport.matching[0][1](True)  # a local process listens to actions
+    assert seen == [
+        SubscriberMatching(
+            from_session="main",
+            from_topic="p/d/event",
+            to_session="fwd",
+            to_topic="p/d2/event",
+            matching=True,
+        ),
+        SubscriberMatching(
+            from_session="fwd",
+            from_topic="p/d2/inference/actions",
+            to_session="main",
+            to_topic="p/d/inference/actions",
+            matching=True,
+        ),
+    ]
+
+
+def test_forwarder_watches_unsubscribed_topics_without_special_casing():
+    # A topic that is neither observations nor actions is treated like any
+    # other: its subscriber change is reported with its own route/direction.
+    forwarder, _main_transport, fwd_transport = _make_mixed_forwarder()
+    seen: List[SubscriberMatching] = []
+    forwarder.subscribe_subscriber_matching(seen.append)
+
+    fwd_transport.matching[0][1](True)
+    fwd_transport.matching[0][1](False)
+    assert [entry.matching for entry in seen] == [True, False]
+    assert seen[0].to_topic == "p/d2/inference/observations"
+    assert seen[0].from_topic == "p/d/inference/observations"
+
+
+def test_observation_matching_wrapper_ignores_non_observation_topics():
+    forwarder, main_transport, fwd_transport = _make_mixed_forwarder()
+    seen: List[bool] = []
+    forwarder.subscribe_observation_subscriber_matching(seen.append)
+
+    assert [topic for topic, _ in fwd_transport.matching] == [
+        "p/d2/inference/observations"
+    ]
+    assert [topic for topic, _ in main_transport.matching] == []
+    # Another subscriber on the same uplink (event) does not affect the
+    # observation-only signal.
+    fwd_transport.matching[0][1](False)
+    assert seen == []
+    fwd_transport.matching[0][1](True)
+    assert seen == [True]
+    fwd_transport.matching[0][1](False)
+    assert seen == [True, False]
+
+
+def test_general_matching_reports_initial_state_with_route_direction():
+    forwarder, _main_transport, fwd_transport = _make_mixed_forwarder(
+        _InitialStateTransport
+    )
+    seen: List[SubscriberMatching] = []
+    forwarder.subscribe_subscriber_matching(seen.append)
+
+    initial = [entry for entry in seen if not entry.matching]
+    assert {(e.from_session, e.to_session, e.to_topic) for e in initial} == {
+        ("main", "fwd", "p/d2/inference/observations"),
+        ("main", "fwd", "p/d2/event"),
+        ("fwd", "main", "p/d/inference/actions"),
+    }
+    fwd_transport.matching[0][1](True)
+    assert seen[-1].matching is True
+    assert seen[-1].to_topic == "p/d2/inference/observations"
+
+
+def test_general_matching_skips_transport_without_matching_support():
+    forwarder, main_transport, fwd_transport = _make_mixed_forwarder(
+        _NoMatchingTransport
+    )
+    seen: List[SubscriberMatching] = []
+    forwarder.subscribe_subscriber_matching(seen.append)
+
+    # No exception, nothing reported; receive-side subscriptions still wired
+    # (three robot-side routes plus one cloud-side route).
+    assert seen == []
+    assert len(main_transport.subscriptions) == 3
+    assert len(fwd_transport.subscriptions) == 1
