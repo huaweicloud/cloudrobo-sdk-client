@@ -293,7 +293,9 @@ def _make_branched_forwarder():
 def test_observation_subscriber_binder_or_serves_matching_across_branches():
     forwarder, transports = _make_branched_forwarder()
     seen: List[bool] = []
-    _observation_subscriber_binder(forwarder)(seen.append)
+    _observation_subscriber_binder(
+        forwarder, "p/d/inference/observations"
+    )(seen.append)
 
     # Each transport reports its initial state, which is "no subscriber".
     for transport in transports.values():
@@ -510,7 +512,9 @@ def test_forwarder_watches_unsubscribed_topics_without_special_casing():
 def test_observation_subscriber_binder_ignores_other_topics():
     forwarder, main_transport, fwd_transport = _make_mixed_forwarder()
     seen: List[bool] = []
-    _observation_subscriber_binder(forwarder)(seen.append)
+    _observation_subscriber_binder(
+        forwarder, "p/d/inference/observations"
+    )(seen.append)
 
     # The binder keeps the generic per-route stream untouched.
     assert [topic for topic, _ in fwd_transport.matching] == [
@@ -526,6 +530,51 @@ def test_observation_subscriber_binder_ignores_other_topics():
     fwd_transport.matching[1][1](True)
     assert seen == []
     fwd_transport.matching[0][1](True)
+    assert seen == [True]
+    fwd_transport.matching[0][1](False)
+    assert seen == [True, False]
+
+
+def test_observation_subscriber_binder_matches_exact_topic_only():
+    main_transport = _RouteTransport()
+    fwd_transport = _RouteTransport()
+    main = R2CSession(
+        transport=main_transport, client_id="main", project_id="p", device_id="d"
+    )
+    fwd = R2CSession(
+        transport=fwd_transport, client_id="fwd", project_id="p", device_id="d2"
+    )
+    routes = [
+        RouteSpec(
+            from_topic="p/d/inference/observations",
+            to_topic="p/d2/inference/observations",
+            from_session="main",
+            to_session="fwd",
+        ),
+        RouteSpec(
+            # Same suffix but a different stream: must not feed the signal.
+            from_topic="p/d/other/inference/observations",
+            to_topic="p/d2/other/inference/observations",
+            from_session="main",
+            to_session="fwd",
+        ),
+    ]
+    forwarder = Forwarder(routes, {"main": main, "fwd": fwd})
+    for route in routes:
+        forwarder._start_route(route)
+
+    seen: List[bool] = []
+    _observation_subscriber_binder(
+        forwarder, "p/d/inference/observations"
+    )(seen.append)
+
+    fwd_transport.matching[0][1](True)
+    assert seen == [True]
+    # The look-alike route is reported by the forwarder but ignored by the
+    # observation binder because its source topic differs.
+    fwd_transport.matching[1][1](True)
+    assert seen == [True]
+    fwd_transport.matching[1][1](False)
     assert seen == [True]
     fwd_transport.matching[0][1](False)
     assert seen == [True, False]
