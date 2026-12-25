@@ -7,8 +7,21 @@ from typing import Any, List, Optional
 
 from cloudrobo_r2c.client.session import R2CSession
 from cloudrobo_r2c.cloudroboclient import _observation_subscriber_binder
-from cloudrobo_r2c.forwarder import Forwarder, RouteSpec, SubscriberMatching
+from cloudrobo_r2c.forwarder import (
+    Forwarder,
+    RouteSpec,
+    SubscriberMatching,
+    SubscriberMatchingRelay,
+)
+from cloudrobo_r2c.subscriber_matching import (
+    FORWARDER_MATCHING_STATE_TTL_S,
+    decode_subscriber_matching_state,
+    encode_subscriber_matching_state,
+    forwarder_matching_state_topic,
+)
 from cloudrobo_r2c.sync_client import SyncRobotClient, _parse_runtime_scalars
+
+_RELAY_TOPIC = "p/d/forwarder/subscriber_matching"
 
 
 class _FakeSession:
@@ -40,9 +53,7 @@ class _StubTranslator:
         return {"id": 7, "x": raw["raw"]}
 
 
-def _make_client(
-    *, skip_initial_observations: int = 0, max_hz: float = 5.0
-) -> SyncRobotClient:
+def _make_client(*, skip_initial_observations: int = 0, max_hz: float = 5.0) -> SyncRobotClient:
     session = _FakeSession()
     session.project_id = "p"
     session.device_id = "d"
@@ -151,9 +162,13 @@ class _RouteTransport:
     def __init__(self) -> None:
         self.subscriptions = []
         self.matching = []
+        self.published = []
 
     def subscribe(self, topic: str, handler: Any) -> None:
         self.subscriptions.append((topic, handler))
+
+    def publish(self, topic: str, payload: bytes) -> None:
+        self.published.append((topic, payload))
 
     def subscribe_publisher_matching(self, topic: str, callback: Any) -> None:
         self.matching.append((topic, callback))
@@ -212,9 +227,7 @@ def test_zenoh_transport_reports_publisher_matching():
 
 def test_session_subscribe_publisher_matching_passes_topic_through():
     transport = _RouteTransport()
-    session = R2CSession(
-        transport=transport, client_id="main", project_id="p", device_id="d"
-    )
+    session = R2CSession(transport=transport, client_id="main", project_id="p", device_id="d")
 
     seen: List[bool] = []
     session.subscribe_publisher_matching("p/d/event", seen.append)
@@ -229,12 +242,8 @@ def test_session_subscribe_publisher_matching_passes_topic_through():
 def test_forwarder_reports_matching_for_a_single_route():
     main_transport = _RouteTransport()
     fwd_transport = _RouteTransport()
-    main = R2CSession(
-        transport=main_transport, client_id="main", project_id="p", device_id="d"
-    )
-    fwd = R2CSession(
-        transport=fwd_transport, client_id="fwd", project_id="p", device_id="d2"
-    )
+    main = R2CSession(transport=main_transport, client_id="main", project_id="p", device_id="d")
+    fwd = R2CSession(transport=fwd_transport, client_id="fwd", project_id="p", device_id="d2")
     route = RouteSpec(
         from_topic="{project_id}/{device_id}/inference/observations",
         to_topic="{project_id}/{device_id}/inference/observations",
@@ -248,9 +257,7 @@ def test_forwarder_reports_matching_for_a_single_route():
     forwarder.subscribe_subscriber_matching(seen.append)
 
     assert [topic for topic, _ in main_transport.matching] == []
-    assert [topic for topic, _ in fwd_transport.matching] == [
-        "p/d2/inference/observations"
-    ]
+    assert [topic for topic, _ in fwd_transport.matching] == ["p/d2/inference/observations"]
     fwd_transport.matching[0][1](True)
     assert seen == [
         SubscriberMatching(
@@ -266,13 +273,9 @@ def test_forwarder_reports_matching_for_a_single_route():
 def _make_branched_forwarder():
     main_transport = _RouteTransport()
     transports = {"a": _RouteTransport(), "b": _RouteTransport()}
-    main = R2CSession(
-        transport=main_transport, client_id="main", project_id="p", device_id="d"
-    )
+    main = R2CSession(transport=main_transport, client_id="main", project_id="p", device_id="d")
     sessions = {
-        name: R2CSession(
-            transport=transport, client_id=name, project_id="p", device_id=name
-        )
+        name: R2CSession(transport=transport, client_id=name, project_id="p", device_id=name)
         for name, transport in transports.items()
     }
     routes = [
@@ -293,9 +296,7 @@ def _make_branched_forwarder():
 def test_observation_subscriber_binder_or_serves_matching_across_branches():
     forwarder, transports = _make_branched_forwarder()
     seen: List[bool] = []
-    _observation_subscriber_binder(
-        forwarder, "p/d/inference/observations"
-    )(seen.append)
+    _observation_subscriber_binder(forwarder, "p/d/inference/observations")(seen.append)
 
     # Each transport reports its initial state, which is "no subscriber".
     for transport in transports.values():
@@ -410,18 +411,15 @@ class _InitialStateTransport(_RouteTransport):
 class _NoMatchingTransport:
     def __init__(self) -> None:
         self.subscriptions = []
+        self.published = []
 
     def subscribe(self, topic: str, handler: Any) -> None:
         self.subscriptions.append((topic, handler))
 
 
 def _make_mixed_forwarder(transport_cls=_RouteTransport):
-    main = R2CSession(
-        transport=transport_cls(), client_id="main", project_id="p", device_id="d"
-    )
-    fwd = R2CSession(
-        transport=transport_cls(), client_id="fwd", project_id="p", device_id="d2"
-    )
+    main = R2CSession(transport=transport_cls(), client_id="main", project_id="p", device_id="d")
+    fwd = R2CSession(transport=transport_cls(), client_id="fwd", project_id="p", device_id="d2")
     routes = [
         # Uplink: robot -> cloud.
         RouteSpec(
@@ -468,9 +466,7 @@ def test_forwarder_watches_every_cross_session_route_by_direction():
         "p/d2/event",
     ]
     # Downlink routes are watched on the local session, not on the cloud one.
-    assert [topic for topic, _ in main_transport.matching] == [
-        "p/d/inference/actions"
-    ]
+    assert [topic for topic, _ in main_transport.matching] == ["p/d/inference/actions"]
     # Same-session route never registers (forwarder's own subscription would
     # keep its publisher matching true).
     assert len(fwd_transport.matching) + len(main_transport.matching) == 3
@@ -512,18 +508,14 @@ def test_forwarder_watches_unsubscribed_topics_without_special_casing():
 def test_observation_subscriber_binder_ignores_other_topics():
     forwarder, main_transport, fwd_transport = _make_mixed_forwarder()
     seen: List[bool] = []
-    _observation_subscriber_binder(
-        forwarder, "p/d/inference/observations"
-    )(seen.append)
+    _observation_subscriber_binder(forwarder, "p/d/inference/observations")(seen.append)
 
     # The binder keeps the generic per-route stream untouched.
     assert [topic for topic, _ in fwd_transport.matching] == [
         "p/d2/inference/observations",
         "p/d2/event",
     ]
-    assert [topic for topic, _ in main_transport.matching] == [
-        "p/d/inference/actions"
-    ]
+    assert [topic for topic, _ in main_transport.matching] == ["p/d/inference/actions"]
     # Non-observation routes (event uplink, actions downlink) do not affect
     # the observation-only signal.
     main_transport.matching[0][1](True)
@@ -538,12 +530,8 @@ def test_observation_subscriber_binder_ignores_other_topics():
 def test_observation_subscriber_binder_matches_exact_topic_only():
     main_transport = _RouteTransport()
     fwd_transport = _RouteTransport()
-    main = R2CSession(
-        transport=main_transport, client_id="main", project_id="p", device_id="d"
-    )
-    fwd = R2CSession(
-        transport=fwd_transport, client_id="fwd", project_id="p", device_id="d2"
-    )
+    main = R2CSession(transport=main_transport, client_id="main", project_id="p", device_id="d")
+    fwd = R2CSession(transport=fwd_transport, client_id="fwd", project_id="p", device_id="d2")
     routes = [
         RouteSpec(
             from_topic="p/d/inference/observations",
@@ -564,9 +552,7 @@ def test_observation_subscriber_binder_matches_exact_topic_only():
         forwarder._start_route(route)
 
     seen: List[bool] = []
-    _observation_subscriber_binder(
-        forwarder, "p/d/inference/observations"
-    )(seen.append)
+    _observation_subscriber_binder(forwarder, "p/d/inference/observations")(seen.append)
 
     fwd_transport.matching[0][1](True)
     assert seen == [True]
@@ -581,9 +567,7 @@ def test_observation_subscriber_binder_matches_exact_topic_only():
 
 
 def test_general_matching_reports_initial_state_with_route_direction():
-    forwarder, _main_transport, fwd_transport = _make_mixed_forwarder(
-        _InitialStateTransport
-    )
+    forwarder, _main_transport, fwd_transport = _make_mixed_forwarder(_InitialStateTransport)
     seen: List[SubscriberMatching] = []
     forwarder.subscribe_subscriber_matching(seen.append)
 
@@ -599,9 +583,7 @@ def test_general_matching_reports_initial_state_with_route_direction():
 
 
 def test_general_matching_skips_transport_without_matching_support():
-    forwarder, main_transport, fwd_transport = _make_mixed_forwarder(
-        _NoMatchingTransport
-    )
+    forwarder, main_transport, fwd_transport = _make_mixed_forwarder(_NoMatchingTransport)
     seen: List[SubscriberMatching] = []
     forwarder.subscribe_subscriber_matching(seen.append)
 
@@ -610,3 +592,248 @@ def test_general_matching_skips_transport_without_matching_support():
     assert seen == []
     assert len(main_transport.subscriptions) == 3
     assert len(fwd_transport.subscriptions) == 1
+
+
+# ── standalone forwarder: reporting subscribers back to the robot ────────
+
+
+class _LocalTransport:
+    """Transport of the robot's own session in a separate process."""
+
+    def __init__(self) -> None:
+        self.subscriptions = []
+
+    def subscribe(self, topic: str, handler: Any) -> None:
+        self.subscriptions.append((topic, handler))
+
+
+def _make_robot_client() -> SyncRobotClient:
+    client = _make_client()
+    client.session.transport = _LocalTransport()
+    client._bind_observation_subscriber_listener()
+    return client
+
+
+def _deliver_snapshot(client: SyncRobotClient, transport, count: int) -> List[SubscriberMatching]:
+    """Wait until the relay has published ``count`` snapshots, deliver the latest."""
+    deadline = time.monotonic() + 2.0
+    while len(transport.published) < count and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert len(transport.published) >= count
+    topic, payload = transport.published[-1]
+    assert topic == _RELAY_TOPIC
+    for subscribed, handler in client.session.transport.subscriptions:
+        if subscribed == topic:
+            handler(payload)
+    return decode_subscriber_matching_state(payload) or []
+
+
+def test_robot_subscribes_to_forwarder_reports_by_default():
+    client = _make_robot_client()
+    topics = [topic for topic, _ in client.session.transport.subscriptions]
+    assert topics == [_RELAY_TOPIC]
+    assert _RELAY_TOPIC == forwarder_matching_state_topic("p", "d")
+
+
+def test_standalone_forwarder_relay_publishes_route_states_on_change():
+    forwarder, main_transport, fwd_transport = _make_mixed_forwarder()
+    forwarder.start_subscriber_matching_relay(forwarder._sessions["main"])
+    try:
+        # Published right away so a robot that (re)starts learns the current
+        # state without waiting for a change.  _RouteTransport reports no
+        # initial matching, so this first snapshot lists no route yet.
+        assert _deliver_snapshot(_make_robot_client(), main_transport, 1) == []
+
+        fwd_transport.matching[0][1](True)  # cloud subscribes to observations
+        main_transport.matching[0][1](False)  # local process leaves actions
+        states = _deliver_snapshot(_make_robot_client(), main_transport, 2)
+        assert sorted(states) == sorted(
+            [
+                SubscriberMatching(
+                    "main",
+                    "p/d/inference/observations",
+                    "fwd",
+                    "p/d2/inference/observations",
+                    True,
+                ),
+                SubscriberMatching(
+                    "fwd",
+                    "p/d2/inference/actions",
+                    "main",
+                    "p/d/inference/actions",
+                    False,
+                ),
+            ]
+        )
+    finally:
+        forwarder.close()
+    assert forwarder._matching_relay is None
+
+
+def test_relay_heartbeats_and_survives_a_failing_publish():
+    forwarder, main_transport, fwd_transport = _make_mixed_forwarder()
+    relay = forwarder.start_subscriber_matching_relay(forwarder._sessions["main"])
+    relay._heartbeat_s = 0.02
+    try:
+        # Nothing changed, yet the snapshot is repeated so the robot can tell
+        # a silent forwarder from a dead one.
+        assert len(_deliver_snapshot(_make_robot_client(), main_transport, 3)) == 0
+
+        # A publish that raises (session gone) is logged, not fatal.
+        working_publish = main_transport.publish
+
+        def _failing_publish(topic: str, payload: bytes) -> None:
+            raise RuntimeError("session closed")
+
+        main_transport.publish = _failing_publish
+        fwd_transport.matching[0][1](True)
+        time.sleep(0.1)
+        assert relay.running
+
+        main_transport.publish = working_publish
+        states = _deliver_snapshot(_make_robot_client(), main_transport, 5)
+        assert [state.matching for state in states] == [True]
+    finally:
+        forwarder.close()
+    assert not relay.running
+
+
+def test_relay_stays_silent_when_no_route_can_report():
+    forwarder, main_transport, _fwd_transport = _make_mixed_forwarder(_NoMatchingTransport)
+    relay = forwarder.start_subscriber_matching_relay(forwarder._sessions["main"])
+    try:
+        # "Nothing watched" must not be published as "nobody subscribes": the
+        # robot would otherwise stop pushing observations for good.
+        assert main_transport.published == []
+        assert not relay.running
+    finally:
+        forwarder.close()
+
+
+def test_robot_follows_the_forwarder_report_over_its_own_matching():
+    client = _make_robot_client()
+    session = client.session
+    # The robot's own publisher always matches: the forwarder is subscribed.
+    client._on_self_observation_matching(True)
+    assert client._effective_observation_subscriber_active
+    assert client._pending_subscriber_push.is_set()
+
+    forwarder, main_transport, fwd_transport = _make_mixed_forwarder()
+    forwarder.start_subscriber_matching_relay(forwarder._sessions["main"])
+    try:
+        # A fresh report says nobody consumes observations behind the
+        # forwarder: the stale push is cancelled and the backlog dropped.
+        _queue_steps(client, 3)
+        _deliver_snapshot(client, main_transport, 1)
+        assert not client._effective_observation_subscriber_active
+        assert not client._pending_subscriber_push.is_set()
+        assert client._action_queue.qsize() == 1
+        # The surviving step executes.
+        client._action_queue.get_nowait()
+
+        # A cloud subscriber appears on the forwarder's send side: that is
+        # the rising edge the robot itself can never see.
+        fwd_transport.matching[0][1](True)
+        _deliver_snapshot(client, main_transport, 2)
+        assert client._effective_observation_subscriber_active
+        assert client._pending_subscriber_push.is_set()
+        client._check_and_publish()
+        assert len(session.published) == 1
+
+        # Other routes (event uplink, actions downlink) do not move it.
+        fwd_transport.matching[1][1](True)
+        main_transport.matching[0][1](True)
+        _deliver_snapshot(client, main_transport, 3)
+        assert client._effective_observation_subscriber_active
+        fwd_transport.matching[0][1](False)
+        _deliver_snapshot(client, main_transport, 4)
+        assert not client._effective_observation_subscriber_active
+    finally:
+        forwarder.close()
+
+
+def test_stale_forwarder_report_falls_back_to_the_robot_own_matching():
+    client = _make_robot_client()
+    client._on_self_observation_matching(True)
+    client._on_forwarder_matching_state(encode_subscriber_matching_state([]))
+    assert not client._effective_observation_subscriber_active
+
+    # The forwarder went silent (crashed, or stopped reporting).  Its last
+    # word expires; the control loop notices on its next tick.
+    client._forwarder_matching_last_seen = time.monotonic() - FORWARDER_MATCHING_STATE_TTL_S - 1.0
+    client._check_and_publish()
+    # Own matching says "subscribed", which is a rising edge again: the
+    # observation that was waiting for a subscriber goes straight out.
+    assert client._effective_observation_subscriber_active
+    assert len(client.session.published) == 1
+
+
+def test_unreadable_or_foreign_report_is_ignored():
+    client = _make_robot_client()
+    client._on_self_observation_matching(True)
+    for payload in (
+        b"",
+        b"not json",
+        b'{"version": 2, "events": []}',
+        b'{"version": 1, "events": [{"matching": "yes"}]}',
+        b'{"version": 1, "events": [null]}',
+        b"\xff\xfe",
+    ):
+        client._on_forwarder_matching_state(payload)
+        assert client._forwarder_matching_last_seen is None
+        assert client._effective_observation_subscriber_active
+
+
+def test_matching_state_round_trip_keeps_every_field():
+    events = [
+        SubscriberMatching(
+            "main", "p/d/inference/observations", "fwd", "p/d2/inference/observations", True
+        ),
+        SubscriberMatching("fwd", "p/d2/inference/actions", "main", "p/d/inference/actions", False),
+    ]
+    assert decode_subscriber_matching_state(encode_subscriber_matching_state(events)) == events
+
+
+def test_cli_starts_the_relay_and_stops_it_on_exit(monkeypatch):
+    from cloudrobo_r2c import forwarder as forwarder_module
+
+    forwarder, main_transport, _fwd_transport = _make_mixed_forwarder()
+    closed = []
+    original_close = forwarder.close
+    forwarder.close = lambda: (closed.append(True), original_close())
+    relays: List[Any] = []
+    original_start = forwarder.start_subscriber_matching_relay
+
+    def _record_relay(session: Any) -> Any:
+        relay = original_start(session)
+        relays.append(relay)
+        return relay
+
+    forwarder.start_subscriber_matching_relay = _record_relay
+    sessions = forwarder._sessions
+    monkeypatch.setattr(forwarder_module, "parse_forwarder_config", lambda _path: object())
+    monkeypatch.setattr(forwarder_module, "open_forwarder_sessions", lambda *_a, **_k: sessions)
+    monkeypatch.setattr(forwarder_module, "start_forwarder", lambda *_a, **_k: forwarder)
+
+    def _interrupt() -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(forwarder_module, "_cli_wait_for_interrupt", _interrupt)
+    monkeypatch.setattr("os.path.exists", lambda _path: False)
+    for session in sessions.values():
+        session.close = lambda: None
+
+    assert forwarder_module.main(["--config", "x.yaml"]) == 0
+
+    # The report goes out on the forwarder's local ("main") session.
+    assert [topic for topic, _ in main_transport.published] == [_RELAY_TOPIC]
+    assert closed == [True]
+    assert len(relays) == 1
+    assert not relays[0].running
+
+
+def test_relay_class_does_not_take_over_forwarder_methods():
+    # ``_rewrite_source`` is the last method of ``Forwarder``; a class pasted in
+    # before it silently moves it (and the route rewrite) onto that class.
+    assert isinstance(Forwarder.__dict__["_rewrite_source"], staticmethod)
+    assert "_rewrite_source" not in SubscriberMatchingRelay.__dict__

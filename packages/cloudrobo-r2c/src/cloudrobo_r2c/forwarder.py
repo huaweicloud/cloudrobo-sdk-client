@@ -22,6 +22,12 @@ from cloudrobo_r2c.client.client import R2CClient
 from cloudrobo_r2c.client.session import R2CSession
 from cloudrobo_r2c.client.topic_resolver import TopicResolver
 from cloudrobo_r2c.common.config import ClientConfig
+from cloudrobo_r2c.subscriber_matching import (
+    FORWARDER_MATCHING_STATE_HEARTBEAT_S,
+    SubscriberMatching,
+    encode_subscriber_matching_state,
+    forwarder_matching_state_topic,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -85,22 +91,6 @@ class RouteSpec:
     # 时帧不丢弃而是入缓存（按收到时刻完成 source/timestamp 改写），
     # 门开后按序冲刷（旧帧在前）；缓存满则丢弃新帧
     cache_size: int = 0
-
-
-class SubscriberMatching(NamedTuple):
-    """Publisher-matching state of one route's send side (who consumes the output).
-
-    ``from_*`` is where the forwarder receives frames and ``to_*`` is where it
-    republishes them; ``matching`` is true while a remote subscriber consumes
-    ``to_topic`` on ``to_session``.  Every route is treated alike: the signal
-    is per direction and topic, not per topic kind.
-    """
-
-    from_session: str
-    from_topic: str
-    to_session: str
-    to_topic: str
-    matching: bool
 
 
 class _PublishTarget(NamedTuple):
@@ -563,6 +553,7 @@ class Forwarder:
         # tells whether a remote subscriber currently consumes the forwarded
         # topic; all routes are registered alike and only differ by direction.
         self._publish_targets: List[_PublishTarget] = []
+        self._matching_relay: Optional[SubscriberMatchingRelay] = None
         self._resolvers: Dict[str, TopicResolver] = {}
         for name_, session in sessions.items():
             self._resolvers[name_] = TopicResolver(session.project_id, session.device_id)
@@ -832,7 +823,11 @@ class Forwarder:
         forwarder's own receive subscription would keep that publisher
         matching true.  A transport that cannot watch publisher matching is
         skipped with a warning.
+
+        Returns the number of routes now watched; ``0`` means nothing is
+        reported at all, as opposed to "watched, and nobody subscribes".
         """
+        watched = 0
         for target in self._publish_targets:
             subscribe = getattr(
                 target.session.transport, "subscribe_publisher_matching", None
@@ -867,6 +862,30 @@ class Forwarder:
                     target.to_topic,
                     target.to_session,
                 )
+                continue
+            watched += 1
+        return watched
+
+    def start_subscriber_matching_relay(
+        self, session: R2CSession
+    ) -> "SubscriberMatchingRelay":
+        """Report route matching to a client on the local network.
+
+        For a standalone forwarder only: the robot cannot see who consumes its
+        frames behind the forwarder, so the forwarder publishes its own view on
+        a reserved topic of ``session``.  Stopped by :meth:`close`.
+        """
+        relay = SubscriberMatchingRelay(self, session)
+        relay.start()
+        self._matching_relay = relay
+        return relay
+
+    def close(self) -> None:
+        """Stop what the matching relay started in the background."""
+        relay, self._matching_relay = self._matching_relay, None
+        if relay is not None:
+            relay.stop()
+
 
     @staticmethod
     def _rewrite_source(
@@ -933,6 +952,101 @@ class Forwarder:
         except Exception:
             logger.debug("source/timestamp rewrite skipped (%d bytes)", len(payload))
             return payload
+class SubscriberMatchingRelay:
+    """Publish the forwarder's route matching snapshot on a local topic.
+
+    The snapshot lists every watched route with its current matching state.
+    It is republished on each change and at least once per heartbeat, so the
+    receiver can tell a silent forwarder ("nobody subscribes") from a dead one
+    (no snapshot within its TTL).  Nothing is published when no route can be
+    watched: an empty report would read as "nobody subscribes" and make the
+    robot stop pushing observations for good.
+    """
+
+    def __init__(
+        self,
+        forwarder: Forwarder,
+        session: R2CSession,
+        *,
+        heartbeat_s: float = FORWARDER_MATCHING_STATE_HEARTBEAT_S,
+    ) -> None:
+        self._forwarder = forwarder
+        self._session = session
+        self._topic = forwarder_matching_state_topic(
+            session.project_id, session.device_id
+        )
+        self._heartbeat_s = float(heartbeat_s)
+        self._lock = threading.Lock()
+        self._states: Dict[Tuple[str, str, str, str], bool] = {}
+        self._dirty = False
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    @property
+    def topic(self) -> str:
+        return self._topic
+
+    @property
+    def running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def start(self) -> "SubscriberMatchingRelay":
+        if self._thread is not None:
+            return self
+        # Subscribing reports the current state of every route synchronously,
+        # so the first snapshot below already carries it.
+        watched = self._forwarder.subscribe_subscriber_matching(self._on_matching)
+        if watched == 0:
+            logger.warning(
+                "No forwarded route can report its subscribers; the robot keeps "
+                "using publisher matching on its own session."
+            )
+            return self
+        self._publish()
+        self._thread = threading.Thread(
+            target=self._run, name="forwarder-matching-relay", daemon=True
+        )
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._stop.set()
+        thread, self._thread = self._thread, None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+
+    def _on_matching(self, event: SubscriberMatching) -> None:
+        with self._lock:
+            self._states[event.key] = bool(event.matching)
+            self._dirty = True
+
+    def _snapshot(self) -> List[SubscriberMatching]:
+        with self._lock:
+            return [
+                SubscriberMatching(*key, matching=matching)
+                for key, matching in self._states.items()
+            ]
+
+    def _publish(self) -> None:
+        payload = encode_subscriber_matching_state(self._snapshot())
+        try:
+            self._session.transport.publish(self._topic, payload)
+        except Exception:
+            logger.warning(
+                "Failed to publish subscriber matching state on %s",
+                self._topic,
+                exc_info=True,
+            )
+
+    def _run(self) -> None:
+        next_heartbeat = time.monotonic() + self._heartbeat_s
+        while not self._stop.wait(0.05):
+            now = time.monotonic()
+            with self._lock:
+                dirty, self._dirty = self._dirty, False
+            if dirty or now >= next_heartbeat:
+                self._publish()
+                next_heartbeat = time.monotonic() + self._heartbeat_s
 
 
 def start_forwarder(
@@ -1095,6 +1209,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             except Exception:
                 logger.debug("session close failed (ignored)")
         raise
+    # 独立 forwarder 下机器人自己的 publisher 永远被本进程订阅着，看不出
+    # 云端有没有人消费；把每条 route 的 matching 回传给本地的 main 会话。
+    local_main = sessions.get("main")
+    if local_main is not None:
+        forwarder.start_subscriber_matching_relay(local_main)
     try:
         _cli_wait_for_interrupt()
     except KeyboardInterrupt:

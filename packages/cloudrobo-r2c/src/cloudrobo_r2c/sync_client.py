@@ -28,6 +28,13 @@ from cloudrobo_r2c.core.interfaces import (
     IRobotHardwareAdapter,
 )
 from cloudrobo_r2c.robots.robot_factory import RobotFactory
+from cloudrobo_r2c.subscriber_matching import (
+    FORWARDER_MATCHING_STATE_TTL_S,
+    SubscriberMatching,
+    decode_subscriber_matching_state,
+    forwarder_matching_state_topic,
+    observation_matching_active,
+)
 from cloudrobo_r2c.translators.translator_factory import DeviceTranslatorFactory
 
 logger = logging.getLogger(__name__)
@@ -526,6 +533,18 @@ class SyncRobotClient:
         # True→False edge ("the cloud consumer went away") trims the action
         # queue; the bind-time initial False must not clear anything.
         self._observation_subscriber_active = False
+        # Where the "does anybody consume observations" answer comes from.
+        # Behind a standalone forwarder this client's own publisher always
+        # matches (the forwarder is subscribed to it), so the forwarder's
+        # snapshot is preferred while it stays fresh and own matching is the
+        # fallback.  The binder set through set_observation_subscriber_binder
+        # replaces both.
+        self._self_observation_matching = False
+        self._forwarder_matching_events: List[SubscriberMatching] = []
+        self._forwarder_matching_last_seen: Optional[float] = None
+        self._forwarder_matching_ttl_s = FORWARDER_MATCHING_STATE_TTL_S
+        self._matching_lock = threading.Lock()
+        self._effective_observation_subscriber_active = False
         self._paused = threading.Event()
         # Set while fusion is draining+blending+re-enqueuing so the
         # control loop does not observe a briefly empty queue and
@@ -673,13 +692,81 @@ class SyncRobotClient:
     ) -> None:
         """Override how remote observation subscribers are detected.
 
-        By default the client watches publisher matching on its own session's
-        observation topic.  When observation publishes are forwarded through
-        another session (e.g. the in-process forwarder), the caller supplies a
-        binder that reports matching on the actual publishing session.
+        By default the client combines two signals: publisher matching on its
+        own session's observation topic, and the snapshot a standalone
+        forwarder publishes on the local network (preferred while it keeps
+        arriving, because the forwarder is the one that can see the remote
+        subscriber).  When observation publishes are forwarded through
+        another session inside this process, the caller supplies a binder
+        that reports matching on the actual publishing session.
         """
         self._observation_subscriber_binder = binder
         self._observation_subscriber_listener_bound = False
+
+    def _on_self_observation_matching(self, matching: bool) -> None:
+        """Publisher matching on this client's own observation topic."""
+        with self._matching_lock:
+            self._self_observation_matching = bool(matching)
+        self._recompute_observation_subscriber()
+
+    def _on_forwarder_matching_state(self, payload: bytes) -> None:
+        """Snapshot of every route a standalone forwarder republishes."""
+        events = decode_subscriber_matching_state(payload)
+        if events is None:
+            logger.debug("Ignored an unreadable forwarder subscriber matching state.")
+            return
+        with self._matching_lock:
+            self._forwarder_matching_events = events
+            self._forwarder_matching_last_seen = time.monotonic()
+        self._recompute_observation_subscriber()
+
+    def _recompute_observation_subscriber(self) -> None:
+        """Fold both signals into the one answer the control loop acts on.
+
+        A fresh forwarder snapshot is authoritative: it lists the routes that
+        republish this client's observation topic and whether each has a
+        consumer.  Without one (no standalone forwarder, or it went silent
+        past its TTL) the answer is publisher matching on this session, which
+        is what the client had before any forwarder reported.
+        """
+        with self._matching_lock:
+            last_seen = self._forwarder_matching_last_seen
+            if (
+                last_seen is not None
+                and time.monotonic() - last_seen <= self._forwarder_matching_ttl_s
+            ):
+                active = observation_matching_active(
+                    self._forwarder_matching_events,
+                    self.session.observation_topic,
+                )
+            else:
+                active = self._self_observation_matching
+            if active == self._effective_observation_subscriber_active:
+                return
+            self._effective_observation_subscriber_active = active
+            # Under the lock: two near-simultaneous reports must not deliver
+            # the two edges in the wrong order.
+            self._on_observation_subscriber_change(active)
+
+    def _subscribe_forwarder_matching_state(self) -> None:
+        """Listen for a standalone forwarder's reports on the local session."""
+        subscribe = getattr(
+            getattr(self.session, "transport", None), "subscribe", None
+        )
+        if subscribe is None:
+            return
+        topic = forwarder_matching_state_topic(
+            self.session.project_id, self.session.device_id
+        )
+        try:
+            subscribe(topic, self._on_forwarder_matching_state)
+        except Exception as exc:
+            logger.warning(
+                "Failed to watch the forwarder's subscriber matching state on %s "
+                "(falling back to this session's publisher matching): %s",
+                topic,
+                exc,
+            )
 
     def _on_observation_subscriber_change(self, matching: bool) -> None:
         if not matching:
@@ -741,8 +828,9 @@ class SyncRobotClient:
                     return
                 subscribe(
                     self.session.observation_topic,
-                    self._on_observation_subscriber_change,
+                    self._on_self_observation_matching,
                 )
+                self._subscribe_forwarder_matching_state()
             self._observation_subscriber_listener_bound = True
         except Exception as exc:
             logger.warning(
@@ -1541,6 +1629,9 @@ class SyncRobotClient:
         )
 
     def _check_and_publish(self) -> None:
+        # A forwarder snapshot expires on its own; notice that here, where
+        # the consequence (dropping the stale action backlog) is acted on.
+        self._recompute_observation_subscriber()
         queue_depth = self._action_queue.qsize()
         if self._pending_subscriber_push.is_set() and queue_depth == 0:
             # A new subscriber appeared while the action queue is empty.  Push
