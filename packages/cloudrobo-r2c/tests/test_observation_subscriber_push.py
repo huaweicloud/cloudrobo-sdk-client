@@ -6,6 +6,7 @@ import time
 from typing import Any, List, Optional
 
 from cloudrobo_r2c.client.session import R2CSession
+from cloudrobo_r2c.cloudroboclient import _observation_subscriber_binder
 from cloudrobo_r2c.forwarder import Forwarder, RouteSpec, SubscriberMatching
 from cloudrobo_r2c.sync_client import SyncRobotClient, _parse_runtime_scalars
 
@@ -16,14 +17,16 @@ class _FakeSession:
         self.matching_callback = None
         self.matching_topic: Optional[str] = None
 
+    @property
+    def observation_topic(self) -> str:
+        return f"{self.project_id}/{self.device_id}/inference/observations"
+
     def publish_observations(self, observation: Any) -> None:
         self.published.append(observation)
 
-    def subscribe_observation_subscriber_matching(self, callback) -> None:
+    def subscribe_publisher_matching(self, topic: str, callback) -> None:
         self.matching_callback = callback
-        self.matching_topic = (
-            f"{self.project_id}/{self.device_id}/inference/observations"
-        )
+        self.matching_topic = topic
         callback(False)
 
 
@@ -207,7 +210,23 @@ def test_zenoh_transport_reports_publisher_matching():
     transport.close()
 
 
-def test_forwarder_binds_matching_on_observation_uplink_session():
+def test_session_subscribe_publisher_matching_passes_topic_through():
+    transport = _RouteTransport()
+    session = R2CSession(
+        transport=transport, client_id="main", project_id="p", device_id="d"
+    )
+
+    seen: List[bool] = []
+    session.subscribe_publisher_matching("p/d/event", seen.append)
+
+    assert [topic for topic, _ in transport.matching] == ["p/d/event"]
+    transport.matching[0][1](True)
+    assert seen == [True]
+    transport.matching[0][1](False)
+    assert seen == [True, False]
+
+
+def test_forwarder_reports_matching_for_a_single_route():
     main_transport = _RouteTransport()
     fwd_transport = _RouteTransport()
     main = R2CSession(
@@ -225,15 +244,23 @@ def test_forwarder_binds_matching_on_observation_uplink_session():
     forwarder = Forwarder([route], {"main": main, "fwd": fwd})
     forwarder._start_route(route)
 
-    seen: List[bool] = []
-    forwarder.subscribe_observation_subscriber_matching(seen.append)
+    seen: List[SubscriberMatching] = []
+    forwarder.subscribe_subscriber_matching(seen.append)
 
     assert [topic for topic, _ in main_transport.matching] == []
     assert [topic for topic, _ in fwd_transport.matching] == [
         "p/d2/inference/observations"
     ]
     fwd_transport.matching[0][1](True)
-    assert seen == [True]
+    assert seen == [
+        SubscriberMatching(
+            from_session="main",
+            from_topic="p/d/inference/observations",
+            to_session="fwd",
+            to_topic="p/d2/inference/observations",
+            matching=True,
+        )
+    ]
 
 
 def _make_branched_forwarder():
@@ -263,10 +290,10 @@ def _make_branched_forwarder():
     return forwarder, transports
 
 
-def test_forwarder_or_serves_matching_across_branches():
+def test_observation_subscriber_binder_or_serves_matching_across_branches():
     forwarder, transports = _make_branched_forwarder()
     seen: List[bool] = []
-    forwarder.subscribe_observation_subscriber_matching(seen.append)
+    _observation_subscriber_binder(forwarder)(seen.append)
 
     # Each transport reports its initial state, which is "no subscriber".
     for transport in transports.values():
@@ -480,18 +507,23 @@ def test_forwarder_watches_unsubscribed_topics_without_special_casing():
     assert seen[0].from_topic == "p/d/inference/observations"
 
 
-def test_observation_matching_wrapper_ignores_non_observation_topics():
+def test_observation_subscriber_binder_ignores_other_topics():
     forwarder, main_transport, fwd_transport = _make_mixed_forwarder()
     seen: List[bool] = []
-    forwarder.subscribe_observation_subscriber_matching(seen.append)
+    _observation_subscriber_binder(forwarder)(seen.append)
 
+    # The binder keeps the generic per-route stream untouched.
     assert [topic for topic, _ in fwd_transport.matching] == [
-        "p/d2/inference/observations"
+        "p/d2/inference/observations",
+        "p/d2/event",
     ]
-    assert [topic for topic, _ in main_transport.matching] == []
-    # Another subscriber on the same uplink (event) does not affect the
-    # observation-only signal.
-    fwd_transport.matching[0][1](False)
+    assert [topic for topic, _ in main_transport.matching] == [
+        "p/d/inference/actions"
+    ]
+    # Non-observation routes (event uplink, actions downlink) do not affect
+    # the observation-only signal.
+    main_transport.matching[0][1](True)
+    fwd_transport.matching[1][1](True)
     assert seen == []
     fwd_transport.matching[0][1](True)
     assert seen == [True]

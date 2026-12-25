@@ -735,11 +735,14 @@ class SyncRobotClient:
                 binder(self._on_observation_subscriber_change)
             else:
                 subscribe = getattr(
-                    self.session, "subscribe_observation_subscriber_matching", None
+                    self.session, "subscribe_publisher_matching", None
                 )
                 if subscribe is None:
                     return
-                subscribe(self._on_observation_subscriber_change)
+                subscribe(
+                    self.session.observation_topic,
+                    self._on_observation_subscriber_change,
+                )
             self._observation_subscriber_listener_bound = True
         except Exception as exc:
             logger.warning(

@@ -533,43 +533,6 @@ class _RouteRuntime:
             self._last_fwd = send_t
 
 
-class _ObservationMatchingAggregator:
-    """OR-gate over the per-uplink publisher matching streams.
-
-    Zenoh reports matching per publisher, so a forwarder with several
-    observation uplinks gets one stream per branch while the robot needs a
-    single "is any cloud consumer subscribed" signal.  ``True`` is reported on
-    the rising edge of the union and ``False`` only when the last branch
-    loses its subscriber; the callback is invoked outside the lock.
-    """
-
-    def __init__(self, callback: Callable[[bool], None]) -> None:
-        self._callback = callback
-        self._lock = threading.Lock()
-        self._states: Dict[object, bool] = {}
-        self._reported = False
-
-    def target_handler(self) -> Callable[[bool], None]:
-        """Return a matching callback bound to one uplink."""
-        key: object = object()
-        with self._lock:
-            self._states[key] = False
-
-        def _on_matching(matching: bool) -> None:
-            self._update(key, bool(matching))
-
-        return _on_matching
-
-    def _update(self, key: object, matching: bool) -> None:
-        with self._lock:
-            self._states[key] = matching
-            active = any(self._states.values())
-            if active == self._reported:
-                return
-            self._reported = active
-        self._callback(active)
-
-
 class Forwarder:
     """Subscribe configurable topics on one session, republish on another.
 
@@ -861,12 +824,14 @@ class Forwarder:
     ) -> None:
         """Report who consumes the output of every forwarded route.
 
-        Every route gets the same treatment: ``callback`` receives one
-        :class:`SubscriberMatching` per route (its receive side and send side,
-        resolved topics, and whether a remote subscriber currently matches the
-        publisher), first with the current state and again on each change.
-        A transport that cannot watch publisher matching is skipped with a
-        warning.
+        Every cross-session route gets the same treatment: ``callback``
+        receives one :class:`SubscriberMatching` per route (its receive and
+        send topics, and whether a remote subscriber currently matches the
+        publisher on the send session), first with the current state and again
+        on each change.  Same-session routes are skipped because the
+        forwarder's own receive subscription would keep that publisher
+        matching true.  A transport that cannot watch publisher matching is
+        skipped with a warning.
         """
         for target in self._publish_targets:
             subscribe = getattr(
@@ -902,39 +867,6 @@ class Forwarder:
                     target.to_topic,
                     target.to_session,
                 )
-
-    def subscribe_observation_subscriber_matching(
-        self, callback: Callable[[bool], None]
-    ) -> None:
-        """Report whether any remote subscriber consumes forwarded observations.
-
-        Observation frames are republished by the destination session, so a new
-        cloud subscriber is visible as publisher matching on that session's
-        output topic, not on the robot's own session.  With several uplinks
-        the branches are OR-ed: ``True`` when the first branch gains a
-        subscriber, ``False`` only when the last branch loses theirs.  This is
-        the observation-topic view of :meth:`subscribe_subscriber_matching`.
-        """
-        observation_targets = [
-            target
-            for target in self._publish_targets
-            if target.to_topic == "inference/observations"
-            or target.to_topic.endswith("/inference/observations")
-        ]
-        if not observation_targets:
-            logger.warning(
-                "No forwarded observation route found; new observation subscribers "
-                "will not trigger an immediate publish."
-            )
-            return
-        aggregate = _ObservationMatchingAggregator(callback)
-        for target in observation_targets:
-            subscribe = getattr(
-                target.session.transport, "subscribe_publisher_matching", None
-            )
-            if subscribe is None:
-                continue
-            subscribe(target.to_topic, aggregate.target_handler())
 
     @staticmethod
     def _rewrite_source(
