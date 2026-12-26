@@ -28,10 +28,18 @@ from cloudrobo_r2c.core.interfaces import (
     IRobotHardwareAdapter,
 )
 from cloudrobo_r2c.robots.robot_factory import RobotFactory
+from cloudrobo_r2c.subscriber_matching import (
+    FORWARDER_SUBSCRIBER_MATCHING_STATE_TTL_S,
+    SubscriberMatching,
+    decode_subscriber_matching_state,
+    forwarder_subscriber_matching_state_topic,
+    observation_subscriber_matching_active,
+)
 from cloudrobo_r2c.translators.translator_factory import DeviceTranslatorFactory
 
 logger = logging.getLogger(__name__)
 
+_STANDALONE_ACTION_ID = -1
 _RESERVED_KEYBOARD_COMMANDS = {"pause_resume", "graceful_stop"}
 _RESERVED_KEYBOARD_KEYS = {" ", "q"}  # must match keyboard_mapper.RESERVED_KEYS
 
@@ -330,6 +338,9 @@ def _parse_runtime_scalars(
         "skip_initial_observations": int(
             runtime_cfg.get("skip_initial_observations", 1)
         ),
+        "observation_max_publish_hz": float(
+            runtime_cfg.get("observation_max_publish_hz", 5.0)
+        ),
         "dry_run": bool(runtime_cfg.get("dry_run", False)),
     }
 
@@ -459,6 +470,7 @@ class SyncRobotClient:
         fusion_window_size: int = 10,
         fusion_max_catchup_ratio: float = _DEFAULT_MAX_CATCHUP_RATIO,
         skip_initial_observations: int = 1,
+        observation_max_publish_hz: float = 5.0,
         state_types: Optional[List[str]] = None,
         state_type_order: Optional[Dict[str, str]] = None,
         teleop_enabled: bool = False,
@@ -477,6 +489,8 @@ class SyncRobotClient:
             raise ValueError("publish_trigger_threshold must be >= 0")
         if skip_initial_observations < 0:
             raise ValueError("skip_initial_observations must be >= 0")
+        if observation_max_publish_hz < 0:
+            raise ValueError("observation_max_publish_hz must be >= 0")
         self._fusion_engine = FusionEngine(
             state_types=state_types,
             state_type_order=state_type_order,
@@ -508,6 +522,32 @@ class SyncRobotClient:
             maxsize=max_action_backlog
         )
         self._awaiting_action = threading.Event()
+        # Set when a new remote subscriber starts matching the observation
+        # topic; cleared only after a successful observation publish.  Used to
+        # push an observation immediately while the action queue is empty.
+        self._pending_subscriber_push = threading.Event()
+        self._observation_subscriber_binder: Optional[
+            Callable[[Callable[[bool], None]], None]
+        ] = None
+        self._observation_subscriber_listener_bound = False
+        # Last matching state reported for the observation topic.  Only the
+        # True→False edge ("the cloud consumer went away") trims the action
+        # queue; the bind-time initial False must not clear anything.
+        self._observation_subscriber_active = False
+        # Where the "does anybody consume observations" answer comes from.
+        # Behind a standalone forwarder this client's own publisher always
+        # matches (the forwarder is subscribed to it), so the forwarder's
+        # snapshot is preferred while it stays fresh and own matching is the
+        # fallback.  The binder set through set_observation_subscriber_binder
+        # replaces both.
+        self._self_observation_matching = False
+        self._forwarder_subscriber_matching_events: List[SubscriberMatching] = []
+        self._forwarder_subscriber_matching_last_seen: Optional[float] = None
+        self._forwarder_subscriber_matching_ttl_s = (
+            FORWARDER_SUBSCRIBER_MATCHING_STATE_TTL_S
+        )
+        self._matching_lock = threading.Lock()
+        self._effective_observation_subscriber_active = False
         self._paused = threading.Event()
         # Set while fusion is draining+blending+re-enqueuing so the
         # control loop does not observe a briefly empty queue and
@@ -543,6 +583,12 @@ class SyncRobotClient:
 
         self.publish_trigger_threshold = int(publish_trigger_threshold)
         self.skip_initial_observations = int(skip_initial_observations)
+        self.observation_max_publish_hz = float(observation_max_publish_hz)
+        self._observation_min_publish_interval = (
+            1.0 / self.observation_max_publish_hz
+            if self.observation_max_publish_hz > 0
+            else 0.0
+        )
         self._skipped_initial_observations: int = 0
         self.latest_action_timestep = -1
         self.latest_observation: Optional[Union[Observations, Mapping[str, Any]]] = None
@@ -628,6 +674,7 @@ class SyncRobotClient:
             fusion_window_size=a["fusion_window_size"],
             fusion_max_catchup_ratio=a["fusion_max_catchup_ratio"],
             skip_initial_observations=r["skip_initial_observations"],
+            observation_max_publish_hz=r["observation_max_publish_hz"],
             state_types=a["state_types"],
             state_type_order=a["state_type_order"],
             teleop_enabled=teleop_enabled,
@@ -642,6 +689,164 @@ class SyncRobotClient:
     def running(self) -> bool:
         return self._running.is_set()
 
+    def set_observation_subscriber_binder(
+        self,
+        binder: Optional[Callable[[Callable[[bool], None]], None]],
+    ) -> None:
+        """Override how remote observation subscribers are detected.
+
+        By default the client combines two signals: subscriber matching on its
+        own session's observation topic, and the snapshot a standalone
+        forwarder publishes on the local network (preferred while it keeps
+        arriving, because the forwarder is the one that can see the remote
+        subscriber).  When observation publishes are forwarded through
+        another session inside this process, the caller supplies a binder
+        that reports matching on the actual publishing session.
+        """
+        self._observation_subscriber_binder = binder
+        self._observation_subscriber_listener_bound = False
+
+    def _on_self_observation_matching(self, matching: bool) -> None:
+        """Subscriber matching of this client's own observation publisher."""
+        with self._matching_lock:
+            self._self_observation_matching = bool(matching)
+        self._recompute_observation_subscriber()
+
+    def _on_forwarder_subscriber_matching_state(self, payload: bytes) -> None:
+        """Snapshot of every route a standalone forwarder republishes."""
+        events = decode_subscriber_matching_state(payload)
+        if events is None:
+            logger.debug("Ignored an unreadable forwarder subscriber matching state.")
+            return
+        with self._matching_lock:
+            self._forwarder_subscriber_matching_events = events
+            self._forwarder_subscriber_matching_last_seen = time.monotonic()
+        self._recompute_observation_subscriber()
+
+    def _recompute_observation_subscriber(self) -> None:
+        """Fold both signals into the one answer the control loop acts on.
+
+        A fresh forwarder snapshot is authoritative: it lists the routes that
+        republish this client's observation topic and whether each has a
+        consumer.  Without one (no standalone forwarder, or it went silent
+        past its TTL) the answer is subscriber matching on this session, which
+        is what the client had before any forwarder reported.
+        """
+        with self._matching_lock:
+            last_seen = self._forwarder_subscriber_matching_last_seen
+            if (
+                last_seen is not None
+                and time.monotonic() - last_seen
+                <= self._forwarder_subscriber_matching_ttl_s
+            ):
+                active = observation_subscriber_matching_active(
+                    self._forwarder_subscriber_matching_events,
+                    self.session.observation_topic,
+                )
+            else:
+                active = self._self_observation_matching
+            if active == self._effective_observation_subscriber_active:
+                return
+            self._effective_observation_subscriber_active = active
+            # Under the lock: two near-simultaneous reports must not deliver
+            # the two edges in the wrong order.
+            self._on_observation_subscriber_change(active)
+
+    def _subscribe_forwarder_subscriber_matching_state(self) -> None:
+        """Listen for a standalone forwarder's reports on the local session."""
+        subscribe = getattr(
+            getattr(self.session, "transport", None), "subscribe", None
+        )
+        if subscribe is None:
+            return
+        topic = forwarder_subscriber_matching_state_topic(
+            self.session.project_id, self.session.device_id
+        )
+        try:
+            subscribe(topic, self._on_forwarder_subscriber_matching_state)
+        except Exception as exc:
+            logger.warning(
+                "Failed to watch the forwarder's subscriber matching state on %s "
+                "(falling back to this session's subscriber matching): %s",
+                topic,
+                exc,
+            )
+
+    def _on_observation_subscriber_change(self, matching: bool) -> None:
+        if not matching:
+            self._trim_action_queue_on_consumer_gone()
+            return
+        self._observation_subscriber_active = True
+        self._pending_subscriber_push.set()
+        logger.debug(
+            "Observation subscriber appeared; immediate publish pending"
+            " (queue depth=%d).",
+            self._action_queue.qsize(),
+        )
+
+    def _trim_action_queue_on_consumer_gone(self) -> None:
+        """Drop control-flow action steps when the cloud stops publishing.
+
+        The observation subscriber going away is the observable proxy for
+        "nobody publishes actions anymore" (the cloud consumer that publishes
+        actions unsubscribes from observations).  Standalone (preemptive)
+        actions (``action_id == -1``) are not part of that control flow and
+        stay queued; every other queued step is stale and dropped so the
+        robot does not keep replaying old motion after the cloud flow ended.
+        A push that was still waiting for the rate window is cancelled as
+        well: nobody is left to receive it.
+        """
+        if not self._observation_subscriber_active:
+            return
+        self._observation_subscriber_active = False
+        self._pending_subscriber_push.clear()
+        kept_steps: List[ScheduledActionStep] = []
+        dropped = 0
+        with self._action_state_lock:
+            while True:
+                try:
+                    step = self._action_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if getattr(step, "action_id", 0) == _STANDALONE_ACTION_ID:
+                    kept_steps.append(step)
+                else:
+                    dropped += 1
+            for step in kept_steps:
+                self._push_action_step(step)
+        logger.info(
+            "Observation subscriber gone (cloud stopped publishing actions); "
+            "kept %d standalone action step(s) (id=-1), dropped %d queued step(s).",
+            len(kept_steps),
+            dropped,
+        )
+
+    def _bind_observation_subscriber_listener(self) -> None:
+        if self._observation_subscriber_listener_bound:
+            return
+        binder = self._observation_subscriber_binder
+        try:
+            if binder is not None:
+                binder(self._on_observation_subscriber_change)
+            else:
+                subscribe = getattr(
+                    self.session, "watch_subscriber_matching", None
+                )
+                if subscribe is None:
+                    return
+                subscribe(
+                    self.session.observation_topic,
+                    self._on_self_observation_matching,
+                )
+                self._subscribe_forwarder_subscriber_matching_state()
+            self._observation_subscriber_listener_bound = True
+        except Exception as exc:
+            logger.warning(
+                "Failed to watch observation subscribers; immediate publish on new "
+                "subscriber is disabled: %s",
+                exc,
+            )
+
     def _log_config_summary(self) -> None:
         """Log a summary of key runtime configuration at startup."""
         lines = [
@@ -650,6 +855,7 @@ class SyncRobotClient:
             f"(dt={self.environment_dt:.3f}s)",
             f"  Dry run:                {self.dry_run}",
             f"  Skip initial obs:       {self.skip_initial_observations}",
+            f"  Obs push max rate:      {self.observation_max_publish_hz:g} Hz",
             f"  Keyboard control:       {self.keyboard_control_enabled}",
             f"  Action queue backlog:   {self.max_action_backlog}",
             f"  Chunk alignment:        {self.enable_action_chunk_alignment}",
@@ -690,6 +896,7 @@ class SyncRobotClient:
         self._running.set()
         self._subscribe_actions()
         self._subscribe_commands()
+        self._bind_observation_subscriber_listener()
         if self.teleop_enabled:
             self._subscribe_teleop_actions()
         if self.keyboard_control_enabled:
@@ -958,7 +1165,11 @@ class SyncRobotClient:
                 )
         base_timestep = self._resolve_action_base_timestep(actions)
         new_steps = self._build_new_steps(
-            actions, align_start_index, steps_to_enqueue, base_timestep
+            actions,
+            align_start_index,
+            steps_to_enqueue,
+            base_timestep,
+            action_id=action_id,
         )
 
         logger.debug(
@@ -1051,7 +1262,13 @@ class SyncRobotClient:
                         self.max_enqueue_actions_per_chunk,
                     )
             base_timestep = self._resolve_action_base_timestep(actions)
-            new_steps = self._build_new_steps(actions, 0, steps_to_enqueue, base_timestep)
+            new_steps = self._build_new_steps(
+                actions,
+                0,
+                steps_to_enqueue,
+                base_timestep,
+                action_id=_STANDALONE_ACTION_ID,
+            )
             for step in new_steps:
                 self._push_action_step(step)
 
@@ -1224,6 +1441,7 @@ class SyncRobotClient:
         align_start_index: int,
         steps_to_enqueue: int,
         base_timestep: int,
+        action_id: int = 0,
     ) -> List[ScheduledActionStep]:
         """Build a list of ``ScheduledActionStep`` from an incoming chunk.
 
@@ -1236,6 +1454,7 @@ class SyncRobotClient:
             step = ScheduledActionStep(
                 timestep=max(base_timestep + source_index, 0),
                 payload=payload,
+                action_id=action_id,
             )
             new_steps.append(step)
         return new_steps
@@ -1418,9 +1637,32 @@ class SyncRobotClient:
             if self._observation_publish_enabled():
                 self._check_and_publish()
 
+    def _subscriber_push_allowed(self) -> bool:
+        """Return whether the max observation publish rate allows another push."""
+        if self._observation_min_publish_interval <= 0:
+            return True
+        if self._last_observation_publish_monotonic is None:
+            return True
+        return (
+            time.perf_counter() - self._last_observation_publish_monotonic
+            >= self._observation_min_publish_interval
+        )
 
     def _check_and_publish(self) -> None:
+        # A forwarder snapshot expires on its own; notice that here, where
+        # the consequence (dropping the stale action backlog) is acted on.
+        self._recompute_observation_subscriber()
         queue_depth = self._action_queue.qsize()
+        if self._pending_subscriber_push.is_set() and queue_depth == 0:
+            # A new subscriber appeared while the action queue is empty.  Push
+            # an observation right away (retry next tick if the publish fails
+            # or the max publish rate has not elapsed yet).
+            if self._subscriber_push_allowed():
+                logger.debug(
+                    "New observation subscriber with empty queue — publishing immediately."
+                )
+                self._publish_latest_observation()
+            return
         if queue_depth <= self.publish_trigger_threshold:
             if not self._awaiting_action.is_set():
                 if self._async_enabled:
@@ -1439,9 +1681,9 @@ class SyncRobotClient:
                 )
                 self._publish_latest_observation()
 
-    def _publish_latest_observation(self) -> None:
+    def _publish_latest_observation(self) -> bool:
         if not self._observation_publish_enabled():
-            return
+            return False
         try:
             raw_observation = self.hardware_adapter.get_observation()
             raw_bytes = _estimate_raw_size(raw_observation)
@@ -1457,14 +1699,14 @@ class SyncRobotClient:
                 exc,
                 exc_info=True,
             )
-            return
+            return False
 
         # The translator returns None when required source fields are not
         # ready (e.g. during startup, camera frames not yet available).
         # It already logs a single-line WARNING listing the missing fields,
         # so we just skip this tick without publishing.
         if observation is None:
-            return
+            return False
 
         if self._skipped_initial_observations < self.skip_initial_observations:
             self._skipped_initial_observations += 1
@@ -1473,7 +1715,7 @@ class SyncRobotClient:
                 self._skipped_initial_observations,
                 self.skip_initial_observations,
             )
-            return
+            return False
 
         try:
             if self._recorder is not None:
@@ -1490,7 +1732,7 @@ class SyncRobotClient:
                 exc,
                 exc_info=True,
             )
-            return
+            return False
 
         self._last_observation_publish_monotonic = time.perf_counter()
         obs_id = _try_get_id(observation)
@@ -1499,6 +1741,8 @@ class SyncRobotClient:
                 self._latest_observation_id = obs_id
             self._awaiting_action.set()
             self._actions_consumed_since_publish = 0
+        self._pending_subscriber_push.clear()
+        return True
 
     def _observation_publish_enabled(self) -> bool:
         return not self._paused.is_set()

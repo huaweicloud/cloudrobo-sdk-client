@@ -7,7 +7,7 @@ import threading
 from dataclasses import replace
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any, Mapping, Optional, Sequence, Union
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple, Union
 
 import yaml
 from pydantic import ValidationError
@@ -30,6 +30,7 @@ from cloudrobo_r2c.client.event_manager import event_manager
 from cloudrobo_r2c.client.topic_manager import start_topic_runtime
 from cloudrobo_r2c.sync_client import SyncRobotClient, _maybe_start_heartbeats
 from cloudrobo_r2c.forwarder import (
+    SubscriberMatching,
     open_forwarder_sessions,
     parse_forwarder_config,
     start_forwarder,
@@ -429,6 +430,60 @@ def start_inprocess_forwarder(*, config, main_session, bundle, connect=None,
         raise
 
 
+class _ObservationMatchingAggregator:
+    """OR-gate over the forwarder routes that forward this robot's observations.
+
+    Zenoh reports matching per publisher, so several observation uplinks
+    produce one matching stream per route while the robot needs a single
+    "is any cloud consumer subscribed" signal.  Only routes whose source is
+    exactly ``observation_topic`` (this robot's full key expression) count;
+    a route that merely ends with ``inference/observations`` belongs to
+    another device or stream and is ignored.  ``True`` is reported on the
+    rising edge of the union and ``False`` only when the last matching route
+    loses its subscriber; the callback is invoked outside the lock.
+    """
+
+    def __init__(
+        self, observation_topic: str, callback: Callable[[bool], None]
+    ) -> None:
+        self._observation_topic = observation_topic
+        self._callback = callback
+        self._lock = threading.Lock()
+        self._states: Dict[Tuple[str, str, str, str], bool] = {}
+        self._reported = False
+
+    def update(self, event: SubscriberMatching) -> None:
+        if event.from_topic != self._observation_topic:
+            return
+        key = (
+            event.from_session,
+            event.from_topic,
+            event.to_session,
+            event.to_topic,
+        )
+        with self._lock:
+            self._states[key] = bool(event.matching)
+            active = any(self._states.values())
+            if active == self._reported:
+                return
+            self._reported = active
+        self._callback(active)
+
+
+def _observation_subscriber_binder(forwarder: Any, observation_topic: str):
+    """Feed SyncRobotClient's observation signal from a forwarder's route stream.
+
+    ``observation_topic`` is the robot's full observation key expression; only
+    routes that forward exactly that topic take part in the signal.
+    """
+
+    def _bind(callback: Callable[[bool], None]) -> None:
+        aggregator = _ObservationMatchingAggregator(observation_topic, callback)
+        forwarder.watch_subscriber_matching(aggregator.update)
+
+    return _bind
+
+
 def _log_keyboard_control(runtime_cfg: Any) -> None:
     """记录 runtime.keyboard_control.enabled 状态（存在且开启时提示）。"""
     if not isinstance(runtime_cfg, Mapping):
@@ -640,6 +695,16 @@ def run_edge_client(args: argparse.Namespace) -> None:
         translator_class=args.translator_class,
         recorder=recorder,
     )
+    if inprocess_forwarder is not None:
+        # Observations leave through the forwarder session, so a new cloud
+        # subscriber is detected there rather than on the robot's own session.
+        # The same full topic the client would subscribe to without a
+        # forwarder identifies this robot's observation routes.
+        robot_client.set_observation_subscriber_binder(
+            _observation_subscriber_binder(
+                inprocess_forwarder, robot_client.session.observation_topic
+            )
+        )
     _log_translator_summary(robot_client.translator, logger)
 
     logger.info(

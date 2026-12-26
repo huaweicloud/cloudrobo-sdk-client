@@ -138,6 +138,21 @@ def test_old_payload_kept_inside_residual_queue_only():
     assert [s.timestep for s in fused[3:]] == list(range(103, 132))
 
 
+def test_fused_steps_belong_to_the_incoming_chunk():
+    """Standalone (id=-1) steps absorbed by fusion are no longer standalone."""
+    engine = _engine(window=8)
+    old_steps = _ramp(1.00, 3, t0=50)
+    for step in old_steps:
+        step.action_id = -1
+    new = _ramp(0.98, 32, t0=100)
+    for step in new:
+        step.action_id = 7
+
+    fused = engine.apply(_snapshot(old_steps), new)
+
+    assert [s.action_id for s in fused] == [7] * len(new)
+
+
 def test_window_size_zero_passes_new_steps_through():
     engine = _engine(window=0)
     old = _snapshot(_ramp(1.00, 2))
