@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from typing import Any, List, Optional
 
 from cloudrobo_r2c.client.session import R2CSession
-from cloudrobo_r2c.cloudroboclient import _observation_subscriber_binder
+from cloudrobo_r2c.cloudroboclient import (
+    _observation_subscriber_binder,
+    _ObservationMatchingAggregator,
+)
 from cloudrobo_r2c.common.models import Actions
 from cloudrobo_r2c.core.fusion import ScheduledActionStep
 from cloudrobo_r2c.forwarder import (
@@ -46,13 +50,22 @@ class _FakeSession:
 
 
 class _StubAdapter:
+    def __init__(self) -> None:
+        self.sent: List[Any] = []
+
     def get_observation(self) -> dict:
         return {"raw": 1}
+
+    def send_action(self, command: Any) -> None:
+        self.sent.append(command)
 
 
 class _StubTranslator:
     def device_to_r2c(self, raw: Any) -> dict:
         return {"id": 7, "x": raw["raw"]}
+
+    def r2c_to_device(self, payload: Any) -> dict:
+        return {"cmd": payload}
 
 
 def _make_client(*, skip_initial_observations: int = 0, max_hz: float = 5.0) -> SyncRobotClient:
@@ -899,3 +912,130 @@ def test_relay_class_does_not_take_over_forwarder_methods():
     # before it silently moves it (and the route rewrite) onto that class.
     assert isinstance(Forwarder.__dict__["_rewrite_source"], staticmethod)
     assert "_rewrite_source" not in SubscriberMatchingRelay.__dict__
+
+
+def _make_async_client() -> SyncRobotClient:
+    session = _FakeSession()
+    session.project_id = "p"
+    session.device_id = "d"
+    return SyncRobotClient(
+        session=session,
+        hardware_adapter=_StubAdapter(),
+        translator=_StubTranslator(),
+        target_fps=30,
+        skip_initial_observations=0,
+        observation_max_publish_hz=0.0,
+        publish_trigger_threshold=1,
+        fusion_strategy="weighted_average",
+        state_types=["joint_angle"],
+        dry_run=True,
+    )
+
+
+def _start_control_loop(client: SyncRobotClient) -> threading.Thread:
+    # ``start()`` also subscribes to actions, which ``_FakeSession`` cannot do.
+    client._running.set()
+    client._bind_observation_subscriber_listener()
+    thread = threading.Thread(target=client._control_loop, daemon=True)
+    thread.start()
+    return thread
+
+
+def test_concurrent_matching_and_action_pressure_does_not_deadlock():
+    # ``_matching_lock`` nests ``_action_state_lock`` when a subscriber edge
+    # trims the queue, while the control loop and the action path take
+    # ``_action_state_lock`` on their own.  Hammer every entry point from
+    # several threads; a lock-order inversion blocks one of them for good.
+    plain = _make_client(max_hz=0.0)
+    plain.dry_run = True
+    fused = _make_async_client()
+    assert fused._async_enabled
+    control_threads = [_start_control_loop(plain), _start_control_loop(fused)]
+    aggregator = _ObservationMatchingAggregator(
+        fused.session.observation_topic, fused._on_observation_subscriber_change
+    )
+
+    def _report(active: bool) -> SubscriberMatching:
+        return SubscriberMatching(
+            "main", fused.session.observation_topic, "cloud", "cloud/obs", active
+        )
+
+    def _snapshot(active: bool) -> bytes:
+        return encode_subscriber_matching_state(
+            [
+                SubscriberMatching(
+                    "main", plain.session.observation_topic, "cloud", "cloud/obs", active
+                )
+            ]
+        )
+
+    stop = threading.Event()
+
+    def _flip_matching() -> None:
+        active = False
+        while not stop.is_set():
+            active = not active
+            plain._on_self_observation_matching(active)
+            aggregator.update(_report(active))
+
+    def _flip_forwarder_report() -> None:
+        while not stop.is_set():
+            plain._on_forwarder_subscriber_matching_state(_snapshot(True))
+            plain._on_forwarder_subscriber_matching_state(_snapshot(False))
+
+    def _flood_actions() -> None:
+        index = 0
+        while not stop.is_set():
+            for client in (plain, fused):
+                client._enqueue_action_chunk(_chunk(index % 3))
+                client._enqueue_preemptive_chunk(_chunk(-1))
+            index += 1
+
+    def _toggle_pause() -> None:
+        while not stop.is_set():
+            for client in (plain, fused):
+                client._toggle_pause_and_reset_flow()
+                client._toggle_pause_and_reset_flow()
+
+    workers = [
+        threading.Thread(target=_flip_matching, daemon=True),
+        threading.Thread(target=_flip_forwarder_report, daemon=True),
+        threading.Thread(target=_flood_actions, daemon=True),
+        threading.Thread(target=_toggle_pause, daemon=True),
+    ]
+    rounds = 0
+    try:
+        for worker in workers:
+            worker.start()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            for client in (plain, fused):
+                aggregator.update(_report(True))
+                client._on_self_observation_matching(True)
+                client._on_forwarder_subscriber_matching_state(_snapshot(True))
+                client._recompute_observation_subscriber()
+                client._enqueue_action_chunk(_chunk(0))
+                client._enqueue_preemptive_chunk(_chunk(-1))
+                client._toggle_pause_and_reset_flow()
+                client._toggle_pause_and_reset_flow()
+                client._check_and_publish()
+                client._publish_latest_observation()
+                aggregator.update(_report(False))
+                client._on_self_observation_matching(False)
+                client._on_forwarder_subscriber_matching_state(_snapshot(False))
+            rounds += 1
+            time.sleep(0.01)
+    finally:
+        stop.set()
+        for client in (plain, fused):
+            client._stop_requested.set()
+            client._running.clear()
+
+    for thread in workers + control_threads:
+        thread.join(timeout=5.0)
+    assert not any(thread.is_alive() for thread in workers + control_threads)
+    assert rounds > 0
+    assert len(plain.session.published) + len(fused.session.published) > 0
+    # Both control loops kept applying action steps (initial value is -1).
+    assert plain.latest_action_timestep >= 0
+    assert fused.latest_action_timestep >= 0
