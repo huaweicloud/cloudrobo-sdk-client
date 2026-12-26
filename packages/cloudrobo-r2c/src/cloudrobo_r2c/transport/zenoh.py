@@ -1026,7 +1026,8 @@ class ZenohTransport(ITransport):
                 listener.undeclare()
             except Exception as e:
                 logger.warning(
-                    "Failed to undeclare subscriber matching listener during close: %s", e
+                    "Failed to undeclare subscriber matching listener during close: %s",
+                    e,
                 )
 
         for pub in publishers:

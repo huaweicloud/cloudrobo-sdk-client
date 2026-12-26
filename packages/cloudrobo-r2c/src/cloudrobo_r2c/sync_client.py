@@ -543,7 +543,9 @@ class SyncRobotClient:
         self._self_observation_matching = False
         self._forwarder_subscriber_matching_events: List[SubscriberMatching] = []
         self._forwarder_subscriber_matching_last_seen: Optional[float] = None
-        self._forwarder_subscriber_matching_ttl_s = FORWARDER_SUBSCRIBER_MATCHING_STATE_TTL_S
+        self._forwarder_subscriber_matching_ttl_s = (
+            FORWARDER_SUBSCRIBER_MATCHING_STATE_TTL_S
+        )
         self._matching_lock = threading.Lock()
         self._effective_observation_subscriber_active = False
         self._paused = threading.Event()
@@ -734,7 +736,8 @@ class SyncRobotClient:
             last_seen = self._forwarder_subscriber_matching_last_seen
             if (
                 last_seen is not None
-                and time.monotonic() - last_seen <= self._forwarder_subscriber_matching_ttl_s
+                and time.monotonic() - last_seen
+                <= self._forwarder_subscriber_matching_ttl_s
             ):
                 active = observation_subscriber_matching_active(
                     self._forwarder_subscriber_matching_events,

@@ -841,9 +841,7 @@ class Forwarder:
                 )
                 continue
 
-            def _on_matching(
-                matching: bool, _target: _PublishTarget = target
-            ) -> None:
+            def _on_matching(matching: bool, _target: _PublishTarget = target) -> None:
                 callback(
                     SubscriberMatching(
                         from_session=_target.from_session,
@@ -885,7 +883,6 @@ class Forwarder:
         relay, self._matching_relay = self._matching_relay, None
         if relay is not None:
             relay.stop()
-
 
     @staticmethod
     def _rewrite_source(
@@ -952,6 +949,8 @@ class Forwarder:
         except Exception:
             logger.debug("source/timestamp rewrite skipped (%d bytes)", len(payload))
             return payload
+
+
 class SubscriberMatchingRelay:
     """Publish the forwarder's route matching snapshot on a local topic.
 
