@@ -1,10 +1,16 @@
-"""Topic-level "who consumes this topic" signal, shared by forwarder and clients.
+"""Topic-level "is anybody subscribed" signal, shared by forwarder and clients.
 
-The forwarder learns, for every forwarded route, whether a remote subscriber
-currently consumes the republished topic (Zenoh publisher matching).  That
-state reaches the robot in one of two ways:
+Every watcher here reports the same direction: whether a remote *subscriber*
+currently matches a publisher we send on (Zenoh calls this publisher matching;
+the signal is named subscriber matching after the side being observed).  No API
+reports whether a remote publisher exists.
 
-* in-process forwarder: ``Forwarder.subscribe_subscriber_matching`` hands
+``R2CSession.watch_subscriber_matching(topic, callback)`` watches one topic on
+a session's transport.  ``Forwarder.watch_subscriber_matching(callback)``
+reports the same state per forwarded route as :class:`SubscriberMatching`.
+That state reaches the robot in one of two ways:
+
+* in-process forwarder: ``Forwarder.watch_subscriber_matching`` hands
   :class:`SubscriberMatching` events straight to a callback;
 * standalone forwarder: ``Forwarder.start_subscriber_matching_relay`` publishes
   a JSON snapshot of every route on a reserved local topic, which the robot's
@@ -23,15 +29,15 @@ from typing import Any, Iterable, List, NamedTuple, Optional, Tuple
 
 # Reserved suffix under "<project_id>/<device_id>/" on the robot's local
 # session; never part of a forwarded route.
-FORWARDER_MATCHING_STATE_TOPIC_SUFFIX = "forwarder/subscriber_matching"
+FORWARDER_SUBSCRIBER_MATCHING_STATE_TOPIC_SUFFIX = "forwarder/subscriber_matching"
 
 # A snapshot is republished at least this often so the receiver can tell a
 # silent forwarder ("nobody subscribes") from a dead one.
-FORWARDER_MATCHING_STATE_HEARTBEAT_S = 1.0
+FORWARDER_SUBSCRIBER_MATCHING_STATE_HEARTBEAT_S = 1.0
 
 # A snapshot older than this is ignored: the forwarder is assumed to be gone
 # and the receiver falls back to its own signal.
-FORWARDER_MATCHING_STATE_TTL_S = 4.0
+FORWARDER_SUBSCRIBER_MATCHING_STATE_TTL_S = 4.0
 
 _SUBSCRIBER_MATCHING_STATE_VERSION = 1
 
@@ -39,7 +45,7 @@ _RouteKey = Tuple[str, str, str, str]
 
 
 class SubscriberMatching(NamedTuple):
-    """Publisher-matching state of one route's send side (who consumes the output).
+    """Subscriber-matching state of one route's send side (who consumes the output).
 
     ``from_*`` is where the forwarder receives frames and ``to_*`` is where it
     republishes them; ``matching`` is true while a remote subscriber consumes
@@ -63,9 +69,9 @@ class SubscriberMatching(NamedTuple):
         )
 
 
-def forwarder_matching_state_topic(project_id: str, device_id: str) -> str:
+def forwarder_subscriber_matching_state_topic(project_id: str, device_id: str) -> str:
     """Local topic on which a standalone forwarder reports its route matching."""
-    return f"{project_id}/{device_id}/{FORWARDER_MATCHING_STATE_TOPIC_SUFFIX}"
+    return f"{project_id}/{device_id}/{FORWARDER_SUBSCRIBER_MATCHING_STATE_TOPIC_SUFFIX}"
 
 
 def encode_subscriber_matching_state(
@@ -120,7 +126,7 @@ def decode_subscriber_matching_state(payload: bytes) -> Optional[List[Subscriber
     return events
 
 
-def observation_matching_active(events: Iterable[Any], observation_topic: str) -> bool:
+def observation_subscriber_matching_active(events: Iterable[Any], observation_topic: str) -> bool:
     """Whether any route that republishes ``observation_topic`` has a consumer.
 
     Routes are keyed by their *receive* topic, which is the topic the robot
@@ -136,12 +142,12 @@ def observation_matching_active(events: Iterable[Any], observation_topic: str) -
 
 
 __all__ = [
-    "FORWARDER_MATCHING_STATE_HEARTBEAT_S",
-    "FORWARDER_MATCHING_STATE_TOPIC_SUFFIX",
-    "FORWARDER_MATCHING_STATE_TTL_S",
+    "FORWARDER_SUBSCRIBER_MATCHING_STATE_HEARTBEAT_S",
+    "FORWARDER_SUBSCRIBER_MATCHING_STATE_TOPIC_SUFFIX",
+    "FORWARDER_SUBSCRIBER_MATCHING_STATE_TTL_S",
     "SubscriberMatching",
     "decode_subscriber_matching_state",
     "encode_subscriber_matching_state",
-    "forwarder_matching_state_topic",
-    "observation_matching_active",
+    "forwarder_subscriber_matching_state_topic",
+    "observation_subscriber_matching_active",
 ]

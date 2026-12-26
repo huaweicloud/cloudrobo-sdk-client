@@ -23,10 +23,10 @@ from cloudrobo_r2c.client.session import R2CSession
 from cloudrobo_r2c.client.topic_resolver import TopicResolver
 from cloudrobo_r2c.common.config import ClientConfig
 from cloudrobo_r2c.subscriber_matching import (
-    FORWARDER_MATCHING_STATE_HEARTBEAT_S,
+    FORWARDER_SUBSCRIBER_MATCHING_STATE_HEARTBEAT_S,
     SubscriberMatching,
     encode_subscriber_matching_state,
-    forwarder_matching_state_topic,
+    forwarder_subscriber_matching_state_topic,
 )
 
 logger = logging.getLogger(__name__)
@@ -810,7 +810,7 @@ class Forwarder:
             " (source rewritten)" if rewrite is not None else "",
         )
 
-    def subscribe_subscriber_matching(
+    def watch_subscriber_matching(
         self, callback: Callable[[SubscriberMatching], None]
     ) -> None:
         """Report who consumes the output of every forwarded route.
@@ -821,7 +821,7 @@ class Forwarder:
         publisher on the send session), first with the current state and again
         on each change.  Same-session routes are skipped because the
         forwarder's own receive subscription would keep that publisher
-        matching true.  A transport that cannot watch publisher matching is
+        matching true.  A transport that cannot watch subscriber matching is
         skipped with a warning.
 
         Returns the number of routes now watched; ``0`` means nothing is
@@ -830,11 +830,11 @@ class Forwarder:
         watched = 0
         for target in self._publish_targets:
             subscribe = getattr(
-                target.session.transport, "subscribe_publisher_matching", None
+                target.session.transport, "watch_subscriber_matching", None
             )
             if subscribe is None:
                 logger.warning(
-                    "Transport for %s does not support publisher matching; "
+                    "Transport for %s does not support subscriber matching; "
                     "subscriber changes on %s are not reported.",
                     target.to_session,
                     target.to_topic,
@@ -968,11 +968,11 @@ class SubscriberMatchingRelay:
         forwarder: Forwarder,
         session: R2CSession,
         *,
-        heartbeat_s: float = FORWARDER_MATCHING_STATE_HEARTBEAT_S,
+        heartbeat_s: float = FORWARDER_SUBSCRIBER_MATCHING_STATE_HEARTBEAT_S,
     ) -> None:
         self._forwarder = forwarder
         self._session = session
-        self._topic = forwarder_matching_state_topic(
+        self._topic = forwarder_subscriber_matching_state_topic(
             session.project_id, session.device_id
         )
         self._heartbeat_s = float(heartbeat_s)
@@ -995,11 +995,11 @@ class SubscriberMatchingRelay:
             return self
         # Subscribing reports the current state of every route synchronously,
         # so the first snapshot below already carries it.
-        watched = self._forwarder.subscribe_subscriber_matching(self._on_matching)
+        watched = self._forwarder.watch_subscriber_matching(self._on_matching)
         if watched == 0:
             logger.warning(
                 "No forwarded route can report its subscribers; the robot keeps "
-                "using publisher matching on its own session."
+                "using subscriber matching on its own session."
             )
             return self
         self._publish()

@@ -94,6 +94,10 @@ class ScheduledActionStep:
 
     timestep: int
     payload: Dict[str, Any]
+    #: Chunk id this step came from.  ``-1`` marks a standalone (preemptive)
+    #: action that is not tied to the observation/action control flow, so it
+    #: survives the queue cleanup when the cloud stops publishing actions.
+    action_id: int = 0
 
 
 @dataclass
@@ -386,12 +390,15 @@ class FusionEngine:
     def _build_fused_step(
         old_step: ScheduledActionStep,
         blended_position: List[float],
+        action_id: int = 0,
     ) -> ScheduledActionStep:
         payload = dict(old_step.payload)
         joint_states = dict(payload.get("joint_states", {}))
         joint_states["position"] = list(blended_position)
         payload["joint_states"] = joint_states
-        return ScheduledActionStep(timestep=old_step.timestep, payload=payload)
+        return ScheduledActionStep(
+            timestep=old_step.timestep, payload=payload, action_id=action_id
+        )
 
     def _fusion_weighted_average(
         self,
@@ -465,6 +472,10 @@ class FusionEngine:
                 continue
             fades.append(max(W, math.ceil(1.5 * lead / (self.max_catchup_ratio * step))))
 
+        # A fused plan belongs to the incoming chunk: even steps kept from
+        # the old queue are no longer standalone actions, so they inherit the
+        # chunk's action id for the subscriber-gone cleanup.
+        fused_action_id = new_steps[0].action_id
         result: List[ScheduledActionStep] = []
         for i in range(N):
             alphas = [self._fade_weight(i, fade) for fade in fades]
@@ -485,7 +496,9 @@ class FusionEngine:
             # Inside the residual queue keep the old step's payload and
             # timestep (only the position is blended), as before.
             base = old.steps[i] if i < M else new_steps[i]
-            result.append(self._build_fused_step(base, blended))
+            result.append(
+                self._build_fused_step(base, blended, action_id=fused_action_id)
+            )
         return result
     @staticmethod
     def _step_position(step: ScheduledActionStep) -> List[float]:

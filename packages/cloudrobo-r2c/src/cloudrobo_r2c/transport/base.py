@@ -8,7 +8,7 @@ from typing import Any, Callable, Dict, Optional
 from cloudrobo_r2c.common.config import ClientConfig
 
 TransportCallback = Callable[[bytes], None]
-TransportMatchingCallback = Callable[[bool], None]
+TransportSubscriberMatchingCallback = Callable[[bool], None]
 
 
 class ITransport(ABC):
@@ -26,13 +26,14 @@ class ITransport(ABC):
     def subscribe(self, topic: str, callback: TransportCallback) -> None:
         """Subscribe to topic and register callback to handle received messages."""
 
-    def subscribe_publisher_matching(
-        self, topic: str, callback: TransportMatchingCallback
+    def watch_subscriber_matching(
+        self, topic: str, callback: TransportSubscriberMatchingCallback
     ) -> None:
-        """Report whether at least one subscriber matches our publisher for ``topic``.
+        """Report whether at least one remote subscriber matches our publisher for ``topic``.
 
-        Transports that cannot observe remote subscriber matching leave this as
-        a no-op so callers can rely on it being safe to call.
+        This observes subscribers only.  Transports that cannot observe remote
+        subscriber matching leave this as a no-op so callers can rely on it
+        being safe to call.
         """
         return None
 

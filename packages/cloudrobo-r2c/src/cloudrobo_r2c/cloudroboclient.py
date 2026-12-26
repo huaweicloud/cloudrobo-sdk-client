@@ -479,7 +479,7 @@ def _observation_subscriber_binder(forwarder: Any, observation_topic: str):
 
     def _bind(callback: Callable[[bool], None]) -> None:
         aggregator = _ObservationMatchingAggregator(observation_topic, callback)
-        forwarder.subscribe_subscriber_matching(aggregator.update)
+        forwarder.watch_subscriber_matching(aggregator.update)
 
     return _bind
 

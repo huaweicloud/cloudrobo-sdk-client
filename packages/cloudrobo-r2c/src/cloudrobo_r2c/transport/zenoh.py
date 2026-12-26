@@ -29,7 +29,7 @@ from cloudrobo_r2c.common.utils.logging_sanitizer import fmt_size
 from cloudrobo_r2c.transport.base import (
     ITransport,
     TransportCallback,
-    TransportMatchingCallback,
+    TransportSubscriberMatchingCallback,
 )
 
 logger = logging.getLogger(__name__)
@@ -893,14 +893,15 @@ class ZenohTransport(ITransport):
                 f"Failed to create publisher for topic {topic}: {e}"
             ) from e
 
-    def subscribe_publisher_matching(
-        self, topic: str, callback: TransportMatchingCallback
+    def watch_subscriber_matching(
+        self, topic: str, callback: TransportSubscriberMatchingCallback
     ) -> None:
         """Watch whether a remote subscriber currently matches our publisher for ``topic``.
 
         Uses Zenoh's publisher matching listener, which reports when any remote
-        subscription starts or stops matching the key expression. The callback is
-        invoked once with the current state and again on every change.
+        subscriber starts or stops matching the key expression. The callback is
+        invoked once with the current state and again on every change.  This
+        observes subscribers only, not remote publishers.
         """
         initial_matching: Optional[bool] = None
         with self._state_lock:
@@ -924,7 +925,7 @@ class ZenohTransport(ITransport):
                     )
                 except Exception as e:
                     logger.warning(
-                        "Publisher matching callback for topic %s failed: %s",
+                        "Subscriber matching callback for topic %s failed: %s",
                         topic,
                         e,
                     )
@@ -943,7 +944,7 @@ class ZenohTransport(ITransport):
 
     @staticmethod
     def _invoke_matching_callback(
-        callback: TransportMatchingCallback, matching: bool, topic: str
+        callback: TransportSubscriberMatchingCallback, matching: bool, topic: str
     ) -> None:
         try:
             callback(matching)
@@ -1025,7 +1026,7 @@ class ZenohTransport(ITransport):
                 listener.undeclare()
             except Exception as e:
                 logger.warning(
-                    "Failed to undeclare publisher matching listener during close: %s", e
+                    "Failed to undeclare subscriber matching listener during close: %s", e
                 )
 
         for pub in publishers:

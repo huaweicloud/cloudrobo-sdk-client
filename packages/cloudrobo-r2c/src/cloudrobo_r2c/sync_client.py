@@ -29,16 +29,17 @@ from cloudrobo_r2c.core.interfaces import (
 )
 from cloudrobo_r2c.robots.robot_factory import RobotFactory
 from cloudrobo_r2c.subscriber_matching import (
-    FORWARDER_MATCHING_STATE_TTL_S,
+    FORWARDER_SUBSCRIBER_MATCHING_STATE_TTL_S,
     SubscriberMatching,
     decode_subscriber_matching_state,
-    forwarder_matching_state_topic,
-    observation_matching_active,
+    forwarder_subscriber_matching_state_topic,
+    observation_subscriber_matching_active,
 )
 from cloudrobo_r2c.translators.translator_factory import DeviceTranslatorFactory
 
 logger = logging.getLogger(__name__)
 
+_STANDALONE_ACTION_ID = -1
 _RESERVED_KEYBOARD_COMMANDS = {"pause_resume", "graceful_stop"}
 _RESERVED_KEYBOARD_KEYS = {" ", "q"}  # must match keyboard_mapper.RESERVED_KEYS
 
@@ -540,9 +541,9 @@ class SyncRobotClient:
         # fallback.  The binder set through set_observation_subscriber_binder
         # replaces both.
         self._self_observation_matching = False
-        self._forwarder_matching_events: List[SubscriberMatching] = []
-        self._forwarder_matching_last_seen: Optional[float] = None
-        self._forwarder_matching_ttl_s = FORWARDER_MATCHING_STATE_TTL_S
+        self._forwarder_subscriber_matching_events: List[SubscriberMatching] = []
+        self._forwarder_subscriber_matching_last_seen: Optional[float] = None
+        self._forwarder_subscriber_matching_ttl_s = FORWARDER_SUBSCRIBER_MATCHING_STATE_TTL_S
         self._matching_lock = threading.Lock()
         self._effective_observation_subscriber_active = False
         self._paused = threading.Event()
@@ -692,7 +693,7 @@ class SyncRobotClient:
     ) -> None:
         """Override how remote observation subscribers are detected.
 
-        By default the client combines two signals: publisher matching on its
+        By default the client combines two signals: subscriber matching on its
         own session's observation topic, and the snapshot a standalone
         forwarder publishes on the local network (preferred while it keeps
         arriving, because the forwarder is the one that can see the remote
@@ -704,20 +705,20 @@ class SyncRobotClient:
         self._observation_subscriber_listener_bound = False
 
     def _on_self_observation_matching(self, matching: bool) -> None:
-        """Publisher matching on this client's own observation topic."""
+        """Subscriber matching of this client's own observation publisher."""
         with self._matching_lock:
             self._self_observation_matching = bool(matching)
         self._recompute_observation_subscriber()
 
-    def _on_forwarder_matching_state(self, payload: bytes) -> None:
+    def _on_forwarder_subscriber_matching_state(self, payload: bytes) -> None:
         """Snapshot of every route a standalone forwarder republishes."""
         events = decode_subscriber_matching_state(payload)
         if events is None:
             logger.debug("Ignored an unreadable forwarder subscriber matching state.")
             return
         with self._matching_lock:
-            self._forwarder_matching_events = events
-            self._forwarder_matching_last_seen = time.monotonic()
+            self._forwarder_subscriber_matching_events = events
+            self._forwarder_subscriber_matching_last_seen = time.monotonic()
         self._recompute_observation_subscriber()
 
     def _recompute_observation_subscriber(self) -> None:
@@ -726,17 +727,17 @@ class SyncRobotClient:
         A fresh forwarder snapshot is authoritative: it lists the routes that
         republish this client's observation topic and whether each has a
         consumer.  Without one (no standalone forwarder, or it went silent
-        past its TTL) the answer is publisher matching on this session, which
+        past its TTL) the answer is subscriber matching on this session, which
         is what the client had before any forwarder reported.
         """
         with self._matching_lock:
-            last_seen = self._forwarder_matching_last_seen
+            last_seen = self._forwarder_subscriber_matching_last_seen
             if (
                 last_seen is not None
-                and time.monotonic() - last_seen <= self._forwarder_matching_ttl_s
+                and time.monotonic() - last_seen <= self._forwarder_subscriber_matching_ttl_s
             ):
-                active = observation_matching_active(
-                    self._forwarder_matching_events,
+                active = observation_subscriber_matching_active(
+                    self._forwarder_subscriber_matching_events,
                     self.session.observation_topic,
                 )
             else:
@@ -748,22 +749,22 @@ class SyncRobotClient:
             # the two edges in the wrong order.
             self._on_observation_subscriber_change(active)
 
-    def _subscribe_forwarder_matching_state(self) -> None:
+    def _subscribe_forwarder_subscriber_matching_state(self) -> None:
         """Listen for a standalone forwarder's reports on the local session."""
         subscribe = getattr(
             getattr(self.session, "transport", None), "subscribe", None
         )
         if subscribe is None:
             return
-        topic = forwarder_matching_state_topic(
+        topic = forwarder_subscriber_matching_state_topic(
             self.session.project_id, self.session.device_id
         )
         try:
-            subscribe(topic, self._on_forwarder_matching_state)
+            subscribe(topic, self._on_forwarder_subscriber_matching_state)
         except Exception as exc:
             logger.warning(
                 "Failed to watch the forwarder's subscriber matching state on %s "
-                "(falling back to this session's publisher matching): %s",
+                "(falling back to this session's subscriber matching): %s",
                 topic,
                 exc,
             )
@@ -781,35 +782,39 @@ class SyncRobotClient:
         )
 
     def _trim_action_queue_on_consumer_gone(self) -> None:
-        """Drop queued action steps beyond the next one when the cloud stops.
+        """Drop control-flow action steps when the cloud stops publishing.
 
         The observation subscriber going away is the observable proxy for
         "nobody publishes actions anymore" (the cloud consumer that publishes
-        actions unsubscribes from observations).  Keep the next pending step
-        so a just-received chunk still executes, and drop the stale backlog
-        behind it so the robot does not keep replaying old motion after the
-        cloud flow ended.  A push that was still waiting for the rate window
-        is cancelled as well: nobody is left to receive it.
+        actions unsubscribes from observations).  Standalone (preemptive)
+        actions (``action_id == -1``) are not part of that control flow and
+        stay queued; every other queued step is stale and dropped so the
+        robot does not keep replaying old motion after the cloud flow ended.
+        A push that was still waiting for the rate window is cancelled as
+        well: nobody is left to receive it.
         """
         if not self._observation_subscriber_active:
             return
         self._observation_subscriber_active = False
         self._pending_subscriber_push.clear()
-        kept = 0
+        kept_steps: List[ScheduledActionStep] = []
+        dropped = 0
         with self._action_state_lock:
-            try:
-                head = self._action_queue.get_nowait()
-            except queue.Empty:
-                head = None
-            dropped = self._action_queue.qsize()
-            self._drain_action_queue()
-            if head is not None:
-                self._push_action_step(head)
-                kept = 1
+            while True:
+                try:
+                    step = self._action_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if getattr(step, "action_id", 0) == _STANDALONE_ACTION_ID:
+                    kept_steps.append(step)
+                else:
+                    dropped += 1
+            for step in kept_steps:
+                self._push_action_step(step)
         logger.info(
             "Observation subscriber gone (cloud stopped publishing actions); "
-            "kept %d pending action step(s), dropped %d queued step(s).",
-            kept,
+            "kept %d standalone action step(s) (id=-1), dropped %d queued step(s).",
+            len(kept_steps),
             dropped,
         )
 
@@ -822,7 +827,7 @@ class SyncRobotClient:
                 binder(self._on_observation_subscriber_change)
             else:
                 subscribe = getattr(
-                    self.session, "subscribe_publisher_matching", None
+                    self.session, "watch_subscriber_matching", None
                 )
                 if subscribe is None:
                     return
@@ -830,7 +835,7 @@ class SyncRobotClient:
                     self.session.observation_topic,
                     self._on_self_observation_matching,
                 )
-                self._subscribe_forwarder_matching_state()
+                self._subscribe_forwarder_subscriber_matching_state()
             self._observation_subscriber_listener_bound = True
         except Exception as exc:
             logger.warning(
@@ -1157,7 +1162,11 @@ class SyncRobotClient:
                 )
         base_timestep = self._resolve_action_base_timestep(actions)
         new_steps = self._build_new_steps(
-            actions, align_start_index, steps_to_enqueue, base_timestep
+            actions,
+            align_start_index,
+            steps_to_enqueue,
+            base_timestep,
+            action_id=action_id,
         )
 
         logger.debug(
@@ -1250,7 +1259,13 @@ class SyncRobotClient:
                         self.max_enqueue_actions_per_chunk,
                     )
             base_timestep = self._resolve_action_base_timestep(actions)
-            new_steps = self._build_new_steps(actions, 0, steps_to_enqueue, base_timestep)
+            new_steps = self._build_new_steps(
+                actions,
+                0,
+                steps_to_enqueue,
+                base_timestep,
+                action_id=_STANDALONE_ACTION_ID,
+            )
             for step in new_steps:
                 self._push_action_step(step)
 
@@ -1423,6 +1438,7 @@ class SyncRobotClient:
         align_start_index: int,
         steps_to_enqueue: int,
         base_timestep: int,
+        action_id: int = 0,
     ) -> List[ScheduledActionStep]:
         """Build a list of ``ScheduledActionStep`` from an incoming chunk.
 
@@ -1435,6 +1451,7 @@ class SyncRobotClient:
             step = ScheduledActionStep(
                 timestep=max(base_timestep + source_index, 0),
                 payload=payload,
+                action_id=action_id,
             )
             new_steps.append(step)
         return new_steps

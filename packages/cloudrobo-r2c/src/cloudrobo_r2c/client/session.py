@@ -90,11 +90,15 @@ class R2CSession:
     def observation_topic(self) -> str:
         return f"{self.project_id}/{self.device_id}/inference/observations"
 
-    def subscribe_publisher_matching(
+    def watch_subscriber_matching(
         self, topic: str, callback: Callable[[bool], None]
     ) -> None:
-        """Watch whether a remote subscriber matches our publisher for ``topic``."""
-        subscribe = getattr(self.transport, "subscribe_publisher_matching", None)
+        """Watch whether a remote subscriber matches our publisher for ``topic``.
+
+        This observes subscribers only; there is no matching of remote
+        publishers.
+        """
+        subscribe = getattr(self.transport, "watch_subscriber_matching", None)
         if subscribe is None:
             return
         subscribe(topic, callback)

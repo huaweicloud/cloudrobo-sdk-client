@@ -7,6 +7,8 @@ from typing import Any, List, Optional
 
 from cloudrobo_r2c.client.session import R2CSession
 from cloudrobo_r2c.cloudroboclient import _observation_subscriber_binder
+from cloudrobo_r2c.common.models import Actions
+from cloudrobo_r2c.core.fusion import ScheduledActionStep
 from cloudrobo_r2c.forwarder import (
     Forwarder,
     RouteSpec,
@@ -14,10 +16,10 @@ from cloudrobo_r2c.forwarder import (
     SubscriberMatchingRelay,
 )
 from cloudrobo_r2c.subscriber_matching import (
-    FORWARDER_MATCHING_STATE_TTL_S,
+    FORWARDER_SUBSCRIBER_MATCHING_STATE_TTL_S,
     decode_subscriber_matching_state,
     encode_subscriber_matching_state,
-    forwarder_matching_state_topic,
+    forwarder_subscriber_matching_state_topic,
 )
 from cloudrobo_r2c.sync_client import SyncRobotClient, _parse_runtime_scalars
 
@@ -37,7 +39,7 @@ class _FakeSession:
     def publish_observations(self, observation: Any) -> None:
         self.published.append(observation)
 
-    def subscribe_publisher_matching(self, topic: str, callback) -> None:
+    def watch_subscriber_matching(self, topic: str, callback) -> None:
         self.matching_callback = callback
         self.matching_topic = topic
         callback(False)
@@ -170,7 +172,7 @@ class _RouteTransport:
     def publish(self, topic: str, payload: bytes) -> None:
         self.published.append((topic, payload))
 
-    def subscribe_publisher_matching(self, topic: str, callback: Any) -> None:
+    def watch_subscriber_matching(self, topic: str, callback: Any) -> None:
         self.matching.append((topic, callback))
 
 
@@ -212,7 +214,7 @@ def test_zenoh_transport_reports_publisher_matching():
     seen: List[bool] = []
     topic = "p/d/inference/observations"
 
-    transport.subscribe_publisher_matching(topic, seen.append)
+    transport.watch_subscriber_matching(topic, seen.append)
 
     assert seen == [False]
     _, publisher = fake_session.publishers[0]
@@ -225,12 +227,12 @@ def test_zenoh_transport_reports_publisher_matching():
     transport.close()
 
 
-def test_session_subscribe_publisher_matching_passes_topic_through():
+def test_session_watch_subscriber_matching_passes_topic_through():
     transport = _RouteTransport()
     session = R2CSession(transport=transport, client_id="main", project_id="p", device_id="d")
 
     seen: List[bool] = []
-    session.subscribe_publisher_matching("p/d/event", seen.append)
+    session.watch_subscriber_matching("p/d/event", seen.append)
 
     assert [topic for topic, _ in transport.matching] == ["p/d/event"]
     transport.matching[0][1](True)
@@ -254,7 +256,7 @@ def test_forwarder_reports_matching_for_a_single_route():
     forwarder._start_route(route)
 
     seen: List[SubscriberMatching] = []
-    forwarder.subscribe_subscriber_matching(seen.append)
+    forwarder.watch_subscriber_matching(seen.append)
 
     assert [topic for topic, _ in main_transport.matching] == []
     assert [topic for topic, _ in fwd_transport.matching] == ["p/d2/inference/observations"]
@@ -338,15 +340,74 @@ def _drain(client: SyncRobotClient) -> List[Any]:
     return drained
 
 
-def test_consumer_gone_keeps_next_step_and_drops_backlog():
+def _step(action_id: int) -> ScheduledActionStep:
+    return ScheduledActionStep(
+        timestep=0,
+        payload={"joint_states": {"position": [0.0]}},
+        action_id=action_id,
+    )
+
+
+def _chunk(chunk_id: int, count: int = 2) -> Actions:
+    return Actions.from_dict(
+        {
+            "timestamp": 0,
+            "id": chunk_id,
+            "chunk_size": count,
+            "joint_states": {
+                "names": ["j1"],
+                "position": [[0.0] for _ in range(count)],
+                "velocity": [],
+                "torque": [],
+            },
+            "end_effector_states": {
+                "names": [],
+                "position": [],
+                "velocity": [],
+                "torque": [],
+            },
+            "end_effector_poses": {},
+            "localization": {"odom_pose": [], "map_pose": []},
+            "extensions": {},
+        }
+    )
+
+
+def test_preemptive_chunk_steps_are_marked_standalone():
     client = _make_client()
-    steps = _queue_steps(client, 3)
+
+    client._enqueue_preemptive_chunk(_chunk(-1))
+
+    steps = _drain(client)
+    assert [getattr(step, "action_id", 0) for step in steps] == [-1, -1]
+
+
+def test_control_flow_chunk_steps_carry_action_id():
+    client = _make_client()
+    client._latest_observation_id = 0
+
+    client._enqueue_action_chunk(_chunk(7))
+
+    steps = _drain(client)
+    assert [getattr(step, "action_id", 0) for step in steps] == [7, 7]
+
+
+def test_consumer_gone_drops_control_flow_steps_and_keeps_standalone_actions():
+    client = _make_client()
+    normal = _queue_steps(client, 2)
+    standalone_a = _step(-1)
+    standalone_b = _step(-1)
+    client._action_queue.put(standalone_a)
+    client._action_queue.put(standalone_b)
+    client._action_queue.put(normal[0])
     client._on_observation_subscriber_change(True)
 
     client._on_observation_subscriber_change(False)
 
-    # The step about to execute survives; only the stale backlog is dropped.
-    assert _drain(client) == steps[:1]
+    # Standalone (preemptive) actions are independent of the observation
+    # control flow, so they stay queued in their original order; every
+    # control-flow step is stale and dropped.
+    assert _drain(client) == [standalone_a, standalone_b]
     # Leaving also cancels the immediate push that was still pending.
     assert not client._pending_subscriber_push.is_set()
     assert not client._awaiting_action.is_set()
@@ -366,7 +427,8 @@ def test_consumer_gone_keeps_awaiting_action_untouched():
     # The response-timeout path keeps re-publishing observations, so a newly
     # started cloud flow still receives them.
     assert client._awaiting_action.is_set()
-    assert client._action_queue.qsize() == 1
+    # Control-flow steps in the queue are dropped.
+    assert client._action_queue.qsize() == 0
 
 
 def test_consumer_gone_without_prior_subscriber_keeps_queue():
@@ -393,18 +455,18 @@ def test_consumer_gone_only_trims_once_per_edge():
     _queue_steps(client, 3)
     client._on_observation_subscriber_change(True)
     client._on_observation_subscriber_change(False)
-    assert client._action_queue.qsize() == 1
+    assert client._action_queue.qsize() == 0
 
     # New actions arrive from a flow that no longer has a subscriber; a
     # repeated "gone" report without a new subscriber must not touch them.
     _queue_steps(client, 2)
     client._on_observation_subscriber_change(False)
-    assert client._action_queue.qsize() == 3
+    assert client._action_queue.qsize() == 2
 
 
 class _InitialStateTransport(_RouteTransport):
-    def subscribe_publisher_matching(self, topic: str, callback: Any) -> None:
-        super().subscribe_publisher_matching(topic, callback)
+    def watch_subscriber_matching(self, topic: str, callback: Any) -> None:
+        super().watch_subscriber_matching(topic, callback)
         callback(False)
 
 
@@ -458,7 +520,7 @@ def _make_mixed_forwarder(transport_cls=_RouteTransport):
 def test_forwarder_watches_every_cross_session_route_by_direction():
     forwarder, main_transport, fwd_transport = _make_mixed_forwarder()
     seen: List[SubscriberMatching] = []
-    forwarder.subscribe_subscriber_matching(seen.append)
+    forwarder.watch_subscriber_matching(seen.append)
 
     # Uplink routes are watched on the cloud session with its resolved topics.
     assert [topic for topic, _ in fwd_transport.matching] == [
@@ -496,7 +558,7 @@ def test_forwarder_watches_unsubscribed_topics_without_special_casing():
     # other: its subscriber change is reported with its own route/direction.
     forwarder, _main_transport, fwd_transport = _make_mixed_forwarder()
     seen: List[SubscriberMatching] = []
-    forwarder.subscribe_subscriber_matching(seen.append)
+    forwarder.watch_subscriber_matching(seen.append)
 
     fwd_transport.matching[0][1](True)
     fwd_transport.matching[0][1](False)
@@ -569,7 +631,7 @@ def test_observation_subscriber_binder_matches_exact_topic_only():
 def test_general_matching_reports_initial_state_with_route_direction():
     forwarder, _main_transport, fwd_transport = _make_mixed_forwarder(_InitialStateTransport)
     seen: List[SubscriberMatching] = []
-    forwarder.subscribe_subscriber_matching(seen.append)
+    forwarder.watch_subscriber_matching(seen.append)
 
     initial = [entry for entry in seen if not entry.matching]
     assert {(e.from_session, e.to_session, e.to_topic) for e in initial} == {
@@ -585,7 +647,7 @@ def test_general_matching_reports_initial_state_with_route_direction():
 def test_general_matching_skips_transport_without_matching_support():
     forwarder, main_transport, fwd_transport = _make_mixed_forwarder(_NoMatchingTransport)
     seen: List[SubscriberMatching] = []
-    forwarder.subscribe_subscriber_matching(seen.append)
+    forwarder.watch_subscriber_matching(seen.append)
 
     # No exception, nothing reported; receive-side subscriptions still wired
     # (three robot-side routes plus one cloud-side route).
@@ -632,7 +694,7 @@ def test_robot_subscribes_to_forwarder_reports_by_default():
     client = _make_robot_client()
     topics = [topic for topic, _ in client.session.transport.subscriptions]
     assert topics == [_RELAY_TOPIC]
-    assert _RELAY_TOPIC == forwarder_matching_state_topic("p", "d")
+    assert _RELAY_TOPIC == forwarder_subscriber_matching_state_topic("p", "d")
 
 
 def test_standalone_forwarder_relay_publishes_route_states_on_change():
@@ -727,9 +789,7 @@ def test_robot_follows_the_forwarder_report_over_its_own_matching():
         _deliver_snapshot(client, main_transport, 1)
         assert not client._effective_observation_subscriber_active
         assert not client._pending_subscriber_push.is_set()
-        assert client._action_queue.qsize() == 1
-        # The surviving step executes.
-        client._action_queue.get_nowait()
+        assert client._action_queue.qsize() == 0
 
         # A cloud subscriber appears on the forwarder's send side: that is
         # the rising edge the robot itself can never see.
@@ -755,12 +815,14 @@ def test_robot_follows_the_forwarder_report_over_its_own_matching():
 def test_stale_forwarder_report_falls_back_to_the_robot_own_matching():
     client = _make_robot_client()
     client._on_self_observation_matching(True)
-    client._on_forwarder_matching_state(encode_subscriber_matching_state([]))
+    client._on_forwarder_subscriber_matching_state(encode_subscriber_matching_state([]))
     assert not client._effective_observation_subscriber_active
 
     # The forwarder went silent (crashed, or stopped reporting).  Its last
     # word expires; the control loop notices on its next tick.
-    client._forwarder_matching_last_seen = time.monotonic() - FORWARDER_MATCHING_STATE_TTL_S - 1.0
+    client._forwarder_subscriber_matching_last_seen = (
+        time.monotonic() - FORWARDER_SUBSCRIBER_MATCHING_STATE_TTL_S - 1.0
+    )
     client._check_and_publish()
     # Own matching says "subscribed", which is a rising edge again: the
     # observation that was waiting for a subscriber goes straight out.
@@ -779,8 +841,8 @@ def test_unreadable_or_foreign_report_is_ignored():
         b'{"version": 1, "events": [null]}',
         b"\xff\xfe",
     ):
-        client._on_forwarder_matching_state(payload)
-        assert client._forwarder_matching_last_seen is None
+        client._on_forwarder_subscriber_matching_state(payload)
+        assert client._forwarder_subscriber_matching_last_seen is None
         assert client._effective_observation_subscriber_active
 
 
