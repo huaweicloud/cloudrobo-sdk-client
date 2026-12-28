@@ -99,7 +99,7 @@ def decode_subscriber_matching_state(payload: bytes) -> Optional[List[Subscriber
     """Parse a snapshot; ``None`` when it is malformed or of another version."""
     try:
         document = json.loads(payload)
-    except (TypeError, ValueError, UnicodeDecodeError):
+    except (TypeError, ValueError):
         return None
     if not isinstance(document, dict):
         return None
