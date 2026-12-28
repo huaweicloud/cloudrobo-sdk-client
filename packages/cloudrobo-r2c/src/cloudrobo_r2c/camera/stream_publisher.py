@@ -123,8 +123,17 @@ def disconnect_reason_name(reason) -> str:
     if DisconnectReason is not None:
         try:
             return str(DisconnectReason.Name(reason))
-        except Exception:
-            pass
+        except Exception as exc:
+            # 未知枚举值/非整型输入时回退到原始值。这里位于 Room 断连事件
+            # 回调链路中，不能因枚举解析失败而中断后续告警上报，因此仍然
+            # 捕获宽异常；但必须记录原因，避免静默抑制异常（G.ERR.07）。
+            logger.debug(
+                "DisconnectReason.Name(%r) failed (%s: %s); falling back to str()",
+                reason,
+                type(exc).__name__,
+                exc,
+                exc_info=True,
+            )
     return str(reason)
 
 

@@ -2,7 +2,68 @@
 
 cloudrobo-r2c 通过 `cloudrobo r2c` 命令组提供以下子命令。
 
-> **注意**：以下命令中的配置文件路径均为相对路径，需在 `packages/cloudrobo-r2c/` 目录下执行；找不到时会回退到已安装包内的 `config/` 目录。
+> **注意**：以下命令中的配置文件路径均为相对路径。源码开发时在 `packages/cloudrobo-r2c/` 目录下执行；通过 pip/PyPI 安装后，当前目录找不到时会自动回退到已安装包内的 `config/` 目录。需要修改预置配置时，用 [`r2c export-config`](#r2c-export-config) 导出可编辑副本，不要直接编辑安装目录。
+
+## r2c export-config
+
+把随包分发的预置 `config/` 目录复制到本地，便于修改。PyPI 安装后无需手动去 `site-packages` 找文件。
+
+```bash
+cloudrobo r2c export-config [--dest DIR] [--force] [--list]
+```
+
+| 选项 | 默认值 | 说明 |
+|------|--------|------|
+| `--dest` | config | 导出目标目录（不存在会自动创建，支持多级路径） |
+| `--force` | 关闭 | 目标目录已存在时覆盖（先删除目标目录再复制） |
+| `--list` | 关闭 | 仅列出包内预置配置文件与来源路径，不复制任何文件 |
+
+**示例**：
+
+```bash
+# 1) 列出包内预置配置（不落盘）
+cloudrobo r2c export-config --list
+
+# 2) 导出到 ./config（默认）
+cloudrobo r2c export-config
+
+# 3) 导出到自定义目录
+cloudrobo r2c export-config --dest ~/my-robot/config
+
+# 4) 目标已存在、需要覆盖已修改的配置时，显式加 --force
+cloudrobo r2c export-config --force
+```
+
+成功后会打印来源路径、目标绝对路径与文件数，例如：
+
+```text
+已导出 56 个文件: /usr/lib/python3.10/site-packages/cloudrobo_r2c/config -> /home/user/work/config
+提示: 修改该目录下的配置即可生效（当前工作目录优先于包内配置）。
+```
+
+**行为说明**：
+
+- **整目录复制**：保留 `genisom/l1/`、`simulation/`、`cloud/`、`dummy/`、`test_dummy/`、`images/` 等子目录与文件内容，配置中的相对引用（如 `../images/wrist_sample.png`）导出后依然有效；请不要只拷单个 yaml。
+- **默认不覆盖**：目标已存在时报错退出（提示加 `--force`），避免冲掉已修改的配置；`--force` 会先删除目标目录再复制。目标是一个已存在的文件时会被直接拒绝。
+- **导出副本优先生效**：`r2c client` 解析配置路径时“当前工作目录优先于包内配置”，修改 `./config/...` 即生效；删除导出目录即回退到包内预置配置。
+- **升级不会自动更新副本**：升级 `hw-cloudrobo-r2c` 后包内预置配置可能新增/变更，已导出的副本保持不变。需要对比时导出到新目录再 diff：
+
+  ```bash
+  cloudrobo r2c export-config --dest config-new
+  diff -r config config-new
+  ```
+
+- **不要直接编辑安装目录**（`site-packages/cloudrobo_r2c/config/`）：升级/卸载会丢失改动，多虚拟环境相互干扰，还可能没有写权限。
+
+**不导出也可以**（只读场景）：直接引用包内预置配置，任意工作目录均可。
+
+```bash
+cloudrobo r2c client --robot-config config/robot_dummy_config.yaml
+```
+
+配置路径解析顺序：绝对路径 → 当前工作目录 → 已安装包内 `config/`（依次尝试：原路径、去掉开头 `config/` 的路径、文件名兜底）。
+
+> **版本说明**：已发布的 `hw-cloudrobo-r2c` ≤ 0.3.0 在解析**带 `config/` 前缀的子目录配置**（如 `config/simulation/robot_ur5e_simulation_config.yaml`）时会报找不到文件，`config/test_dummy/robot_dummy_config.yaml` 还会静默命中根目录同名文件。该缺陷已在仓库修复，需升级到包含修复的版本；临时绕行方式：根目录配置去掉前缀（`--robot-config robot_dummy_config.yaml`），子目录配置使用绝对路径或先 `export-config` 导出。
 
 ## r2c client
 

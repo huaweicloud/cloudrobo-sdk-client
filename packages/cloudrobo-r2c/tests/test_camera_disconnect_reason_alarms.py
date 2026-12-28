@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 from cloudrobo_r2c.camera import camera_manager as camera_manager_module
 from cloudrobo_r2c.camera import stream_publisher as stream_publisher_module
@@ -142,6 +144,67 @@ def test_unknown_disconnect_reason_uses_wss_fallback(monkeypatch):
         if kind == "alarm"
     ]
     assert alarm_types == ["WSS_CONNECT_FAILED"]
+
+
+def test_disconnect_reason_name_uses_enum_lookup(monkeypatch):
+    monkeypatch.setattr(
+        stream_publisher_module,
+        "DisconnectReason",
+        FakeDisconnectReason,
+    )
+
+    assert (
+        stream_publisher_module.disconnect_reason_name(
+            FakeDisconnectReason.PARTICIPANT_REMOVED
+        )
+        == "PARTICIPANT_REMOVED"
+    )
+    assert stream_publisher_module.disconnect_reason_name(None) == "UNKNOWN_REASON"
+    assert (
+        stream_publisher_module.disconnect_reason_name("DisconnectReason.Media_Failure")
+        == "MEDIA_FAILURE"
+    )
+
+
+@pytest.mark.parametrize("error", [ValueError("unknown enum value"), KeyError(999)])
+def test_disconnect_reason_name_logs_instead_of_swallowing(monkeypatch, caplog, error):
+    """枚举解析失败时必须回退到原始值并记录日志，不能静默 pass（G.ERR.07）。"""
+
+    class RaisingDisconnectReason:
+        @classmethod
+        def Name(cls, value):
+            raise error
+
+    monkeypatch.setattr(
+        stream_publisher_module,
+        "DisconnectReason",
+        RaisingDisconnectReason,
+    )
+
+    with caplog.at_level(
+        logging.DEBUG, logger=stream_publisher_module.logger.name
+    ):
+        assert stream_publisher_module.disconnect_reason_name(999) == "999"
+
+    records = [
+        record
+        for record in caplog.records
+        if record.name == stream_publisher_module.logger.name
+    ]
+    assert records, "枚举解析失败必须记录日志，不能静默忽略异常"
+    assert any("DisconnectReason.Name" in record.getMessage() for record in records)
+    assert any(record.exc_info for record in records)
+
+
+def test_unknown_enum_value_falls_back_to_raw_value(monkeypatch):
+    monkeypatch.setattr(
+        stream_publisher_module,
+        "DisconnectReason",
+        FakeDisconnectReason,
+    )
+
+    # FakeDisconnectReason.Name 对未登记的枚举值抛 KeyError。
+    assert stream_publisher_module.disconnect_reason_name(999) == "999"
 
 
 def test_explicit_bitrate_reason_still_reports_bitrate_exceeded(monkeypatch):

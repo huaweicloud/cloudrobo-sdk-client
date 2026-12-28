@@ -2,7 +2,16 @@
 
 from __future__ import annotations
 
+import shutil
+from collections.abc import Iterator
+from contextlib import contextmanager
+from importlib.resources import as_file, files
+from pathlib import Path
+
 import click
+
+# Directory inside the package that holds the shipped example configs.
+_PACKAGE_CONFIG_DIRNAME = "config"
 
 
 @click.group()
@@ -29,3 +38,59 @@ def client(argv: tuple[str, ...]) -> None:
     from .cloudroboclient import main as client_main
 
     client_main(list(argv))
+
+
+@contextmanager
+def _package_config_dir() -> Iterator[Path]:
+    """Yield a real filesystem path to the ``config`` dir shipped in the package.
+
+    ``importlib.resources.as_file`` keeps this working even when the package is
+    imported from a zip, where ``__file__`` based paths are not usable.
+    """
+    with as_file(files("cloudrobo_r2c") / _PACKAGE_CONFIG_DIRNAME) as path:
+        yield Path(path)
+
+
+@r2c.command("export-config")
+@click.option(
+    "--dest",
+    default="config",
+    show_default=True,
+    type=click.Path(file_okay=False, dir_okay=True, path_type=Path),
+    help="导出目标目录。",
+)
+@click.option("--force", is_flag=True, help="目标目录已存在时覆盖。")
+@click.option("--list", "list_only", is_flag=True, help="仅列出包内预置配置文件，不复制。")
+def export_config(dest: Path, force: bool, list_only: bool) -> None:
+    """把随包分发的预置 config 目录复制到本地，便于修改。
+
+    整目录复制（保留子目录与相对引用）。目标已存在时默认报错，加 --force 才覆盖。
+
+    Example: cloudrobo r2c export-config --dest config
+    """
+    with _package_config_dir() as src:
+        if not src.is_dir():
+            raise click.ClickException(f"包内未找到 config 目录: {src}")
+
+        entries = sorted(p for p in src.rglob("*") if p.is_file())
+
+        if list_only:
+            for entry in entries:
+                click.echo(entry.relative_to(src).as_posix())
+            click.echo(f"共 {len(entries)} 个文件，来源: {src}")
+            return
+
+        if dest.exists():
+            if not dest.is_dir():
+                raise click.ClickException(f"目标已存在且不是目录: {dest}")
+            if not force:
+                raise click.ClickException(f"目标目录已存在: {dest}（如需覆盖请加 --force）")
+            shutil.rmtree(dest)
+
+        try:
+            shutil.copytree(src, dest)
+        except OSError as exc:
+            raise click.ClickException(f"导出失败: {exc}") from exc
+
+        click.echo(f"已导出 {len(entries)} 个文件: {src} -> {dest.resolve()}")
+        click.echo("提示: 修改该目录下的配置即可生效（当前工作目录优先于包内配置）。")

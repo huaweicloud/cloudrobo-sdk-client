@@ -48,6 +48,15 @@ cloudrobo r2c client --bundle config/<cert-config.zip> \
   --forwarder-config config/forwarder_config.yaml
 ```
 
+通过 pip/PyPI 安装时，预置 `config/` 随包分发。需要修改配置时导出可编辑副本（不要直接编辑 `site-packages`）：
+
+```bash
+cloudrobo r2c export-config            # 导出到 ./config（已存在则报错，加 --force 覆盖）
+cloudrobo r2c export-config --list     # 仅列出包内预置配置文件，不复制
+```
+
+只读场景无需导出，可直接引用包内预置配置（任意工作目录均可）。详见 [命令参考](docs/commands.md#r2c-export-config)。
+
 最小 Python 示例：
 
 ```python

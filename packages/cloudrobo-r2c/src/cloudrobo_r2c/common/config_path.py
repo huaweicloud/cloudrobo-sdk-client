@@ -7,13 +7,18 @@ reference shipped example configs without knowing the install location.
 Callers should pass the same ``config/...`` relative paths they always have;
 :func:`resolve_config_path` locates them either from the current working
 directory (source-checkout style) or from the installed package data.
+
+Because the shipped directory is itself named ``config``, a path such as
+``config/simulation/robot_ur5e_simulation_config.yaml`` must be looked up
+inside the package as ``<package>/config/simulation/...`` (the leading
+``config/`` is stripped) instead of ``<package>/config/config/simulation/...``.
 """
 
 from __future__ import annotations
 
 import os
 
-__all__ = ["resolve_config_path"]
+__all__ = ["package_config_dir", "resolve_config_path"]
 
 # Directory inside the package that holds the shipped example configs.
 _PACKAGE_CONFIG_DIRNAME = "config"
@@ -27,6 +32,18 @@ def package_config_dir() -> str:
     return os.path.join(_PACKAGE_DIR, _PACKAGE_CONFIG_DIRNAME)
 
 
+def _strip_config_prefix(path: str) -> str:
+    """Return *path* without a leading ``config/`` (or ``./config/``) component.
+
+    Returns an empty string when *path* does not start with ``config`` or has
+    nothing left after stripping, so callers can skip the candidate.
+    """
+    parts = [p for p in path.replace("\\", "/").split("/") if p not in ("", ".")]
+    if not parts or parts[0] != _PACKAGE_CONFIG_DIRNAME or len(parts) == 1:
+        return ""
+    return "/".join(parts[1:])
+
+
 def resolve_config_path(path: str) -> str:
     """Resolve a ``config/...`` path to an existing file.
 
@@ -34,9 +51,13 @@ def resolve_config_path(path: str) -> str:
       1. If ``path`` is absolute and the file exists, return it.
       2. If the file exists relative to the current working directory, return it
          (supports running from a source checkout).
-      3. Otherwise, look it up inside the installed package's ``config`` dir.
-      4. If none of the above exists, return the package-data candidate so the
-         caller can still raise a meaningful error.
+      3. Otherwise look it up inside the installed package's ``config`` dir,
+         trying in order: the path as given, the path with a leading
+         ``config/`` stripped (so ``config/<subdir>/<file>`` maps to
+         ``<package>/config/<subdir>/<file>``), and finally the bare file name
+         (legacy fallback for callers that pass their own directory layout).
+      4. If none of the above exists, return the most plausible package-data
+         candidate so the caller can still raise a meaningful error.
     """
     if not path:
         return path
@@ -50,13 +71,20 @@ def resolve_config_path(path: str) -> str:
         return cwd_candidate
 
     # Fall back to the config shipped inside the installed package.
-    package_candidate = os.path.abspath(os.path.join(package_config_dir(), path))
+    base = package_config_dir()
+    stripped = _strip_config_prefix(path)
+    candidates = [os.path.join(base, path)]
+    if stripped:
+        candidates.append(os.path.join(base, stripped))
+    basename_candidate = os.path.join(base, os.path.basename(path.replace("\\", "/")))
+    if basename_candidate not in candidates:
+        candidates.append(basename_candidate)
 
-    # If a plain filename is given (e.g. "client_config.yaml"), it may also
-    # live directly under the package config dir rather than under config/...
-    if not os.path.isfile(package_candidate):
-        direct = os.path.abspath(os.path.join(package_config_dir(), os.path.basename(path)))
-        if os.path.isfile(direct):
-            return direct
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            return os.path.abspath(candidate)
 
-    return package_candidate
+    # Nothing exists: prefer the prefix-stripped candidate in the error message
+    # because that is the path the user most likely meant.
+    preferred = candidates[1] if stripped else candidates[0]
+    return os.path.abspath(preferred)
