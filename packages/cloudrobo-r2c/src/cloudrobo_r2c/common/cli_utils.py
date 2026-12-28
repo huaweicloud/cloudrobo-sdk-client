@@ -6,6 +6,8 @@ import argparse
 import getpass
 import logging
 import os
+import sys
+import threading
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
@@ -15,6 +17,41 @@ from cloudrobo_r2c.client import R2CClient
 from cloudrobo_r2c.common.config import ClientConfig, ENDPOINT_ROLE
 
 logger = logging.getLogger(__name__)
+
+
+def prompt_secret(prompt: str) -> str:
+    """Read a secret from the terminal without echoing it.
+
+    ``getpass`` reads the value key by key with ``msvcrt.getwch`` on Windows.
+    That call does not return while Ctrl+C is pressed, so the interrupt stays
+    pending until the next key press: the user cannot cancel the prompt and
+    the client keeps waiting for a password.  Reading in a helper thread lets
+    the main thread wait on an event instead, and event waits are interrupted
+    by Ctrl+C on Windows.  Other platforms keep the synchronous call so that
+    the terminal state is restored by ``getpass`` itself.
+    """
+    if sys.platform != "win32" or not sys.stdin.isatty():
+        return getpass.getpass(prompt)
+
+    outcome: list[tuple[bool, Any]] = []
+    done = threading.Event()
+
+    def read() -> None:
+        try:
+            outcome.append((True, getpass.getpass(prompt)))
+        except Exception as exc:  # re-raised in the caller thread
+            outcome.append((False, exc))
+        finally:
+            done.set()
+
+    threading.Thread(target=read, daemon=True, name="secret-prompt").start()
+    # A bounded wait keeps the main thread interruptible by Ctrl+C.
+    while not done.wait(0.2):
+        pass
+    ok, value = outcome[0]
+    if not ok:
+        raise value
+    return value
 
 
 def parse_endpoints(raw: Optional[str]) -> list[str]:
@@ -54,7 +91,7 @@ def resolve_password(
         return value
 
     if should_prompt:
-        return getpass.getpass("Encrypted private key password: ")
+        return prompt_secret("Encrypted private key password: ")
 
     return None
 
@@ -66,7 +103,7 @@ def resolve_api_key(*, should_prompt: bool) -> Optional[str]:
     YAML, or log. Returns ``None`` when no prompt is requested.
     """
     if should_prompt:
-        return getpass.getpass("api_key: ")
+        return prompt_secret("api_key: ")
     return None
 
 
