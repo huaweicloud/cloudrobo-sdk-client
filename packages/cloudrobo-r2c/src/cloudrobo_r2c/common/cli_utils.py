@@ -91,7 +91,7 @@ def resolve_password(
         return value
 
     if should_prompt:
-        return prompt_secret("Encrypted private key password: ")
+        return prompt_secret("Encrypted private key password" + ": ")
 
     return None
 
