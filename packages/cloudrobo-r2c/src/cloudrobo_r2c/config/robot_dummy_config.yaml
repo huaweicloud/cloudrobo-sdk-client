@@ -19,6 +19,8 @@ runtime:
   enable_action_chunk_alignment: false
   # 启动时跳过的 observation 数量（让动作队列预先填满后再开始执行）
   skip_initial_observations: 1
+  # 检测到新观测订阅且动作队列为空时立即补发观测，同时遵守云端观测最大频率 (Hz)。0 表示不限制
+  observation_max_publish_hz: 5.0
 
   # ── 异步请求融合配置 ─────────────────────────────────────────────
   async_request:

@@ -26,7 +26,11 @@ from cloudrobo_r2c.common.diagnostics import (
 )
 from cloudrobo_r2c.common.exceptions import AuthenticationError, R2CConnectionError
 from cloudrobo_r2c.common.utils.logging_sanitizer import fmt_size
-from cloudrobo_r2c.transport.base import ITransport, TransportCallback
+from cloudrobo_r2c.transport.base import (
+    ITransport,
+    TransportCallback,
+    TransportSubscriberMatchingCallback,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +127,7 @@ class ZenohTransport(ITransport):
     def __init__(self) -> None:
         self._session: Optional[zenoh.Session] = None
         self._publishers: Dict[str, zenoh.Publisher] = {}
+        self._matching_listeners: List[Any] = []
         self._subscribers: List[zenoh.Subscriber] = []
         self._default_publisher_options: Dict[str, Any] = {}
         self._publisher_options_by_message: Dict[str, Dict[str, Any]] = {}
@@ -765,6 +770,7 @@ class ZenohTransport(ITransport):
         self._reset_connection_diagnostics(config, endpoints_safe)
         self._declared_keyexprs.clear()
         self._publishers.clear()
+        self._matching_listeners.clear()
         self._subscribers.clear()
         self._subscriber_workers.clear()
         self._default_publisher_options = {}
@@ -827,44 +833,7 @@ class ZenohTransport(ITransport):
             if not self._session:
                 raise RuntimeError("Zenoh session is not connected")
 
-            if topic not in self._publishers:
-                try:
-                    declare_start = time.perf_counter()
-                    publisher_options = self._resolve_publisher_options_for_topic(topic)
-                    topic_ref = self._resolve_keyexpr_or_topic(topic)
-
-                    if publisher_options:
-                        try:
-                            pub = self._session.declare_publisher(
-                                topic_ref,
-                                **publisher_options,
-                            )
-                        except TypeError:
-                            logger.warning(
-                                "Current zenoh-python does not support declare_publisher "
-                                "kwargs; fallback to default publisher options."
-                            )
-                            pub = self._session.declare_publisher(topic_ref)
-                    else:
-                        pub = self._session.declare_publisher(topic_ref)
-
-                    self._publishers[topic] = pub
-                    logger.debug(
-                        "Declared publisher for topic %s in %.2f ms",
-                        topic,
-                        (time.perf_counter() - declare_start) * 1000.0,
-                    )
-                except Exception as e:
-                    self._handle_runtime_transport_error(
-                        operation="declare_publisher",
-                        error=e,
-                        topic=topic,
-                    )
-                    raise RuntimeError(
-                        f"Failed to create publisher for topic {topic}: {e}"
-                    ) from e
-
-            publisher = self._publishers[topic]
+            publisher = self._ensure_publisher_locked(topic)
 
         try:
             publisher.put(payload)
@@ -881,6 +850,110 @@ class ZenohTransport(ITransport):
                 topic=topic,
             )
             raise RuntimeError(f"Failed to send message to {topic}: {e}") from e
+
+    def _ensure_publisher_locked(self, topic: str) -> Any:
+        """Declare and cache the publisher for ``topic`` (caller holds state lock)."""
+        if topic in self._publishers:
+            return self._publishers[topic]
+
+        try:
+            declare_start = time.perf_counter()
+            publisher_options = self._resolve_publisher_options_for_topic(topic)
+            topic_ref = self._resolve_keyexpr_or_topic(topic)
+
+            if publisher_options:
+                try:
+                    pub = self._session.declare_publisher(
+                        topic_ref,
+                        **publisher_options,
+                    )
+                except TypeError:
+                    logger.warning(
+                        "Current zenoh-python does not support declare_publisher "
+                        "kwargs; fallback to default publisher options."
+                    )
+                    pub = self._session.declare_publisher(topic_ref)
+            else:
+                pub = self._session.declare_publisher(topic_ref)
+
+            self._publishers[topic] = pub
+            logger.debug(
+                "Declared publisher for topic %s in %.2f ms",
+                topic,
+                (time.perf_counter() - declare_start) * 1000.0,
+            )
+            return pub
+        except Exception as e:
+            self._handle_runtime_transport_error(
+                operation="declare_publisher",
+                error=e,
+                topic=topic,
+            )
+            raise RuntimeError(
+                f"Failed to create publisher for topic {topic}: {e}"
+            ) from e
+
+    def watch_subscriber_matching(
+        self, topic: str, callback: TransportSubscriberMatchingCallback
+    ) -> None:
+        """Watch whether a remote subscriber currently matches our publisher for ``topic``.
+
+        Uses Zenoh's publisher matching listener, which reports when any remote
+        subscriber starts or stops matching the key expression. The callback is
+        invoked once with the current state and again on every change.  This
+        observes subscribers only, not remote publishers.
+        """
+        initial_matching: Optional[bool] = None
+        with self._state_lock:
+            if not self._session:
+                raise RuntimeError("Zenoh session is not connected")
+
+            publisher = self._ensure_publisher_locked(topic)
+            declare_listener = getattr(publisher, "declare_matching_listener", None)
+            if declare_listener is None:
+                logger.warning(
+                    "Zenoh publisher for topic %s does not support matching listeners; "
+                    "new-subscriber notification is disabled.",
+                    topic,
+                )
+                return
+
+            def _on_matching(status: Any) -> None:
+                try:
+                    self._invoke_matching_callback(
+                        callback, bool(getattr(status, "matching", status)), topic
+                    )
+                except Exception as e:
+                    logger.warning(
+                        "Subscriber matching callback for topic %s failed: %s",
+                        topic,
+                        e,
+                    )
+
+            listener = declare_listener(_on_matching)
+            self._matching_listeners.append(listener)
+
+            matching_status = getattr(publisher, "matching_status", None)
+            if matching_status is not None:
+                initial_matching = bool(
+                    getattr(matching_status, "matching", matching_status)
+                )
+
+        if initial_matching is not None:
+            self._invoke_matching_callback(callback, initial_matching, topic)
+
+    @staticmethod
+    def _invoke_matching_callback(
+        callback: TransportSubscriberMatchingCallback, matching: bool, topic: str
+    ) -> None:
+        try:
+            callback(matching)
+        except Exception as e:
+            logger.warning(
+                "Publisher matching callback for topic %s failed: %s",
+                topic,
+                e,
+            )
 
     def subscribe(self, topic: str, callback: TransportCallback) -> None:
         """Subscribe to topic and distribute messages via callback."""
@@ -925,11 +998,13 @@ class ZenohTransport(ITransport):
             workers = list(self._subscriber_workers)
             subscribers = list(self._subscribers)
             publishers = list(self._publishers.values())
+            matching_listeners = list(self._matching_listeners)
             session = self._session
 
             self._subscriber_workers = []
             self._subscribers = []
             self._publishers = {}
+            self._matching_listeners = []
             self._session = None
             self._default_publisher_options = {}
             self._publisher_options_by_message = {}
@@ -945,6 +1020,15 @@ class ZenohTransport(ITransport):
 
         for worker in workers:
             worker.stop_event.set()
+
+        for listener in matching_listeners:
+            try:
+                listener.undeclare()
+            except Exception as e:
+                logger.warning(
+                    "Failed to undeclare subscriber matching listener during close: %s",
+                    e,
+                )
 
         for pub in publishers:
             try:
