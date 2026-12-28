@@ -778,6 +778,11 @@ class SyncRobotClient:
             return
         self._observation_subscriber_active = True
         self._pending_subscriber_push.set()
+        # A fresh subscriber starts a fresh request/response cycle: the timeout
+        # backoff accumulated while nobody was listening must not delay the
+        # retry of the observation published for it (it could be as long as
+        # action_response_timeout_s, e.g. 30s after a few idle timeouts).
+        self._reset_timeout_backoff(reason="Observation subscriber appeared")
         logger.debug(
             "Observation subscriber appeared; immediate publish pending"
             " (queue depth=%d).",
@@ -1831,18 +1836,19 @@ class SyncRobotClient:
                 max_t,
             )
 
-    def _reset_timeout_backoff(self) -> None:
-        """Reset the consecutive timeout counter (called when actions arrive).
+    def _reset_timeout_backoff(self, reason: str = "Action arrived") -> None:
+        """Reset the consecutive timeout counter.
 
-        Called from the subscriber-callback thread.  The lock is needed
-        because the control-loop thread may concurrently increment
-        ``_consecutive_timeouts`` in ``_bump_timeout``.
+        Called when actions arrive (from the action-callback thread) and when
+        an observation subscriber appears (from the matching-callback thread).
+        The lock is needed because the control-loop thread may concurrently
+        increment ``_consecutive_timeouts`` in ``_bump_timeout``.
         """
         with self._action_state_lock:
             if self._consecutive_timeouts > 0:
                 logger.debug(
-                    "Action arrived; resetting timeout backoff from %d "
-                    "consecutive timeouts.",
+                    "%s; resetting timeout backoff from %d consecutive timeouts.",
+                    reason,
                     self._consecutive_timeouts,
                 )
             self._consecutive_timeouts = 0

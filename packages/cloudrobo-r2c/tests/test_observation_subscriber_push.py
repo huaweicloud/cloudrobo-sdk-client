@@ -97,6 +97,26 @@ def test_new_subscriber_empty_queue_publishes_immediately():
     assert not client._pending_subscriber_push.is_set()
 
 
+def test_new_subscriber_resets_timeout_backoff():
+    """A subscriber appearing after idle timeouts starts a fresh cycle.
+
+    Without the reset the observation pushed for it would inherit the
+    accumulated backoff (up to action_response_timeout_s, e.g. 30s): if the
+    cloud does not answer that first frame the client stays silent for the
+    whole backoff, which looks like "observations no longer trigger
+    inference".
+    """
+    client = _make_client()
+    client.action_response_timeout_s = 30.0
+    client._consecutive_timeouts = 4  # 3s -> 6s -> 12s -> 24s -> 30s (capped)
+    assert client._effective_timeout == 30.0
+
+    client._on_observation_subscriber_change(True)
+
+    assert client._effective_timeout == client.action_response_timeout_initial_s
+    assert client._pending_subscriber_push.is_set()
+
+
 def test_new_subscriber_push_respects_max_hz():
     client = _make_client(max_hz=5.0)
     session = client.session
