@@ -117,6 +117,21 @@ def test_abi_mismatch_rejected(tmp_path: Path):
     assert exc.value.code == E_ABI_MISMATCH
 
 
+def test_abi_os_distro_compatibility(tmp_path: Path):
+    pkg = build_sample_package(tmp_path)
+    manifest_path = pkg / "manifest.json"
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    data["abi"]["os"] = "ubuntu-20.04"
+    manifest_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    manifest = load_manifest(pkg)
+    verify_abi(manifest, target_os="Linux")
+
+    with pytest.raises(ModelEdgeError) as exc:
+        verify_abi(manifest, target_os="Darwin")
+    assert exc.value.code == E_ABI_MISMATCH
+
+
 def test_checksums_v2_detects_tampering_and_ignores_runtime_and_table_size_drift(tmp_path: Path):
     pkg = build_sample_package(tmp_path)
     cs_path = pkg / "CHECKSUMS.json"

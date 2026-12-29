@@ -24,8 +24,8 @@ import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Tuple
+from pathlib import Path, PurePosixPath
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 import requests
@@ -273,18 +273,55 @@ def _extract_obs_endpoint_from_presigned_url(url: Optional[str]) -> Optional[str
 
 def _safe_extract_tar(archive_path: Path, dest_dir: Path) -> None:
     dest_resolved = dest_dir.resolve()
+    safe_members: List[tarfile.TarInfo] = []
     with tarfile.open(archive_path, "r:*") as tf:
         for member in tf.getmembers():
-            member_path = (dest_dir / member.name).resolve()
             if (
-                not str(member_path).startswith(str(dest_resolved) + os.sep)
-                and member_path != dest_resolved
+                member.issym()
+                or member.islnk()
+                or member.ischr()
+                or member.isblk()
+                or member.isfifo()
+                or not (member.isreg() or member.isdir())
+            ):
+                raise ModelEdgeError(
+                    E_DOWNLOAD_FAILED,
+                    "Unsafe member type detected in archive: {0}".format(member.name),
+                )
+
+            member_name = member.name
+            member_name_posix = member_name.replace("\\", "/")
+            member_posix_path = PurePosixPath(member_name_posix)
+            if (
+                not member_name
+                or "\x00" in member_name
+                or member_name_posix.startswith("/")
+                or os.path.isabs(member_name)
+                or member_posix_path.is_absolute()
+                or ".." in member_posix_path.parts
+                or ".." in Path(member_name).parts
             ):
                 raise ModelEdgeError(
                     E_DOWNLOAD_FAILED,
                     "Unsafe path detected in archive: {0}".format(member.name),
                 )
-        tf.extractall(dest_dir)
+
+            member_path = (dest_resolved / member_name_posix).resolve()
+            try:
+                in_dest = (
+                    os.path.commonpath([str(dest_resolved), str(member_path)])
+                    == str(dest_resolved)
+                )
+            except ValueError:
+                in_dest = False
+            if not in_dest:
+                raise ModelEdgeError(
+                    E_DOWNLOAD_FAILED,
+                    "Unsafe path detected in archive: {0}".format(member.name),
+                )
+            safe_members.append(member)
+
+        tf.extractall(dest_dir, members=safe_members)
 
 
 def _safe_extract_zip(archive_path: Path, dest_dir: Path) -> None:
