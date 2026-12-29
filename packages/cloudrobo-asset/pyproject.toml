@@ -7,7 +7,7 @@ name = "hw-cloudrobo-asset"
 version = "0.1.0"
 description = "CloudRobo Asset Management SDK and CLI"
 requires-python = ">=3.8"
-authors = [{name = "Huawei Cloud CloudRobo Team", email = "hwcloudrobo@huawei.com"}]
+authors = [{name = "Huawei Cloud CloudRobo Team"}]
 license = {text = "Apache-2.0"}
 classifiers = [
     "Development Status :: 3 - Alpha",

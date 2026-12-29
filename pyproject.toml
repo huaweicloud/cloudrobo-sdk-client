@@ -8,10 +8,10 @@ version = "0.2.1"
 description = "CloudRobo Client - All Packages Bundle"
 requires-python = ">=3.10"
 authors = [
-    {name = "Huawei Cloud CloudRobo Team", email = "hwcloudrobo@huawei.com"},
+    {name = "Huawei Cloud CloudRobo Team"},
 ]
 maintainers = [
-    {name = "Huawei Cloud CloudRobo Team", email = "hwcloudrobo@huawei.com"},
+    {name = "Huawei Cloud CloudRobo Team"},
 ]
 license = {text = "Apache-2.0"}
 readme = "README.md"

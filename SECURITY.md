@@ -6,7 +6,7 @@ We take the security of CloudRobo Client seriously. If you discover a security v
 
 ### How to Report
 
-Please send your report to **hwcloudrobo@huawei.com** with the following information:
+Please [report it privately on GitHub](https://github.com/huaweicloud/cloudrobo-sdk-client/security/advisories/new) with the following information:
 
 - Description of the vulnerability
 - Steps to reproduce the issue

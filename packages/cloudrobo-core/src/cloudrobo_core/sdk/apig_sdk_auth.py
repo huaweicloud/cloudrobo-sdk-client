@@ -52,9 +52,7 @@ class ApigSdkSigner:
         signature = self._calc_signature(string_to_sign)
 
         logger.debug("APIG sign: method=%s url=%s", method, url)
-        logger.debug("APIG canonical_request:\n%s", canonical_request)
         logger.debug("APIG string_to_sign:\n%s", string_to_sign)
-        logger.debug("APIG signature: %s", signature)
 
         signed_header_names = self._signed_headers(headers)
         headers[HAuthorization] = (
