@@ -349,6 +349,27 @@ class TestSummaryHelpers:
         assert Summary._sanitize_csv_value("-1.5") == "-1.5"
         assert Summary._sanitize_csv_value("normal") == "normal"
 
+    def test_signed_numbers_survive_csv_escaping(self, make_summary):
+        summary = make_summary()
+        summary.init(name="loss", x="steps", ys=["loss"])
+        values = [-0.5, -5, -1e-05, -12350.0, -1.5e20, float("-inf"), "-3e-07", "+1.5"]
+        for value in values:
+            summary.loss.add(values=[value])
+
+        summary.refresh("loss")
+        rows = summary.read_parquet_rows("loss")
+        assert [row[1] for row in rows] == [float(v) for v in values]
+
+    def test_formula_cells_are_escaped(self, make_summary, tmp_path):
+        summary = make_summary()
+        summary.init(name="loss", x="steps", ys=["loss"])
+        # The step is not validated by add(), and a comma in it starts a new cell.
+        summary.loss.add(step="1,=1+1", values=[0.5])
+        summary.loss.add(step="=1+1", values=[0.5])
+
+        lines = (tmp_path / "loss.csv").read_text(encoding="utf-8").splitlines()
+        assert lines == ["1,'=1+1,0.5", "'=1+1,0.5"]
+
     def test_close_all_writers_closes_cached_handles(self, make_summary):
         summary = make_summary()
         summary.init(name="loss", x="steps", ys=["loss"])
