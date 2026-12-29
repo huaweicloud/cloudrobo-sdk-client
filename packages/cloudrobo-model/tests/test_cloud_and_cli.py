@@ -17,6 +17,8 @@ from cloudrobo_model.cloud.downloader import (
     ISSUE_CACHE_FILENAME,
     DownloadResult,
     ModelPackageDownloader,
+    _safe_extract_archive,
+    _safe_extract_tar,
     download_presigned_file,
     parse_presigned_url_expires,
 )
@@ -1083,3 +1085,160 @@ def test_obs_endpoint_inferred_from_presigned_url_without_proxy(monkeypatch):
         ),
     )
     assert captured["endpoint"] == "https://obs.cn-north-7.cloud.example.org"
+
+
+def _add_tar_bytes(tf: tarfile.TarFile, name: str, data: bytes) -> None:
+    info = tarfile.TarInfo(name=name)
+    info.size = len(data)
+    tf.addfile(info, io.BytesIO(data))
+
+
+def _add_tar_dir(tf: tarfile.TarFile, name: str) -> None:
+    info = tarfile.TarInfo(name=name)
+    info.type = tarfile.DIRTYPE
+    tf.addfile(info)
+
+
+def test_safe_extract_tar_extracts_valid_files_and_nested_dirs(tmp_path: Path):
+    tar_path = tmp_path / "valid.tar"
+    with tarfile.open(tar_path, "w") as tf:
+        _add_tar_dir(tf, ".")
+        _add_tar_dir(tf, "nested")
+        _add_tar_dir(tf, "nested/sub")
+        _add_tar_bytes(tf, "nested/sub/hello.txt", b"hello")
+        _add_tar_bytes(tf, "./manifest.json", b'{"ok": true}')
+
+    dest_tar = tmp_path / "dest_tar"
+    dest_tar.mkdir()
+    _safe_extract_tar(tar_path, dest_tar)
+    assert (dest_tar / "nested" / "sub").is_dir()
+    assert (dest_tar / "nested" / "sub" / "hello.txt").read_bytes() == b"hello"
+    assert (dest_tar / "manifest.json").read_bytes() == b'{"ok": true}'
+
+    targz_path = tmp_path / "valid.tar.gz"
+    with tarfile.open(targz_path, "w:gz") as tf:
+        _add_tar_dir(tf, "nested")
+        _add_tar_bytes(tf, "nested/data.bin", b"abc")
+
+    dest_archive = tmp_path / "dest_archive"
+    dest_archive.mkdir()
+    _safe_extract_archive(targz_path, dest_archive)
+    assert (dest_archive / "nested" / "data.bin").read_bytes() == b"abc"
+
+
+def test_safe_extract_tar_rejects_path_traversal_and_absolute_paths(tmp_path: Path):
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    cases = [
+        "../evil.txt",
+        "nested/../../evil.txt",
+        "nested/../escape_segment.txt",
+        "..\\evil.txt",
+        str(outside_dir / "abs_evil.txt"),
+        "/abs_evil.txt",
+    ]
+    for idx, bad_name in enumerate(cases):
+        tar_path = tmp_path / "traversal_{0}.tar".format(idx)
+        with tarfile.open(tar_path, "w") as tf:
+            _add_tar_bytes(tf, bad_name, b"pwned")
+
+        dest_dir = tmp_path / "dest_trav_{0}".format(idx)
+        dest_dir.mkdir()
+        with pytest.raises(ModelEdgeError) as exc:
+            _safe_extract_tar(tar_path, dest_dir)
+        assert exc.value.code == E_DOWNLOAD_FAILED
+        assert bad_name in exc.value.message
+        assert list(dest_dir.iterdir()) == []
+        assert not (tmp_path / "evil.txt").exists()
+        assert not (outside_dir / "abs_evil.txt").exists()
+
+
+def test_safe_extract_tar_rejects_symlink_member(tmp_path: Path):
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    tar_path = tmp_path / "symlink.tar"
+    with tarfile.open(tar_path, "w") as tf:
+        info = tarfile.TarInfo(name="bad_link")
+        info.type = tarfile.SYMTYPE
+        info.linkname = str(outside_dir)
+        tf.addfile(info)
+
+    dest_dir = tmp_path / "dest_sym"
+    dest_dir.mkdir()
+    with pytest.raises(ModelEdgeError) as exc:
+        _safe_extract_tar(tar_path, dest_dir)
+    assert exc.value.code == E_DOWNLOAD_FAILED
+    assert "bad_link" in exc.value.message
+    assert not (dest_dir / "bad_link").exists()
+    assert not (dest_dir / "bad_link").is_symlink()
+
+
+def test_safe_extract_tar_blocks_symlink_chain_attack_without_partial_write(tmp_path: Path):
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    tar_path = tmp_path / "symlink_chain.tar.gz"
+    with tarfile.open(tar_path, "w:gz") as tf:
+        _add_tar_bytes(tf, "safe_before.txt", b"should not be extracted")
+        link = tarfile.TarInfo(name="link")
+        link.type = tarfile.SYMTYPE
+        link.linkname = str(outside_dir)
+        tf.addfile(link)
+        _add_tar_bytes(tf, "link/evil.txt", b"pwned")
+
+    dest_dir = tmp_path / "dest_chain"
+    dest_dir.mkdir()
+    with pytest.raises(ModelEdgeError) as exc:
+        _safe_extract_archive(tar_path, dest_dir)
+    assert exc.value.code == E_DOWNLOAD_FAILED
+    assert "link" in exc.value.message
+    assert not (outside_dir / "evil.txt").exists()
+    assert not (dest_dir / "safe_before.txt").exists()
+    assert not (dest_dir / "link").is_symlink()
+
+
+def test_safe_extract_tar_rejects_hardlink_member(tmp_path: Path):
+    target = tmp_path / "target.txt"
+    target.write_bytes(b"secret")
+    tar_path = tmp_path / "hardlink.tar"
+    with tarfile.open(tar_path, "w") as tf:
+        info = tarfile.TarInfo(name="hardlink.txt")
+        info.type = tarfile.LNKTYPE
+        info.linkname = str(target)
+        tf.addfile(info)
+
+    dest_dir = tmp_path / "dest_hard"
+    dest_dir.mkdir()
+    with pytest.raises(ModelEdgeError) as exc:
+        _safe_extract_tar(tar_path, dest_dir)
+    assert exc.value.code == E_DOWNLOAD_FAILED
+    assert "hardlink.txt" in exc.value.message
+    assert not (dest_dir / "hardlink.txt").exists()
+
+
+@pytest.mark.parametrize(
+    "member_type,name",
+    [
+        (tarfile.FIFOTYPE, "bad_fifo"),
+        (tarfile.CHRTYPE, "bad_chr"),
+        (tarfile.BLKTYPE, "bad_blk"),
+    ],
+)
+def test_safe_extract_tar_rejects_special_file_members(
+    tmp_path: Path, member_type: bytes, name: str
+):
+    tar_path = tmp_path / "{0}.tar".format(name)
+    with tarfile.open(tar_path, "w") as tf:
+        info = tarfile.TarInfo(name=name)
+        info.type = member_type
+        if member_type in (tarfile.CHRTYPE, tarfile.BLKTYPE):
+            info.devmajor = 1
+            info.devminor = 3
+        tf.addfile(info)
+
+    dest_dir = tmp_path / "dest_{0}".format(name)
+    dest_dir.mkdir()
+    with pytest.raises(ModelEdgeError) as exc:
+        _safe_extract_tar(tar_path, dest_dir)
+    assert exc.value.code == E_DOWNLOAD_FAILED
+    assert name in exc.value.message
+    assert not (dest_dir / name).exists()

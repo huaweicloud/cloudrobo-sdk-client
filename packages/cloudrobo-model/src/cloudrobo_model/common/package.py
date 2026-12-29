@@ -302,7 +302,45 @@ def load_manifest(package_dir: Path) -> ManifestInfo:
     )
 
 
-def verify_abi(manifest: ManifestInfo, target_python_abi: Optional[str] = None) -> None:
+_LINUX_OS_PREFIXES = frozenset(
+    {
+        "linux",
+        "ubuntu",
+        "debian",
+        "centos",
+        "rhel",
+        "fedora",
+        "alpine",
+        "openeuler",
+        "euleros",
+        "suse",
+        "opensuse",
+        "arch",
+        "kylin",
+        "uos",
+    }
+)
+
+
+def _normalize_os_family(os_name: str) -> str:
+    text = (os_name or "").strip().lower()
+    if not text:
+        return ""
+    head = re.split(r"[-_/\s]", text, maxsplit=1)[0]
+    if head in _LINUX_OS_PREFIXES:
+        return "linux"
+    if head in ("darwin", "macos", "osx"):
+        return "darwin"
+    if head in ("windows", "win32", "win64"):
+        return "windows"
+    return text
+
+
+def verify_abi(
+    manifest: ManifestInfo,
+    target_python_abi: Optional[str] = None,
+    target_os: Optional[str] = None,
+) -> None:
     expected_py = target_python_abi or current_python_abi()
     if manifest.python_abi and manifest.python_abi != expected_py:
         raise ModelEdgeError(
@@ -311,13 +349,15 @@ def verify_abi(manifest: ManifestInfo, target_python_abi: Optional[str] = None) 
                 manifest.python_abi, expected_py
             ),
         )
-    if manifest.os_name and manifest.os_name.lower() != platform.system().lower():
-        raise ModelEdgeError(
-            E_ABI_MISMATCH,
-            "OS mismatch: package requires {0}, host is {1}".format(
-                manifest.os_name, platform.system()
-            ),
-        )
+    if manifest.os_name:
+        host_os = target_os or platform.system()
+        if _normalize_os_family(manifest.os_name) != _normalize_os_family(host_os):
+            raise ModelEdgeError(
+                E_ABI_MISMATCH,
+                "OS mismatch: package requires {0}, host is {1}".format(
+                    manifest.os_name, host_os
+                ),
+            )
     if manifest.arch:
         host_arch = platform.machine().lower()
         pkg_arch = manifest.arch.lower()
