@@ -2,7 +2,7 @@
   // Zenoh 连接配置
   mode: "peer",
   listen: {
-    // ip需替换为本机ip 或是使用0.0.0.0  port一般使用7447
+    // ip 需替换为本机实际网卡 ip（127.0.0.1 仅本机访问，请勿监听所有网卡）  port 一般使用 7447
     endpoints: ["tcp/ip:port"]
   },
     scouting: {

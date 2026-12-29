@@ -6,6 +6,7 @@ import json
 import os
 import re
 import select
+import socket
 import subprocess
 import sys
 import time
@@ -36,6 +37,16 @@ def _checked_port(port: Any, field: str) -> str:
     return str(value)
 
 
+def _local_address_for_host(host: str, port: int) -> str:
+    """Return the local interface address that routes to *host* (loopback fallback)."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect((host, port))
+            return probe.getsockname()[0] or "127.0.0.1"
+    except OSError:
+        return "127.0.0.1"
+
+
 class NativeBackend:
     def __init__(
         self,
@@ -52,6 +63,8 @@ class NativeBackend:
             "cloudrobo_r2c.robots.genisom.l1.udp_backend",
             "--host",
             _checked_host(host),
+            "--bind",
+            _local_address_for_host(_checked_host(host), int(send_port)),
             "--send-port",
             _checked_port(send_port, "send_port"),
             "--recv-port",

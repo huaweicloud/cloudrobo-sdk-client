@@ -35,7 +35,7 @@ import math
 import time
 from typing import Any, List, Sequence
 
-from _cloud_adapter_common import build_parser, normalize_for_logging
+from _cloud_adapter_common import build_parser, normalize_for_logging, parse_endpoints
 
 logger = logging.getLogger(__name__)
 
@@ -169,7 +169,7 @@ def run_xifeng_cloud_adapter(args: argparse.Namespace) -> None:
         device_id=args.device_id,
         client_id=args.client_id,
         endpoint_role="listen",
-        endpoints=["tcp/0.0.0.0:7447"],
+        endpoints=parse_endpoints(getattr(args, "endpoints", None)),
         mode="peer",
     )
     logger.info(

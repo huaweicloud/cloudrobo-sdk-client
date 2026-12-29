@@ -214,7 +214,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             args.client_id or "mock-policy-server",
         )
         # Override endpoints/mode/endpoint_role for listen mode
-        resolved_eps = parse_endpoints(args.endpoints) or ["tcp/0.0.0.0:7447"]
+        resolved_eps = parse_endpoints(args.endpoints) or ["tcp/127.0.0.1:7447"]
         config = ClientConfig(
             project_id=config.project_id,
             device_id=config.device_id,

@@ -37,7 +37,7 @@ ENABLE_VISUALIZATION = False
 DEFAULT_PROJECT_ID = "r2c"
 DEFAULT_DEVICE_ID = "local"
 DEFAULT_CLIENT_ID = "q25-cloud-adapter"
-DEFAULT_ENDPOINTS = ["tcp/0.0.0.0:7447"]
+DEFAULT_ENDPOINTS = ["tcp/127.0.0.1:7447"]
 DEFAULT_ENDPOINT_ROLE = "listen"
 
 # ---------------------------------------------------------------------------

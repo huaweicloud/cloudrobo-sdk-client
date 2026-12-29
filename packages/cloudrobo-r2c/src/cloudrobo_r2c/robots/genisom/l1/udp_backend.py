@@ -338,6 +338,7 @@ class DirectUDP:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", required=True)
+    parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--send-port", required=True, type=int)
     parser.add_argument("--recv-port", required=True, type=int)
     for option in ("motion", "special", "full-input"):
@@ -349,7 +350,7 @@ def main():
 
     signal.signal(signal.SIGTERM, shutdown)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        sock.bind(("", args.recv_port))
+        sock.bind((str(ipaddress.IPv4Address(args.bind)), args.recv_port))
         DirectUDP(sock, args).run()
 
 

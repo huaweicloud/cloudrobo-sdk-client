@@ -15,7 +15,15 @@ from typing import Any, Dict, Mapping, Optional
 import numpy as np
 
 from cloudrobo_r2c.core.interfaces import ICameraFrameSource, IRobotHardwareAdapter
-from .q25_client import Q25UDPClient, RobotStatus, DEFAULT_ROBOT_IP, DEFAULT_ROBOT_PORT, get_camera_rtsp_url, DEFAULT_RTSP_PORT
+from .q25_client import (
+    DEFAULT_LISTEN_IP,
+    DEFAULT_ROBOT_IP,
+    DEFAULT_ROBOT_PORT,
+    DEFAULT_RTSP_PORT,
+    Q25UDPClient,
+    RobotStatus,
+    get_camera_rtsp_url,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +102,8 @@ class Q25HardwareConfig:
     camera_ip: str = DEFAULT_ROBOT_IP  # 摄像头 RTSP 流 IP，默认与 robot_ip 相同
     robot_port: int = DEFAULT_ROBOT_PORT
     listen_port: int = DEFAULT_ROBOT_PORT
+    # 状态接收地址：默认仅本机（127.0.0.1）；需接收机器人状态时显式配置本机网卡 IP
+    listen_ip: str = DEFAULT_LISTEN_IP
     observation_rate_hz: float = 10.0
     camera_enabled: bool = True
     camera_locations: list = field(default_factory=lambda: Q25_CAMERA_LOCATIONS)  # 启用的摄像头列表
@@ -134,6 +144,7 @@ class Q25HardwareAdapter(IRobotHardwareAdapter, ICameraFrameSource):
                 - robot_ip: 机器人 IP 地址
                 - robot_port: 机器人端口
                 - listen_port: 本机监听端口
+                - listen_ip: 本机监听 IP（默认 127.0.0.1）
                 - observation_rate_hz: 观察数据发布频率
                 - camera_enabled: 是否启用摄像头
                 - camera_locations: 启用的摄像头列表 (main, front, back)
@@ -148,6 +159,7 @@ class Q25HardwareAdapter(IRobotHardwareAdapter, ICameraFrameSource):
                 camera_ip=config.get("camera_ip", DEFAULT_ROBOT_IP),  # 摄像头 IP，默认与 robot_ip 相同
                 robot_port=config.get("robot_port", DEFAULT_ROBOT_PORT),
                 listen_port=config.get("listen_port", DEFAULT_ROBOT_PORT),
+                listen_ip=config.get("listen_ip", DEFAULT_LISTEN_IP),
                 observation_rate_hz=config.get("observation_rate_hz", 10.0),
                 camera_enabled=config.get("camera_enabled", True),
                 camera_locations=config.get("camera_locations", Q25_CAMERA_LOCATIONS),
@@ -213,7 +225,7 @@ class Q25HardwareAdapter(IRobotHardwareAdapter, ICameraFrameSource):
         self._client = Q25UDPClient(
             robot_ip=self._config.robot_ip,
             robot_port=self._config.robot_port,
-            listen_ip="0.0.0.0",
+            listen_ip=self._config.listen_ip,
             listen_port=self._config.listen_port,
         )
 

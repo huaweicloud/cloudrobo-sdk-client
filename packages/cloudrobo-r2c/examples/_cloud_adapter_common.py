@@ -19,6 +19,15 @@ from cloudrobo_r2c.common.models import Actions
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_ENDPOINTS = ["tcp/127.0.0.1:7447"]
+
+
+def parse_endpoints(raw: Optional[str]) -> List[str]:
+    """Parse comma-separated endpoints; empty input falls back to the loopback default."""
+    if not raw:
+        return list(DEFAULT_ENDPOINTS)
+    return [endpoint.strip() for endpoint in raw.split(",") if endpoint.strip()]
+
 
 def normalize_for_logging(data: Any) -> Any:
     """Normalize nested data for readable logging output."""
@@ -104,6 +113,13 @@ def build_parser(
     parser.add_argument("--device-id", type=str, default=default_device_id, help=help_device_id)
     parser.add_argument("--client-id", type=str, default=default_client_id, help=help_client_id)
     parser.add_argument("--duration", type=float, default=0.0, help=help_duration)
+    parser.add_argument(
+        "--endpoints",
+        type=str,
+        default=",".join(DEFAULT_ENDPOINTS),
+        help="Comma-separated Zenoh endpoints (default: loopback only; "
+        "use the host NIC IP for cross-host deployments)",
+    )
     return parser
 
 
@@ -145,7 +161,7 @@ def run_cloud_adapter(
         device_id=args.device_id,
         client_id=args.client_id,
         endpoint_role="listen",
-        endpoints=["tcp/0.0.0.0:7447"],
+        endpoints=parse_endpoints(getattr(args, "endpoints", None)),
         mode="peer",
     )
 

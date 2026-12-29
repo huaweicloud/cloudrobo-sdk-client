@@ -258,7 +258,7 @@ def _run_cloud_adapter(shared_ts: dict, args_obj: argparse.Namespace) -> None:
     """启动 cloud adapter（独立进程，有自己的 zenoh 连接）。
 
     不传入 --endpoints，让 cloud adapter 使用默认值
-    tcp/0.0.0.0:7447 (endpoint_role=listen) 等待 robot client 连接。
+    tcp/127.0.0.1:7447 (endpoint_role=listen) 等待 robot client 连接。
     """
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -322,7 +322,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--duration", type=float, default=60.0, help="测试运行时长（秒），0 表示一直运行")
     parser.add_argument("--output", type=str, default="latency_results", help="输出目录")
 
-    # Cloud adapter 参数（不传 --endpoints，使用默认 tcp/0.0.0.0:7447 listen）
+    # Cloud adapter 参数（不传 --endpoints，使用默认 tcp/127.0.0.1:7447 listen）
     parser.add_argument("--project-id", type=str, default="r2c",
                         help="Cloud adapter 的 project-id")
     parser.add_argument("--device-id", type=str, default="local",

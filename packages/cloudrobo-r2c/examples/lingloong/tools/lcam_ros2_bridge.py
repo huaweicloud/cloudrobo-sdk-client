@@ -7,11 +7,11 @@ FRAME_CHUNK / DONE), so the R2C adapter can pull camera frames through the
 SDK without installing rclpy inside its own virtualenv.
 
 - Subscribes: /camera/head|left|right/image_raw/compressed (CompressedImage)
-- Serves: UDP 127.0.0.1:16001 (loopback by default; pass --bind 0.0.0.0 to serve other hosts);
+- Serves: UDP 127.0.0.1:16001 (loopback by default; pass --bind <host NIC IP> to serve other hosts);
   on REQUEST sends JPEG chunks for cam_id 0/1/2 + DONE
 - Run with the system python3 (which has rclpy):
     source /opt/ros/humble/setup.bash && python3 lcam_ros2_bridge.py 16001
-    # 仅当 R2C 适配器在另一台机器上拉流时才需要：--bind 0.0.0.0
+    # 仅当 R2C 适配器在另一台机器上拉流时才需要：--bind <本机网卡 IP>
 """
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CompressedImage
 
-# 默认只监听回环：相机帧不含鉴权，跨机拉流需显式 --bind 0.0.0.0。
+# 默认只监听回环：相机帧不含鉴权，跨机拉流需显式 --bind 指定本机网卡 IP。
 DEFAULT_BIND_ADDRESS = "127.0.0.1"
 
 MAGIC = b"LCAM"
@@ -122,7 +122,7 @@ def main() -> int:
         default=DEFAULT_BIND_ADDRESS,
         help=(
             "UDP bind address; defaults to loopback so only local clients can pull frames. "
-            "Use 0.0.0.0 only when the SDK client runs on another host."
+            "Use an explicit host NIC address only when the SDK client runs on another host."
         ),
     )
     args = parser.parse_args()
