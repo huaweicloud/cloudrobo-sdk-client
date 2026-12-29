@@ -2,7 +2,6 @@
 """Training metrics summary for Cloudrobo platform."""
 
 import os
-import csv
 import json
 import logging
 import tempfile
@@ -15,6 +14,7 @@ from os import path as osp
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+from defusedcsv import csv
 from pydantic import ValidationError
 
 from .validators import MetricConfig, is_numeric
@@ -129,7 +129,7 @@ class MetricRecorder:
         safe_values = [Summary._sanitize_csv_value(v) for v in values]
         row_str = ','.join([str(safe_step)] + [str(v) for v in safe_values])
         row_str = Summary.round_floats_in_text(row_str)
-        cells = row_str.split(',')
+        cells = [Summary._restore_signed_number(c) for c in row_str.split(',')]
         writer.writerow(cells)
         file_info['handle'].flush()
 
@@ -361,6 +361,17 @@ class Summary:
             except ValueError:
                 return "'" + s # non-numeric with dangerous prefix - escape
         return s
+
+    @staticmethod
+    def _restore_signed_number(cell: str):
+        """Convert signed numeric text such as "-1e-05" or "-inf" back to float.
+
+        defusedcsv leaves numbers alone but escapes such text as a formula, which
+        would then be read back as 0. Plain "-1.5" is not escaped and stays as is.
+        """
+        if cell[:1] in ('+', '-') and not re.fullmatch(r'-[0-9.]+', cell) and is_numeric(cell):
+            return float(cell)
+        return cell
 
     @staticmethod
     def from_dict(meta):
