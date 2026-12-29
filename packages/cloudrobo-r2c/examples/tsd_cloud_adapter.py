@@ -36,7 +36,7 @@ import time
 from typing import Any, Dict, List, Optional, Sequence
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__)))
-from _cloud_adapter_common import build_parser, normalize_for_logging  # noqa: E402
+from _cloud_adapter_common import build_parser, normalize_for_logging, parse_endpoints  # noqa: E402
 
 from cloudrobo_r2c import ClientConfig, R2CClient
 from cloudrobo_r2c.common.models import Actions
@@ -292,7 +292,7 @@ def main() -> None:
         device_id=args.device_id,
         client_id=args.client_id,
         endpoint_role="listen",
-        endpoints=["tcp/0.0.0.0:7447"],
+        endpoints=parse_endpoints(getattr(args, "endpoints", None)),
         mode="peer",
     )
     logger.info(

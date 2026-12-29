@@ -13,6 +13,8 @@ hardware:
     camera_ip: "192.168.1.102"     # 摄像头 RTSP 流 IP
     robot_port: 43893
     listen_port: 43893
+    # 状态接收地址：默认仅本机；需接收机器人状态时请填本机网卡 IP
+    listen_ip: "127.0.0.1"
 
     # 观测数据发布频率 (Hz)
     observation_rate_hz: 10.0

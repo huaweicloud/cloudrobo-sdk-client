@@ -50,7 +50,9 @@ CMD_AXIS_CONTROL_EXTENDED = 0x21010140
 # 机器人默认地址
 DEFAULT_ROBOT_IP = "192.168.3.20"
 DEFAULT_ROBOT_PORT = 43893
-DEFAULT_LISTEN_IP = "0.0.0.0"
+# 状态接收端口默认只绑定回环地址，避免无鉴权的 UDP 服务暴露到所有网卡。
+# 部署时如需接收机器人发来的状态数据，请显式配置本机网卡 IP。
+DEFAULT_LISTEN_IP = "127.0.0.1"
 DEFAULT_LISTEN_PORT = 43893
 
 
@@ -128,7 +130,7 @@ class Q25UDPClient:
         Args:
             robot_ip: 机器人 IP 地址
             robot_port: 机器人端口
-            listen_ip: 本机监听 IP (用于接收状态数据)
+            listen_ip: 本机监听 IP (用于接收状态数据，默认 127.0.0.1 仅本机可访问)
             listen_port: 本机监听端口
             timeout: socket 超时时间 (秒)
         """

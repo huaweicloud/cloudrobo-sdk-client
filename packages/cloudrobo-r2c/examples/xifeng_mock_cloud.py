@@ -32,7 +32,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--project", default="r2c")
     parser.add_argument("--device", default="local")
     parser.add_argument("--client", default="xifeng-mock-cloud")
-    parser.add_argument("--listen", default="tcp/0.0.0.0:7447")
+    parser.add_argument("--listen", default="tcp/127.0.0.1:7447")
     parser.add_argument("--chunk", type=int, default=5, help="action chunk size")
     parser.add_argument("--duration", type=float, default=0.0, help="0 = forever")
     return parser.parse_args()

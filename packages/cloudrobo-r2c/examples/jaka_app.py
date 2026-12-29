@@ -34,7 +34,7 @@ def build_sdk_config() -> R2CSDKConfig:
         project_id="test-tenant",
         device_id="jaka-robot-01",
         client_id="ros2-jaka-client-01",
-        endpoints=["tcp/0.0.0.0:7447"],
+        endpoints=["tcp/127.0.0.1:7447"],
         mode="peer",
         protocol="zenoh"
     )

@@ -19,7 +19,7 @@ import logging
 import time
 from typing import Any, List, Sequence
 
-from _cloud_adapter_common import build_parser
+from _cloud_adapter_common import build_parser, parse_endpoints
 
 logger = logging.getLogger(__name__)
 
@@ -154,7 +154,7 @@ def run_flexiv_cloud_adapter(
         device_id=args.device_id,
         client_id=args.client_id,
         endpoint_role="listen",
-        endpoints=["tcp/0.0.0.0:7447"],
+        endpoints=parse_endpoints(getattr(args, "endpoints", None)),
         mode="peer",
     )
 

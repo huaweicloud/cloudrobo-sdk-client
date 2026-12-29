@@ -79,7 +79,7 @@ def main():
             project_id="test-tenant",
             device_id=f"{ROBOT_TYPE}-simulation-01",
             client_id=f"{ROBOT_TYPE}-simulation-client",
-            endpoints=["tcp/0.0.0.0:7447"],
+            endpoints=["tcp/127.0.0.1:7447"],
             mode="peer",
             protocol="zenoh"
         )

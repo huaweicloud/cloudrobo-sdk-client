@@ -236,12 +236,6 @@ def parse_args() -> argparse.Namespace:
         help_duration="Running duration in seconds; 0 means continuous",
     )
     parser.add_argument(
-        "--endpoints",
-        type=str,
-        default="tcp/0.0.0.0:7447",
-        help="Comma-separated endpoints, e.g. tls/127.0.0.1:7447",
-    )
-    parser.add_argument(
         "--endpoint-role",
         type=str,
         default="listen",
