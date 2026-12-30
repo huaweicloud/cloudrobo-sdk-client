@@ -190,7 +190,8 @@ class ClientConfig:
         """
         data = cls._load_yaml_mapping_file(path, display_name=path)
 
-        if endpoints is not None:
+        endpoints_override = endpoints is not None
+        if endpoints_override:
             raw_endpoints = list(endpoints)
         else:
             raw_endpoints = data.get("endpoints")
@@ -210,7 +211,9 @@ class ClientConfig:
         if connect_data:
             raw_connect_endpoints = connect_data.get("endpoints")
             connect_endpoints = (
-                raw_connect_endpoints if isinstance(raw_connect_endpoints, list) else []
+                list(endpoints)
+                if endpoints_override
+                else (raw_connect_endpoints if isinstance(raw_connect_endpoints, list) else [])
             )
             connect_config = ZenohConnectConfig(
                 endpoints=tuple(connect_endpoints),

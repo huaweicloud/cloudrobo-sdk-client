@@ -24,14 +24,14 @@ from cloudrobo_r2c.common.utils.rotation import (
 
 _EULER_ORDER_MAP: Dict[str, List[int]] = {
     "rpy": [0, 1, 2],
-    "ypr": [2, 0, 1],
+    "ypr": [2, 1, 0],
     "ryp": [0, 2, 1],
-    "pyr": [1, 2, 0],
+    "pyr": [2, 0, 1],
 }
 
 _QUAT_ORDER_MAP: Dict[str, List[int]] = {
     "wxyz": [0, 1, 2, 3],
-    "xyzw": [1, 2, 3, 0],
+    "xyzw": [3, 0, 1, 2],
 }
 
 _VALID_STRATEGIES = frozenset({"replace", "weighted_average", "nearest_neighbor"})
