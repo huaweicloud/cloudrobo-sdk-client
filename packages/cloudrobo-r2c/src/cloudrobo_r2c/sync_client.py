@@ -1155,7 +1155,7 @@ class SyncRobotClient:
         with self._action_state_lock:
             consumed_since_publish = self._actions_consumed_since_publish
         self._reset_timeout_backoff()
-        chunk_size = max(int(actions.chunk_size or 1), 1)
+        chunk_size = self._usable_chunk_size(actions)
         align_start_index = self._align_actions_to_last_executed(actions, chunk_size)
         aligned_chunk_size = max(chunk_size - align_start_index, 0)
         steps_to_enqueue = aligned_chunk_size
@@ -1253,7 +1253,7 @@ class SyncRobotClient:
             with self._action_state_lock:
                 self._awaiting_action.clear()
 
-            chunk_size = max(int(actions.chunk_size or 1), 1)
+            chunk_size = self._usable_chunk_size(actions)
             steps_to_enqueue = chunk_size
             if self.max_enqueue_actions_per_chunk >= 0:
                 steps_to_enqueue = min(
@@ -1391,6 +1391,48 @@ class SyncRobotClient:
             )
             return True
         return False
+
+    @staticmethod
+    def _usable_chunk_size(actions: Actions) -> int:
+        """Number of steps for which every per-step series has its own value.
+
+        Past the end of a series ``_extract_action_step`` repeats its last value,
+        which would pair e.g. a new position with an old velocity. Empty series
+        and series holding a single step for the whole chunk do not limit it.
+        """
+        chunk_size = max(int(actions.chunk_size or 1), 1)
+        joints, effectors = actions.joint_states, actions.end_effector_states
+        series = {
+            "joint_states.position": joints.position,
+            "joint_states.velocity": joints.velocity,
+            "joint_states.torque": joints.torque,
+            "end_effector_states.position": effectors.position,
+            "end_effector_states.velocity": effectors.velocity,
+            "end_effector_states.torque": effectors.torque,
+            "localization.odom_pose": actions.localization.odom_pose,
+            "localization.map_pose": actions.localization.map_pose,
+        }
+        for name, chunk in actions.end_effector_poses.items():
+            series[f"end_effector_poses.{name}"] = chunk.pose
+        short = {
+            name: len(values)
+            for name, values in series.items()
+            if isinstance(values, list)
+            and 1 < len(values) < chunk_size
+            and (isinstance(values[0], list) or hasattr(values[0], "data"))
+        }
+        if not short:
+            return chunk_size
+        usable = min(short.values())
+        logger.warning(
+            "Action chunk (id=%s) declares %d steps but some series are shorter: %s; "
+            "using the first %d steps.",
+            actions.id,
+            chunk_size,
+            short,
+            usable,
+        )
+        return usable
 
     def _extract_action_step(self, actions: Actions, index: int) -> ActionStepPayload:
         def _select_step(values: Any) -> Any:

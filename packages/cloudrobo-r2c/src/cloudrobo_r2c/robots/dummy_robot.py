@@ -742,6 +742,7 @@ class DummyRobotHardwareAdapter(IRobotHardwareAdapter):
 
         for image_name, source in self._camera_sources.items():
             cam_spec = self._camera_specs.get(image_name, {})
+            cap = None  # 避免异常分支误释放上一轮已交给采集线程的句柄
             try:
                 cap = cv2.VideoCapture(source)
                 if not cap.isOpened():
@@ -791,7 +792,7 @@ class DummyRobotHardwareAdapter(IRobotHardwareAdapter):
             except Exception:
                 # 打开/首帧读取失败：释放资源后向上传播，由 connect() 的
                 # 调用方（cloudroboclient 主流程）捕获并退出程序。
-                if "cap" in locals() and cap:
+                if cap:
                     try:
                         cap.release()
                     except Exception:

@@ -562,6 +562,37 @@ class Q25HardwareAdapter(IRobotHardwareAdapter, ICameraFrameSource):
         self._last_right_x = right_x
         self._last_right_y = right_y
 
+    def _resolve_enum_commands(self, command: Mapping[str, Any]) -> dict:
+        """解析 stand/lie/emergency_stop/gait/height，返回规范化后的命令副本.
+
+        - emergency_stop 独立判断，不会被同一帧的其他命令压掉；
+        - stand 与 lie 互斥，取值大者；
+        - gait / height 是档位值，保留原值，不参与大小比较。
+
+        开关类命令可能是 softmax 概率 (float)：>= 0.5，或为五个字段中的最大值时视为触发。
+        """
+        keys = ("stand", "lie", "emergency_stop", "gait", "height")
+        values = {
+            k: float(command[k]) if isinstance(command.get(k), (int, float)) else 0.0
+            for k in keys
+        }
+        winner = max(keys, key=lambda k: values[k])
+
+        def is_on(key: str) -> bool:
+            return values[key] >= 0.5 or (key == winner and values[key] > 0.0)
+
+        resolved = dict(command)
+        resolved["emergency_stop"] = is_on("emergency_stop")
+        resolved["stand"] = is_on("stand") and values["stand"] >= values["lie"]
+        resolved["lie"] = is_on("lie") and not resolved["stand"]
+
+        # 未下发或非法的高度不应引起高度变化
+        height = command.get("height")
+        if isinstance(height, bool) or height not in (0, 1, 2):
+            height = self._current_height if self._current_posture == "standing" else 1
+        resolved["height"] = int(height)
+        return resolved
+
     def send_action(self, command: Mapping[str, Any]) -> None:
         """发送动作命令到机器人.
 
@@ -589,39 +620,14 @@ class Q25HardwareAdapter(IRobotHardwareAdapter, ICameraFrameSource):
         left_x, left_y, right_x, right_y = self._extract_axis_values(command)
         self._log_axis_change(left_x, left_y, right_x, right_y)
 
-        # 对互斥枚举状态做 argmax 解析。
-        # 云端可能下发 softmax 概率值 (float)，取最大值的索引作为最终互斥命令。
-        # gait 和 height 是数值型枚举，需要保留其原始索引值。
-        _enum_keys = ["stand", "lie", "emergency_stop", "gait", "height"]
-        _enum_vals = []
-        for k in _enum_keys:
-            v = command.get(k)
-            if isinstance(v, (int, float)):
-                _enum_vals.append(float(v))
-            elif isinstance(v, bool):
-                _enum_vals.append(1.0 if v else 0.0)
-            else:
-                _enum_vals.append(0.0)
-        max_idx = max(range(len(_enum_vals)), key=lambda i: _enum_vals[i])
-        # 构造 argmax 后的命令值：bool 类别用 True，数值类别用索引值
-        cmd_args = {k: False for k in _enum_keys}
-        if _enum_vals[max_idx] > 0.0:
-            max_key = _enum_keys[max_idx]
-            if max_key in ("gait", "height"):
-                # gait: 0→walk, 1→run; height: 0/1/2
-                cmd_args[max_key] = max_idx
-            else:
-                cmd_args[max_key] = True
-        # 将 argmax 结果写回 command，供后续方法消费
-        command = dict(command)
-        command.update(cmd_args)
+        command = self._resolve_enum_commands(command)
 
         if self._handle_emergency_stop(command):
             return
 
-        current_stand = cmd_args["stand"]
-        current_lie = cmd_args["lie"]
-        current_height = int(command.get("height", 1))
+        current_stand = command["stand"]
+        current_lie = command["lie"]
+        current_height = command["height"]
 
         logger.debug(
             "[Q25] Received command: stand=%s, lie=%s, height=%s, left=(%d, %d), right=(%d, %d), current_posture=%s",
