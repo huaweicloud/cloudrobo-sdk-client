@@ -217,6 +217,12 @@ class HttpClient:
 
     @staticmethod
     def _build_sign_url(url: str, params: Optional[Dict] = None) -> str:
+        # requests omits None values from the query, so they must not be signed either
+        params = {
+            k: [i for i in v if i is not None] if isinstance(v, (list, tuple)) else v
+            for k, v in (params or {}).items()
+            if v is not None
+        }
         if not params:
             return url
         from urllib.parse import urlencode, urlparse, urlunparse
@@ -292,6 +298,9 @@ class HttpClient:
     def _retry_apig_signature(self, method: str, url: str, resp: requests.Response, kwargs: Dict) -> Optional[requests.Response]:
         if not self._signer:
             return None
+        if resp.url and not self._is_same_origin(url, resp.url):
+            # Answered by another host after a redirect: do not sign the URI it asks for
+            return None
         server_uri = self._extract_server_uri(resp)
         if not server_uri:
             return None
@@ -327,6 +336,28 @@ class HttpClient:
         logger.info("APIG retry URL=%s sign_url=%s", retry_url, sign_url)
         return self.session.request(method, retry_url, **retry_kwargs)
 
+    # Headers that must not follow a redirect to another origin
+    _ORIGIN_BOUND_HEADERS = frozenset({
+        "authorization", "cookie", "host", "proxy-authorization",
+        "x-auth-token", "x-sdk-date", "x-security-token",
+    })
+
+    @staticmethod
+    def _is_same_origin(url: str, other: str) -> bool:
+        """Same scheme, host and port; a plain http -> https upgrade also counts."""
+        from urllib.parse import urlparse
+        default_ports = {"http": 80, "https": 443}
+
+        def origin(value):
+            parsed = urlparse(value)
+            scheme = parsed.scheme.lower()
+            return scheme, (parsed.hostname or "").lower(), parsed.port or default_ports.get(scheme)
+
+        src, dst = origin(url), origin(other)
+        if src == dst:
+            return True
+        return src[1] == dst[1] and src[0::2] == ("http", 80) and dst[0::2] == ("https", 443)
+
     def _do_request(self, method: str, url: str, **kwargs) -> requests.Response:
         if not self._signer:
             return self.session.request(method, url, **kwargs)
@@ -334,6 +365,7 @@ class HttpClient:
         kwargs["allow_redirects"] = False
         resp = self.session.request(method, url, **kwargs)
         redirect_count = 0
+        signed = True
         while resp.status_code in (301, 302, 303, 307, 308) and redirect_count < max_redirects:
             redirect_url = resp.headers.get("Location", "")
             if not redirect_url:
@@ -341,12 +373,25 @@ class HttpClient:
             from urllib.parse import urljoin
             redirect_url = urljoin(url, redirect_url)
             redirect_method = "GET" if resp.status_code in (301, 302, 303) else method
+            if url.lower().startswith("https:") and not redirect_url.lower().startswith("https:"):
+                raise ServiceError("Refusing to follow a redirect from https to an insecure address")
+            if signed and not self._is_same_origin(url, redirect_url):
+                if redirect_method != "GET" and kwargs.get("data"):
+                    raise ServiceError("Refusing to forward the request body to another host on redirect")
+                # Follow anonymously, like requests does: no AK, signature or query params
+                signed = False
+                kwargs["headers"] = {
+                    k: v for k, v in kwargs.get("headers", {}).items()
+                    if k.lower() not in self._ORIGIN_BOUND_HEADERS
+                }
+                kwargs.pop("params", None)
             headers = kwargs.get("headers", {})
             body = kwargs.get("data", b"")
             if redirect_method == "GET":
                 body = b""
                 headers.pop("content-type", None)
-            self._signer.sign(redirect_method, redirect_url, headers, body if isinstance(body, bytes) else b"")
+            if signed:
+                self._signer.sign(redirect_method, redirect_url, headers, body if isinstance(body, bytes) else b"")
             kwargs["headers"] = headers
             if redirect_method != method:
                 kwargs.pop("data", None)

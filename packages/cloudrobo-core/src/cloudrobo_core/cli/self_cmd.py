@@ -1,7 +1,5 @@
-import os
 import subprocess
 import sys
-import tempfile
 
 import click
 
@@ -97,10 +95,6 @@ def uninstall(packages, yes, uninstall_all):
     script += "r = subprocess.run(cmd)\n"
     script += "sys.exit(r.returncode)\n"
 
-    script_path = os.path.join(tempfile.gettempdir(), "cloudrobo_uninstall.py")
-    with open(script_path, "w", encoding="utf-8") as f:
-        f.write(script)
-
     click.echo("卸载脚本已生成，即将退出当前进程并执行卸载...")
     popen_kwargs = {}
     if sys.platform == "win32":
@@ -109,5 +103,7 @@ def uninstall(packages, yes, uninstall_all):
         )
     else:
         popen_kwargs["start_new_session"] = True
-    subprocess.Popen([sys.executable, script_path], **popen_kwargs)
+    # 通过 -c 传入脚本而不落盘：共享临时目录下的脚本可被同机其他用户用符号链接
+    # 或同目录的同名模块劫持。-I 只隔离这层包装脚本，不影响其启动的 pip 子进程。
+    subprocess.Popen([sys.executable, "-I", "-c", script], **popen_kwargs)
     sys.exit(0)

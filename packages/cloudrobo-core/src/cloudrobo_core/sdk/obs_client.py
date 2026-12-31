@@ -401,6 +401,20 @@ class OBSClient:
             logger.error(f"Folder upload exception: {e}")
             return False
 
+    @staticmethod
+    def _is_within_folder(folder: str, path: str) -> bool:
+        """Whether path stays inside folder once ``..`` and absolute parts are resolved.
+
+        The check is lexical on purpose: object keys cannot create symlinks, and
+        symlinks the user placed inside the folder must keep working.
+        """
+        root = os.path.normcase(os.path.abspath(folder))
+        target = os.path.normcase(os.path.abspath(path))
+        try:
+            return os.path.commonpath([root, target]) == root
+        except ValueError:  # different drives on Windows
+            return False
+
     def download_folder(self, obs_prefix: str, local_folder: str, bucket_name: str = None,
                         show_progress: bool = False, enable_checkpoint: bool = True,
                         part_size: int = 5242880) -> bool:
@@ -450,6 +464,9 @@ class OBSClient:
                 obs_path = obj['key']
                 rel_path = obs_path[len(obs_prefix):].lstrip('/')
                 local_path = os.path.join(local_folder, rel_path)
+                if not self._is_within_folder(local_folder, local_path):
+                    logger.error("Skipping OBS object whose key escapes the target folder: %r", obs_path)
+                    continue
                 file_size = obj.get('size', 0) or 0
 
                 if progress_bar:
